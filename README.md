@@ -1,0 +1,134 @@
+# glories
+
+**A daily planner for the terminal that never feels like a job.**
+Your projects are a deck of cards, small things are easy to pick off, and nothing
+keeps score. Something that hasn't moved in weeks is just napping.
+
+<p align="center">
+  <img src="docs/tour.webp" alt="glories: turning the deck of project cards and finishing something small" width="900">
+</p>
+
+## Quick start
+
+```bash
+git clone https://github.com/mechanical-dance/glories.git && cd glories
+cargo build --release
+./target/release/glories demo    # look around with made-up projects
+./target/release/glories         # your own
+```
+
+Your own planner starts with one card that shows you around. Leave the checkout where it is: glories looks there for its contacts helper.
+
+It needs macOS, a recent Rust and a terminal with true color. The small eye that shows when you've filtered the deck is a [Nerd Fonts](https://www.nerdfonts.com) icon.
+
+## What's on screen
+
+- **Cards** are projects, the most active first. The line along the top of a card fills in as you finish things. Adding work never shortens it.
+- **Little glories** are things that take 15 minutes or less, or that an agent could do for you. Awake and napping projects take turns here.
+- **Notes** are for everything else. `@` mentions a project or a person, `#` an item.
+- **Exaltations** are what you finished today. The day rolls over at 4:30 in the morning.
+- **The week** shows your calendar and a few ideas.
+
+Press `g` when you can't decide:
+
+<p align="center">
+  <img src="docs/gimme.png" alt="Gimme: one small thing to do, on a card of its own" width="700">
+</p>
+
+## Keys
+
+| Key | What it does |
+|---|---|
+| `←` `→` | turn the deck |
+| `↑` `↓` | pick a little glory; the deck follows |
+| `space` | done |
+| `enter` | open the card, then edit what's under the cursor |
+| `tab` | notes; on an open card, add a step |
+| `a` | add an item to the open card |
+| `s` | change the open card's status |
+| `g` | gimme something small |
+| `f`, `1` to `9`, `0` | focus on one type of project, or all again |
+| `z` | only awake, only napping, or everything |
+| `x` | not today; the card comes back tomorrow |
+| `c` | close a card once everything on it is done |
+| `u` | undo |
+| `?` | help, everywhere |
+| `q` | bye |
+
+<p align="center">
+  <img src="docs/card.png" alt="An open card with its items and steps" width="440">
+  <img src="docs/notes.png" alt="The notes card" width="440">
+</p>
+
+## Your projects are text files
+
+Each project is a Markdown file in `~/.local/share/glories/home/cards/`. Add a file and it shows up within a second:
+
+```markdown
+---
+name: Kitchen radio
+slug: radio
+status: active
+types: [dev, music]
+now: Changing stations still means editing a file.
+---
+## What
+An old radio with a new inside.
+
+## Work
+- [ ] Design a station picker (1h)
+  - [ ] Sketch the dial
+- [ ] Check the station list for dead links (agent)
+```
+
+`status` is `active`, `blocked`, `stalled`, `parked`, `idea` or `done`. Items get their number (`#radio-1`) by themselves.
+
+A SQLite database next to the cards remembers everything, with a history of every change. You, your editor and your agents can all change things at once: glories merges both ways, and [FORMAT.md](FORMAT.md) says exactly what happens when two changes meet.
+
+## For agents and scripts
+
+```bash
+glories show                          # every project
+glories show radio                    # one project's work
+glories add radio "Order a knob" 5m   # --agent marks work an agent can do
+glories done radio-2
+glories now radio "The dial is sketched; the knob is on its way."
+glories history radio                 # what changed, when and by whom
+```
+
+`GLORIES_WHO=name` signs the changes. Tell your agent to run `glories show PROJECT` before it starts and `glories done` when something is finished and checked, and the deck keeps itself up to date.
+
+## Optional extras
+
+Weather and daily text are lines in `~/.local/share/glories/home/settings`. Without a line, it's off and nothing is contacted.
+
+| Extra | How to turn it on | What leaves your Mac |
+|---|---|---|
+| Weather | `weather: 52.5, 13.4` | those coordinates, rounded to about 10 km, to [Open-Meteo](https://open-meteo.com) |
+| Daily text | `words: http://127.0.0.1:8001 my-model`, any OpenAI-compatible server on this Mac | nothing; other addresses are refused |
+| People for `@` | run `contacts/build.sh`, open glories and allow it once | nothing; only names are read, and only glories can read them |
+| Calendar | a program at `~/.local/bin/agenda`, described in [FORMAT.md](FORMAT.md) | nothing |
+
+With daily text, a local model writes the hellos, one thing not to forget and a few ideas for the week. Lines that sound like a coach are thrown away.
+
+## Not there yet
+
+- Only macOS for now.
+- Picking up your last agent session (`r`) and opening the repo (`p`) from a card only say what they'll do one day.
+- The `work` profile is a sample. The plan is to fill it from Jira.
+
+## Leaving
+
+<p align="center">
+  <img src="docs/bye.png" alt="A goodbye in Japanese inside a ring of soft color" width="600">
+</p>
+
+## Development
+
+```bash
+cargo test
+uv run --with pillow python docs/pictures.py --readme   # remake the pictures from the demo
+GLORIES_DIR=/tmp/play ./target/release/glories          # a planner you can break
+```
+
+MIT licensed. Developed with love by **mechanical-dance** and **Claude**.

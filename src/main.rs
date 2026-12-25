@@ -1,0 +1,2515 @@
+//! glories: a daily planner. `demo` and `work` are samples; `home` and `trial` keep a database and cards.
+
+mod canvas;
+mod card;
+mod command;
+mod data;
+mod outside;
+mod source;
+mod store;
+mod words;
+
+use canvas::*;
+use chrono::{Datelike, Duration as Days, Local, Timelike};
+use data::{Project, When, BYES, DONE, STATUS};
+use source::{profile, Change, Profile, NAMES};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthStr;
+
+const TEXT: u32 = 0xECECEC;
+const SOFT: u32 = 0xA9B8BD;
+const FAINT: u32 = 0x6F838C;
+const NIGHT: u32 = 0x18222A;
+const GOLD: u32 = 0xE6CF8C;
+const DARK: u32 = 0x12191F;
+const PERSON: u32 = 0xE79DBB;
+/// The longest a quick win takes, in minutes.
+const QUICK: u32 = 15;
+
+/// How often to look for changes made elsewhere.
+const LOOK: Duration = Duration::from_secs(1);
+const THROW: f32 = 0.42;
+const BLOOM: f32 = 1.5;
+/// How long a closed item stays in place before it joins today's list, and how long the gap takes to close.
+const LINGER: f32 = 1.5;
+const FOLD: f32 = 0.22;
+const BYE: f32 = 2.6;
+/// Arriving: how long the rings take to open onto the day.
+const OPEN: f32 = 0.55;
+/// How long a closed card takes to rise into the light.
+const RISE: f32 = 1.5;
+
+/// Anything a cursor can rest on or an editor can change.
+#[derive(PartialEq, Clone, Copy)]
+enum Target { Now(usize), About(usize), Item(usize), Step(usize, usize), Note(usize), NewItem(usize), NewStep(usize) }
+use Target::*;
+
+struct Edit { target: Target, text: Vec<char>, cur: usize, pick: usize }
+
+/// One line of the notes: a note, or a point under one. A note and its points share a hue.
+struct Line { text: String, depth: usize, hue: usize }
+
+/// A completion for a reference: what to insert, what it is, its colour, and the item it names.
+struct Hint { insert: String, what: String, c: C, item: Option<usize> }
+
+#[derive(PartialEq, Clone, Copy)]
+enum Way { Thrown, Back, Closed }
+/// A card in flight: thrown off the deck, coming back, or closed for good.
+struct Flight { card: usize, at: f32, way: Way }
+/// `first` is the card that opened the menu; the ones after it only swap.
+struct Offer { first: bool, item: usize, at: f32, leaving: Option<(usize, f32)>, back: bool }
+struct Bloom { x: f32, y: f32, at: f32, reach: f32 }
+enum Undo { Hidden(usize, usize), Closed(Target), Finished { card: usize, slot: usize, status: usize } }
+
+struct App {
+    profile: Profile,
+    reminder: Option<(usize, String)>,
+    hellos: [Option<String>; 4],
+    ideas: Vec<(usize, usize, String)>,
+    /// The local model that writes the day's text, when to see next whether it's needed, and its answer on the way.
+    writer: Option<(String, String)>,
+    ask_at: Instant,
+    answer: Option<Receiver<Option<String>>>,
+    weather: String,
+    week: data::Week,
+    /// Calendar and weather, as they come in.
+    outside: Option<std::sync::mpsc::Receiver<outside::Word>>,
+    now: f32,
+    projects: Vec<Project>,
+    items: Vec<data::Item>,
+    people: Vec<data::Person>,
+    notes: Vec<Line>,
+    hues: usize,
+    /// The notes card: whether it's up, and how far it has come.
+    notes_open: bool,
+    sheet: f32,
+    deck: Vec<usize>,
+    /// The one type of project on show, if you picked one.
+    only: Option<String>,
+    /// Only the awake projects, or only the napping ones, if you picked a side.
+    side: Option<Side>,
+    /// When you last picked a focus or a side, and how far the row of choices has unfolded.
+    chose: f32,
+    row: f32,
+    /// Two cards that may be here from the other side: one you just moved there, until you're done with it, and
+    /// the one the picked glory belongs to, until you move on.
+    kept: Option<usize>,
+    guest: Option<usize>,
+    /// Projects closed today, and when.
+    finished: Vec<(usize, f32)>,
+    /// When the help card came up, if it's up.
+    help: Option<f32>,
+    /// The hello on the way in, while it shows.
+    hi: bool,
+    at: usize,
+    pos: f32,
+    open: bool,
+    grow: f32,
+    /// The picked glory, always one from the front card; and since when the deck is due to move to it.
+    win: Option<usize>,
+    follow: Option<f32>,
+    /// Selected row in an open card.
+    cursor: Target,
+    edit: Option<Edit>,
+    undo: Vec<Undo>,
+    flight: Option<Flight>,
+    blooms: Vec<Bloom>,
+    said: Option<(String, f32)>,
+    offer: Option<Offer>,
+    bye: Option<(usize, f32)>,
+    /// Each project's top line as shown: how far it's lit, and how much of it is in glory colours.
+    lines: Vec<(f32, f32)>,
+    /// The furthest each line has been, so adding work never shortens it.
+    held: Vec<f32>,
+    /// The row the notes start on.
+    notes_y: i32,
+    /// The source has something newer; and a new day began.
+    stale: bool,
+    /// The calendar couldn't be read, and you've been told.
+    blind: bool,
+    morning: bool,
+    size: (i32, i32),
+    /// Where things were last drawn, so a ring starts from its checkbox.
+    spots: Vec<(Target, f32, f32)>,
+    quit: bool,
+}
+
+/// What a card's face tells the screen: where its rows are and where the typing cursor sits.
+#[derive(Default)]
+struct Marks { spots: Vec<(Target, i32, i32)>, caret: Option<(i32, i32)> }
+
+fn tint(kind: &str) -> C {
+    hex(match kind {
+        "dev" => 0x7CC4EC,
+        "hardware" => 0xE6C08A,
+        "machine learning" => 0x8AD6B8,
+        "learning" | "on call" => 0xE8A79A,
+        "3D printing" => 0xD9A0C0,
+        "tickets" | "network" => 0x8FA8F0,
+        "people" => 0x8AD6B8,
+        _ => 0xB9A5E8,
+    })
+}
+fn accent(p: &Project) -> C { tint(p.types.first().map_or("", |t| t.as_str())) }
+fn note_hue(n: usize) -> C { spectrum(0.1 + n as f32 * 0.17) }
+fn ease(t: f32) -> f32 { 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3) }
+fn length(mins: u32) -> String {
+    match (mins / 60, mins % 60) { (0, 0) => String::new(), (0, m) => format!("{m} min"), (h, 0) => format!("{h} h"), (h, m) => format!("{h} h {m}") }
+}
+fn count(n: usize) -> String {
+    ["none", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"].get(n).map_or(n.to_string(), |s| s.to_string())
+}
+fn plain(s: &str, c: C) -> Ink { s.chars().map(|ch| (ch, c, 0)).collect() }
+
+/// Pull a size like `15m` or `2h` out of typed text.
+fn sized(s: &str) -> (String, Option<u32>) {
+    let mut mins = None;
+    let kept: Vec<&str> = s.split_whitespace().filter(|w| {
+        let (n, by) = if let Some(n) = w.strip_suffix('m') { (n, 1) } else if let Some(n) = w.strip_suffix('h') { (n, 60) } else { return true };
+        match n.parse::<u32>() { Ok(n) if n < 1000 => { mins = Some(n * by); false } _ => true }
+    }).collect();
+    (kept.join(" "), mins)
+}
+
+/// The big title's letters, in pixels. The dot on the i is a golf ball and is drawn on its own.
+const GIMME: [&[&str]; 5] = [
+    &[".#####.", "#######", "##...##", "##.....", "##.####", "##.####", "##...##", "#######", ".#####."],
+    &["", "", "", "##", "##", "##", "##", "##", "##"],
+    &["", "", "", "#########.", "##########", "##..##..##", "##..##..##", "##..##..##", "##..##..##"],
+    &["", "", "", "#########.", "##########", "##..##..##", "##..##..##", "##..##..##", "##..##..##"],
+    &["", "", "", ".#####.", "##...##", "#######", "##.....", "##...##", ".#####."],
+];
+const GIMME_W: i32 = 44;
+
+/// "Gimme" in big glory letters. They hop into place one after the other, then the ball drops onto the i.
+/// `x` is in cells, `y` in pixels, and `t` is seconds since it appeared.
+fn gimme(cv: &mut Canvas, x: i32, y: i32, t: f32) {
+    let mut dot = |px: i32, py: i32, c: C, a: f32| {
+        if px >= 0 && px < cv.w && py >= 0 && py < cv.h * 2 {
+            let p = &mut cv.px[(py / 2 * cv.w + px) as usize];
+            p.half[(py % 2) as usize] = mix(p.half[(py % 2) as usize], c, a);
+        }
+    };
+    // A shape between two pixel rows is shared between them, so slow moves stay smooth.
+    let mut place = |px: i32, py: f32, c: C, a: f32| {
+        let (row, part) = (py.floor(), py - py.floor());
+        dot(px, row as i32, c, a * (1.0 - part));
+        if part > 0.0 { dot(px, row as i32 + 1, c, a * part) }
+    };
+    for shadow in [true, false] {
+        let mut left = x;
+        for (n, letter) in GIMME.iter().enumerate() {
+            let k = ((t - n as f32 * 0.07) / 0.45).clamp(0.0, 1.0) - 1.0;
+            // Overshoots a little, then settles.
+            let up = 1.0 + 2.7 * k.powi(3) + 1.7 * k.powi(2);
+            let (drop, a) = ((1.0 - up) * 7.0, ((k + 1.0) * 3.0).min(1.0));
+            for (r, row) in letter.iter().enumerate() {
+                for (i, _) in row.char_indices().filter(|c| c.1 == '#') {
+                    let px = left + i as i32;
+                    let py = (y + r as i32) as f32 + drop;
+                    if shadow { place(px, py + 1.0, hex(0x0A0F13), a * 0.8) }
+                    else {
+                        let c = spectrum(0.04 + (px - x) as f32 / GIMME_W as f32 * 0.8);
+                        place(px, py, mix(c, [255.0; 3], 0.38 - r as f32 * 0.045), a);
+                    }
+                }
+            }
+            left += letter.last().unwrap().len() as i32 + 2;
+        }
+    }
+    // One drop and two smaller bounces.
+    let b = t - 0.55;
+    if b > 0.0 {
+        let hop = |b: f32, long: f32, high: f32| high * (1.0 - (2.0 * b / long - 1.0).powi(2));
+        let high = if b < 0.22 { 10.0 * (1.0 - (b / 0.22).powi(2)) } else if b < 0.46 { hop(b - 0.22, 0.24, 3.0) } else if b < 0.62 { hop(b - 0.46, 0.16, 1.2) } else { 0.0 };
+        for (dx, dy, c) in [(0, 0, 0xFFFFFF), (1, 0, 0xF1F5F6), (0, 1, 0xDCE4E7), (1, 1, 0xB9C6CC)] {
+            place(x + 9 + dx, (y + dy) as f32 - high, hex(c), 1.0);
+        }
+    }
+}
+
+/// How long the row of focuses stays open after you last picked one.
+const CHOOSE: f32 = 2.0;
+/// How many focuses show the rest of the time.
+const FEW: usize = 4;
+/// Awake and napping: the eye icons that come with Nerd Fonts, which Ghostty has built in.
+const EYE: &str = "\u{ea70}";
+const SHUT: &str = "\u{eae7}";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Side { Awake, Napping }
+
+impl App {
+    fn new(profile: Profile) -> Self {
+        let day = profile.source.load();
+        let deck = (0..day.projects.len()).filter(|&p| !day.projects[p].hidden && day.projects[p].status != DONE).collect();
+        let finished = day.projects.iter().enumerate().filter_map(|(p, o)| Some((p, o.closed?))).collect();
+        let mut app = App {
+            hellos: day.hellos, ideas: day.ideas, writer: None, ask_at: Instant::now(), answer: None,
+            profile, reminder: day.reminder, weather: day.weather, week: day.week, outside: None, notes: vec![], hues: 0, items: day.items, people: day.people,
+            notes_open: false, sheet: 0.0, only: None, side: None, chose: -9.0, row: 0.0, kept: None, guest: None, finished, help: None, hi: true,
+            now: 0.0, deck, projects: day.projects, at: 0, pos: -0.6,
+            open: false, grow: 0.0, win: None, follow: None, cursor: Now(0), edit: None, undo: vec![], flight: None, blooms: vec![],
+            said: None, offer: None, bye: None, lines: vec![], held: vec![], notes_y: 0, stale: false, blind: false, morning: false, size: (0, 0), spots: vec![], quit: false,
+        };
+        app.take_notes(&day.notes);
+        app.held = (0..app.projects.len()).map(|p| app.share(p).max(app.projects[p].held)).collect();
+        app.lines = (0..app.projects.len()).map(|p| app.line(p)).collect();
+        app.pick_front();
+        app
+    }
+
+    fn part(hour: u32) -> usize { match hour { 5..=11 => 0, 12..=17 => 1, 18..=22 => 2, _ => 3 } }
+
+    fn closed(&self) -> usize { self.items.iter().filter(|i| i.done.is_some_and(|d| self.today(d))).count() }
+    /// How much of a project's work is done, 0 to 1. Finished steps count toward their item.
+    fn share(&self, p: usize) -> f32 {
+        let items = self.project_items(p);
+        let done: f32 = items.iter().map(|&i| {
+            let steps = &self.items[i].steps;
+            let finished = steps.iter().filter(|s| s.done.is_some()).count() as f32;
+            match self.items[i].done {
+                Some(_) => 1.0,
+                // An item is only all done once it's marked done itself.
+                None => 0.9 * finished / steps.len().max(1) as f32,
+            }
+        }).sum();
+        done / items.len().max(1) as f32
+    }
+    /// Where a project's top line is heading. Only a card with nothing left gets the full length and the glory colours.
+    fn line(&self, p: usize) -> (f32, f32) {
+        let share = self.share(p);
+        if share >= 1.0 { (1.0, 1.0) } else { (share.max(self.held[p]).min(0.94), 0.0) }
+    }
+    /// Every small thing on the deck, of the picked type. Napping projects count as much as awake ones: the two take
+    /// turns, and so do the projects, so a small thing can bring any of them back.
+    fn small(&self) -> Vec<usize> {
+        let mut seen: Vec<(usize, usize, usize)> = vec![];
+        let mut out: Vec<_> = (0..self.items.len()).filter(|&i| {
+            let it = &self.items[i];
+            it.quick && self.fits(it.project) && it.done.is_none_or(|d| self.now - d < LINGER || self.today(d))
+        }).map(|i| {
+            let p = self.items[i].project;
+            let at = seen.iter().position(|s| s.0 == p).unwrap_or_else(|| {
+                let rank = seen.iter().filter(|s| self.awake(s.0) == self.awake(p)).count();
+                seen.push((p, rank, 0));
+                seen.len() - 1
+            });
+            seen[at].2 += 1;
+            ((seen[at].2, seen[at].1, !self.awake(p)), i)
+        }).collect();
+        out.sort();
+        out.into_iter().map(|o| o.1).collect()
+    }
+    /// Quick wins on show: open ones, and closed ones still having their moment.
+    fn wins(&self) -> Vec<usize> {
+        self.small().into_iter().filter(|&i| self.items[i].done.is_none_or(|d| self.now - d < LINGER)).collect()
+    }
+    fn open_wins(&self) -> Vec<usize> { self.wins().into_iter().filter(|&i| self.items[i].done.is_none()).collect() }
+    fn picked_win(&self) -> Option<usize> { self.win.filter(|i| self.open_wins().contains(i)) }
+
+    fn left_on(&self, p: usize) -> Vec<usize> { self.project_items(p).into_iter().filter(|&i| self.items[i].done.is_none()).collect() }
+    /// What space finishes on the main screen: the picked glory, or the only thing left on the front card.
+    fn within_reach(&self) -> Option<usize> {
+        self.picked_win().or_else(|| match self.left_on(*self.shown().get(self.at)?)[..] { [only] => Some(only), _ => None })
+    }
+
+    /// After the cards moved: pick a glory from the front card, or none if it has none.
+    fn pick_front(&mut self) {
+        let front = self.shown().get(self.at).copied();
+        let here = |i: &usize| Some(self.items[*i].project) == front;
+        self.win = self.picked_win().filter(here).or_else(|| self.open_wins().into_iter().find(here));
+        self.follow = None;
+    }
+    /// After the pick moved: bring its card to the front.
+    fn follow_pick(&mut self) {
+        self.follow = None;
+        let project = self.picked_win().map(|i| self.items[i].project);
+        self.host(project.filter(|&p| !self.near(p)).or(self.guest.filter(|&g| Some(g) == project)));
+        if let Some(at) = self.shown().iter().position(|&p| Some(p) == project) {
+            self.at = at;
+            // Go whichever way round is shorter.
+            let n = self.shown().len() as f32;
+            self.pos += ((self.at as f32 - self.pos) / n).round() * n;
+        }
+    }
+    /// One card over. The deck goes round at both ends.
+    fn turn(&mut self, by: i32) {
+        let n = self.shown().len() as i32;
+        if n < 2 { return }
+        let to = self.at as i32 + by;
+        self.at = to.rem_euclid(n) as usize;
+        self.pos += (self.at as i32 - to) as f32;
+        if self.guest != Some(self.shown()[self.at]) { self.host(None) }
+    }
+    /// Let a card from the other side join in, or see the last one off. The front card stays where it is.
+    fn host(&mut self, guest: Option<usize>) {
+        if self.guest == guest { return }
+        let front = self.shown().get(self.at).copied();
+        self.guest = guest;
+        let shown = self.shown();
+        let at = shown.iter().position(|&p| Some(p) == front).unwrap_or(self.at.min(shown.len().saturating_sub(1)));
+        self.pos += at as f32 - self.at as f32;
+        self.at = at;
+    }
+    /// How far a card is from the middle of the screen, going round whichever way is shorter.
+    fn away(&self, i: usize, n: usize) -> f32 {
+        let (d, n) = (i as f32 - self.pos, n as f32);
+        // The front card belongs where it's heading, also with only two cards.
+        if i == self.at { d } else { d - (d / n).round() * n }
+    }
+    fn project_items(&self, p: usize) -> Vec<usize> { (0..self.items.len()).filter(|&i| self.items[i].project == p).collect() }
+    fn id(&self, i: usize) -> String { format!("{}-{}", self.projects[self.items[i].project].key, self.items[i].n) }
+    /// Awake is what you're working on. Waiting, resting and someday all count as napping.
+    fn awake(&self, p: usize) -> bool { self.projects[p].status == 0 }
+    /// Whether a project is on the side you're looking at.
+    fn near(&self, p: usize) -> bool {
+        self.side.is_none_or(|s| self.awake(p) == (s == Side::Awake)) || [self.kept, self.guest].contains(&Some(p))
+    }
+    /// Still on the deck, and of the picked type.
+    fn fits(&self, p: usize) -> bool {
+        self.deck.contains(&p) && self.only.as_ref().is_none_or(|t| self.projects[p].types.contains(t))
+    }
+    /// Whether there are both awake and napping projects to tell apart.
+    fn sides(&self) -> bool {
+        self.deck.iter().any(|&p| self.awake(p)) && self.deck.iter().any(|&p| !self.awake(p))
+    }
+    /// Whether a project belongs on screen: still on the deck, on this side, and of the picked type.
+    fn shows(&self, p: usize) -> bool {
+        self.near(p) && self.fits(p)
+    }
+    fn shown(&self) -> Vec<usize> { self.deck.iter().copied().filter(|&p| self.shows(p)).collect() }
+    /// Every type among the cards on this side of the deck.
+    fn types(&self) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        let live = |t: &String| self.deck.iter().any(|&p| self.near(p) && self.projects[p].types.contains(t));
+        // In project order, so the names keep their places as cards come and go.
+        for t in self.projects.iter().flat_map(|p| &p.types) { if !out.contains(t) && live(t) { out.push(t.clone()) } }
+        out
+    }
+    /// Everything, only what's awake, only what's napping. The picked type stays if there's any of it.
+    fn turn_over(&mut self) {
+        self.chose = self.now;
+        if self.side.is_none() && !self.sides() {
+            return self.say(if self.deck.iter().any(|&p| self.awake(p)) { "Nothing is napping." } else { "Nothing is awake right now." });
+        }
+        (self.kept, self.guest) = (None, None);
+        self.side = match self.side { None => Some(Side::Awake), Some(Side::Awake) if self.sides() => Some(Side::Napping), _ => None };
+        if self.only.as_ref().is_some_and(|t| !self.types().contains(t)) { self.only = None }
+        (self.at, self.pos, self.open) = (0, -0.8, false);
+        self.pick_front();
+    }
+    /// Make sure a project is on show, whatever was picked.
+    fn reveal(&mut self, p: usize) {
+        if !self.near(p) { self.side = None }
+        if !self.shows(p) { self.only = None }
+    }
+    /// Done with a card that changed sides: let it go there.
+    fn let_go(&mut self) {
+        let Some(p) = self.kept.take() else { return };
+        if self.near(p) { return }
+        let name = self.projects[p].name.clone();
+        self.say(if self.awake(p) { format!("{name} is awake again.") } else { format!("{name} is napping now.") });
+        if !self.deck.iter().any(|&p| self.near(p)) { self.side = None }
+        self.at = self.at.min(self.shown().len().saturating_sub(1));
+        self.pos = self.at as f32;
+    }
+    fn pick_type(&mut self, only: Option<String>) {
+        self.chose = self.now;
+        if self.only == only { return }
+        self.only = only;
+        (self.kept, self.guest) = (None, None);
+        (self.at, self.pos, self.open) = (0, -0.8, false);
+        self.pick_front();
+    }
+    /// Pass a change on. If it can't be made anymore, say why and show how things really are.
+    fn send(&mut self, c: Change) -> Option<u32> {
+        match self.profile.source.send(&c) {
+            Ok(n) => n,
+            Err(why) => { self.stale = true; self.say(why); None }
+        }
+    }
+    /// Look for changes made elsewhere. Says whether there were any.
+    fn look(&mut self) -> bool {
+        let (news, morning) = self.profile.source.news();
+        self.stale |= news;
+        self.morning |= morning;
+        let trouble = self.profile.source.trouble();
+        let mut said = trouble.is_some();
+        while let Some(word) = self.outside.as_ref().and_then(|o| o.try_recv().ok()) {
+            said = true;
+            match word {
+                outside::Word::Weather(w) => self.weather = w,
+                outside::Word::People(known) => {
+                    let taken: Vec<String> = self.projects.iter().map(|p| p.key.clone()).collect();
+                    self.people = outside::handles(known, &taken);
+                }
+                outside::Word::Week(Ok(w)) => { self.week = w.into_iter().map(|e| (e, String::new())).collect(); self.blind = false }
+                // Once is enough; the calendar is tried again every few minutes.
+                outside::Word::Week(Err(e)) => if !std::mem::replace(&mut self.blind, true) { self.say(format!("No calendar: {e}")) },
+            }
+        }
+        if let Some(t) = trouble { self.say(t) }
+        self.ask();
+        // Not under your hands: whatever you're typing gets finished first.
+        if !self.stale || self.edit.is_some() || self.notes_open || self.bye.is_some() { return said }
+        self.stale = false;
+        let day = self.profile.source.load();
+        self.refresh(day);
+        true
+    }
+
+    /// Have today's text written if there's none yet. If that doesn't work out, the built-in text does for now.
+    fn ask(&mut self) {
+        match self.answer.as_ref().map(|a| a.try_recv()) {
+            Some(Err(TryRecvError::Empty)) => return,
+            Some(Ok(Some(text))) => { self.profile.source.keep_words(&text); self.stale = true; self.answer = None }
+            Some(_) => { self.answer = None; self.ask_at = Instant::now() + Duration::from_secs(30 * 60) }
+            None => {}
+        }
+        if self.ask_at > Instant::now() { return }
+        self.ask_at = Instant::now() + Duration::from_secs(60);
+        if let Some(to) = &self.writer && let Some(q) = self.profile.source.wants_words() { self.answer = Some(words::ask(to.clone(), q)) }
+    }
+
+    /// Take in a new version of the day. Things are matched by name and number, so the screen stays where it was.
+    fn refresh(&mut self, day: data::Day) {
+        let morning = std::mem::take(&mut self.morning);
+        let front = self.shown().get(self.at).map(|&p| self.projects[p].key.clone());
+        let project = |p: usize| day.projects.iter().position(|o| o.key == self.projects[p].key);
+        let item = |i: usize| {
+            let p = project(self.items[i].project)?;
+            day.items.iter().position(|o| o.project == p && o.n == self.items[i].n)
+        };
+        let step = |i: usize, k: usize| {
+            let to = item(i)?;
+            Some((to, day.items[to].steps.iter().position(|s| s.text == self.items[i].steps[k].text)?))
+        };
+        let target = |t: Target| Some(match t {
+            Now(p) => Now(project(p)?), About(p) => About(project(p)?), Item(i) => Item(item(i)?),
+            Step(i, k) => { let (i, k) = step(i, k)?; Step(i, k) }
+            NewItem(p) => NewItem(project(p)?), NewStep(i) => NewStep(item(i)?), Note(n) => Note(n),
+        });
+        let undo = self.undo.iter().filter_map(|u| Some(match *u {
+            Undo::Hidden(slot, p) => Undo::Hidden(slot, project(p)?),
+            Undo::Closed(t) => Undo::Closed(target(t)?),
+            Undo::Finished { card, slot, status } => Undo::Finished { card: project(card)?, slot, status },
+        })).collect();
+        let (win, cursor) = (self.win.and_then(item), target(self.cursor));
+        let (kept, guest) = (self.kept.and_then(project), self.guest.and_then(project));
+        let offer = self.offer.take().and_then(|o| Some(Offer { item: item(o.item)?, leaving: o.leaving.and_then(|l| Some((item(l.0)?, l.1))), ..o }));
+        let flight = self.flight.take().and_then(|f| Some(Flight { card: project(f.card)?, ..f }));
+        let spots = self.spots.iter().filter_map(|s| Some((target(s.0)?, s.1, s.2))).collect();
+        let was = |key: &str| self.projects.iter().position(|o| o.key == key);
+        let lines: Vec<_> = day.projects.iter().map(|p| was(&p.key).map(|i| self.lines[i])).collect();
+        let on = |p: &Project| !p.hidden && p.status != DONE;
+        let mut deck: Vec<usize> = if morning { vec![] } else { self.deck.iter().filter_map(|&p| project(p)).filter(|&p| on(&day.projects[p])).collect() };
+        deck.extend((0..day.projects.len()).filter(|&p| on(&day.projects[p])).filter(|p| !deck.contains(p)).collect::<Vec<_>>());
+        let finished = (0..day.projects.len()).filter_map(|p| {
+            let ago = day.projects[p].closed?;
+            let known = self.finished.iter().find(|f| project(f.0) == Some(p)).map(|f| f.1).filter(|_| !morning);
+            Some((p, known.unwrap_or(self.now + ago)))
+        }).collect();
+        // What was already done keeps its time; what someone else finished just now gets its moment.
+        let mut items = day.items;
+        for it in &mut items {
+            let old = self.items.iter().find(|o| o.n == it.n && self.projects[o.project].key == day.projects[it.project].key);
+            let time = |new: Option<f32>, old: Option<Option<f32>>| match (new, old) {
+                (Some(_), Some(Some(t))) if !morning => Some(t),
+                (Some(_), Some(None)) => Some(self.now),
+                (Some(t), _) => Some(self.now + t),
+                (None, _) => None,
+            };
+            it.done = time(it.done, old.map(|o| o.done));
+            for s in &mut it.steps { s.done = time(s.done, old.and_then(|o| o.steps.iter().find(|p| p.text == s.text)).map(|s| s.done)) }
+        }
+        (self.undo, self.win, self.offer, self.flight, self.spots, self.deck, self.finished) = (undo, win, offer, flight, spots, deck, finished);
+        (self.items, self.projects, self.reminder) = (items, day.projects, day.reminder);
+        (self.hellos, self.ideas) = (day.hellos, day.ideas);
+        if self.outside.is_none() { (self.weather, self.week, self.people) = (day.weather, day.week, day.people) }
+        (self.kept, self.guest) = (kept, guest);
+        self.take_notes(&day.notes);
+        self.held = (0..self.projects.len()).map(|p| self.share(p).max(self.projects[p].held)).collect();
+        self.lines = lines.into_iter().enumerate().map(|(p, l)| l.unwrap_or_else(|| self.line(p))).collect();
+        let shown = self.shown();
+        match shown.iter().position(|&p| Some(&self.projects[p].key) == front.as_ref()) {
+            Some(at) => { self.pos += at as f32 - self.at as f32; self.at = at }
+            None => { self.at = self.at.min(shown.len().saturating_sub(1)); self.open = false }
+        }
+        if self.picked_win().is_none() && self.follow.is_none() { self.pick_front() }
+        match cursor { Some(c) => self.cursor = c, None => self.home() }
+    }
+
+    fn take_notes(&mut self, notes: &[String]) {
+        let old = std::mem::take(&mut self.notes);
+        for n in notes {
+            let text = n.trim_start();
+            let depth = (n.len() - text.len()) / 2;
+            let hue = old.iter().find(|o| o.text == text).map(|o| o.hue).unwrap_or_else(|| { self.hues += 1; self.hues });
+            self.notes.push(Line { text: text.into(), depth, hue });
+        }
+        self.tidy();
+    }
+    /// How long ago the planner's day began, in seconds.
+    fn since_dawn() -> f32 {
+        let t = Local::now() - Days::minutes(270);
+        t.num_seconds_from_midnight() as f32
+    }
+    fn today(&self, at: f32) -> bool { at >= self.now - Self::since_dawn() }
+
+    /// Rows of an open card: its two texts, its items, and the steps of the item the cursor is on.
+    fn rows(&self, p: usize) -> Vec<Target> {
+        let mut rows = vec![Now(p), About(p)];
+        for i in self.project_items(p) {
+            rows.push(Item(i));
+            if self.unfolded(i) { rows.extend((0..self.items[i].steps.len()).map(|k| Step(i, k))) }
+        }
+        rows
+    }
+    fn unfolded(&self, i: usize) -> bool {
+        matches!(self.cursor, Item(n) | Step(n, _) if n == i)
+    }
+    /// Put the cursor of the front card on the picked glory if it's there, or else on its first open item.
+    fn home(&mut self) {
+        if let Some(&p) = self.shown().get(self.at) {
+            let picked = self.picked_win().filter(|&i| self.items[i].project == p);
+            let first = || self.project_items(p).into_iter().find(|&i| self.items[i].done.is_none());
+            self.cursor = picked.or_else(first).map_or(Now(p), Item);
+        }
+    }
+
+    fn tick(&mut self, dt: f32) {
+        self.now += dt;
+        let go = |v: &mut f32, to: f32, speed: f32| {
+            *v += (to - *v) * (1.0 - (-dt * speed).exp());
+            if (to - *v).abs() < 0.004 { *v = to }
+        };
+        go(&mut self.pos, self.at as f32, 9.0);
+        go(&mut self.grow, self.open as u8 as f32, 11.0);
+        go(&mut self.sheet, self.notes_open as u8 as f32, 11.0);
+        go(&mut self.row, (self.now - self.chose < CHOOSE) as u8 as f32, 9.0);
+        if self.now > OPEN { self.hi = false }
+        for p in 0..self.lines.len() {
+            self.held[p] = self.held[p].max(self.share(p));
+            let (far, glory) = self.line(p);
+            go(&mut self.lines[p].0, far, 4.0);
+            // The colours arrive once the line has reached the end.
+            if glory == 0.0 || self.lines[p].0 > 0.97 { go(&mut self.lines[p].1, glory, 2.5) }
+        }
+        let now = self.now;
+        self.blooms.retain(|b| now - b.at < BLOOM);
+        if self.flight.as_ref().is_some_and(|f| now - f.at > if f.way == Way::Closed { RISE } else { THROW }) { self.flight = None }
+        if let Some(o) = &mut self.offer {
+            if o.leaving.is_some_and(|l| now - l.1 > THROW) { o.leaving = None }
+        }
+        if self.follow.is_some_and(|at| now - at > LINGER) { self.follow_pick() }
+        if self.bye.is_some_and(|b| now - b.1 > BYE) { self.quit = true }
+    }
+
+    fn moving(&self) -> bool {
+        let fresh = |d: Option<f32>| d.is_some_and(|d| self.now - d < LINGER + 1.0);
+        self.pos != self.at as f32
+            || self.grow != self.open as u8 as f32
+            || (0..self.lines.len()).any(|p| self.lines[p] != self.line(p))
+            || self.bye.is_some()
+            || self.hi
+            || self.follow.is_some()
+            || self.row > 0.0 || self.now - self.chose < CHOOSE
+            || self.help.is_some_and(|at| self.now - at < 0.6)
+            || self.sheet != self.notes_open as u8 as f32
+            || self.finished.iter().any(|f| self.now - f.1 < 1.2)
+            || !self.blooms.is_empty()
+            || self.flight.is_some()
+            || self.offer.as_ref().is_some_and(|o| self.now - o.at < if o.first { 1.6 } else { 0.8 } || o.leaving.is_some())
+            || self.said.as_ref().is_some_and(|s| self.now - s.1 < 1.0)
+            || self.items.iter().any(|i| fresh(i.done) || i.steps.iter().any(|s| fresh(s.done)))
+    }
+
+    fn say(&mut self, s: impl Into<String>) { self.said = Some((s.into(), self.now)) }
+
+    /// Send a change that others may have made impossible. Says whether they did.
+    fn stopped(&mut self, c: Change) -> bool {
+        let was = std::mem::take(&mut self.stale);
+        self.send(c);
+        let stopped = self.stale;
+        self.stale |= was;
+        stopped
+    }
+
+    // ── Closing things ─────────────────────────────────────────────────────
+
+    fn close(&mut self, t: Target) {
+        let now = self.now;
+        match t {
+            Item(i) if self.items[i].done.is_none() => {
+                let seen = self.items[i].steps.iter().map(|s| s.text.clone()).collect();
+                if self.stopped(Change::Closed(self.id(i), Some(seen))) { return }
+                self.items[i].done = Some(now);
+                for s in &mut self.items[i].steps { s.done.get_or_insert(now); }
+            }
+            Step(i, k) if self.items[i].steps[k].done.is_none() => {
+                self.items[i].steps[k].done = Some(now);
+                if self.stopped(Change::StepDone(self.id(i), self.items[i].steps[k].text.clone(), true)) { return }
+            }
+            Item(_) | Step(..) => return self.reopen(t),
+            _ => return,
+        }
+        let (x, y) = self.spots.iter().rev().find(|s| s.0 == t).map_or((self.size.0 as f32 / 2.0, self.size.1 as f32), |s| (s.1, s.2));
+        let reach = if matches!(t, Item(_)) { 62.0 } else { 20.0 };
+        self.blooms.push(Bloom { x, y, at: now, reach });
+        self.undo.push(Undo::Closed(t));
+        let (Item(i) | Step(i, _)) = t else { return };
+        let it = &self.items[i];
+        if let Step(..) = t {
+            if it.steps.iter().all(|s| s.done.is_some()) && it.done.is_none() {
+                self.say(format!("That was the last step of #{}.", self.id(i)));
+            }
+            return;
+        }
+        let name = it.done_name.clone().unwrap_or_else(|| format!("“{}”", cut(&self.bare(&it.text), 40)));
+        let (p, yours) = (it.project, it.yours);
+        let project = self.projects[p].name.clone();
+        let left = || self.items.iter().filter(|o| o.project == p && o.done.is_none());
+        // Only say something when there is something true worth saying.
+        if self.items.iter().all(|o| !o.quick || o.done.is_some()) {
+            let big = self.items.iter().filter(|o| o.done.is_none()).count();
+            if self.profile.enough || big == 0 { self.say("That's all the small things. Go make some music.") }
+            else { self.say(format!("That's all the small things. There's still {} bigger to pick from.", if big == 1 { "one thing".into() } else { format!("{} things", count(big)) })) }
+        } else if left().count() == 0 {
+            self.say(format!("{name} is done, and that was the last open thing on {project}."));
+        } else if yours && !left().any(|o| o.yours) {
+            self.say(format!("{name} is done, so nothing on {project} is waiting on you now."));
+        }
+    }
+
+    fn reopen(&mut self, t: Target) {
+        match t {
+            Item(i) => {
+                let was = self.items[i].done.take();
+                let mut open = vec![];
+                for s in &mut self.items[i].steps { if s.done == was { s.done = None; open.push(s.text.clone()) } }
+                self.send(Change::Reopened(self.id(i), open));
+            }
+            Step(i, k) => {
+                self.items[i].steps[k].done = None;
+                self.items[i].done = None;
+                self.send(Change::StepDone(self.id(i), self.items[i].steps[k].text.clone(), false));
+            }
+            _ => {}
+        }
+        // Taking something back is the one thing that shortens the line.
+        if let Item(i) | Step(i, _) = t {
+            let p = self.items[i].project;
+            self.held[p] = self.share(p);
+        }
+    }
+
+    /// Close a whole card. Everything on it has to be finished first.
+    fn finish(&mut self, p: usize) {
+        let name = self.projects[p].name.clone();
+        let left = self.items.iter().filter(|i| i.project == p && (i.done.is_none() || i.steps.iter().any(|s| s.done.is_none()))).count();
+        if left > 0 {
+            let mut n = count(left);
+            n[..1].make_ascii_uppercase();
+            let things = if left == 1 { "thing" } else { "things" };
+            return self.say(format!("{n} {things} to finish on {name} before it can close."));
+        }
+        if self.stopped(Change::Status(self.projects[p].key.clone(), STATUS[DONE].into())) { return }
+        let slot = self.deck.iter().position(|&d| d == p).unwrap_or(0);
+        self.undo.push(Undo::Finished { card: p, slot, status: self.projects[p].status });
+        self.projects[p].status = DONE;
+        self.finished.push((p, self.now));
+        self.flight = Some(Flight { card: p, at: self.now, way: Way::Closed });
+        let (w, h) = self.size;
+        let middle = if w >= 100 { (w - (w * 3 / 10).clamp(32, 44)) as f32 / 2.0 } else { w as f32 / 2.0 };
+        self.blooms.push(Bloom { x: middle, y: h as f32 * 0.9, at: self.now, reach: 120.0 });
+        self.blooms.push(Bloom { x: middle, y: h as f32 * 0.9, at: self.now + 0.18, reach: 90.0 });
+        self.remove_card(p);
+        self.say(format!("{name} is finished. All of it."));
+    }
+
+    /// Take a card off the deck; the next one slides over into the gap.
+    fn remove_card(&mut self, p: usize) {
+        self.deck.retain(|&d| d != p);
+        (self.kept, self.guest) = (None, None);
+        self.open = false;
+        let n = self.shown().len();
+        self.pos = if self.at < n { self.at as f32 - 0.7 } else { self.at as f32 };
+        self.at = self.at.min(n.saturating_sub(1));
+        self.pick_front();
+    }
+
+    fn return_card(&mut self, p: usize, slot: usize) {
+        self.deck.insert(slot.min(self.deck.len()), p);
+        self.reveal(p);
+        self.at = self.shown().iter().position(|&d| d == p).unwrap_or(0);
+        self.pos = self.at as f32;
+        self.flight = Some(Flight { card: p, at: self.now, way: Way::Back });
+        self.pick_front();
+        self.home();
+    }
+
+    /// The next small thing after `from`, or the one before it, going round at the ends.
+    fn next_offer(&self, from: Option<usize>, back: bool) -> Option<usize> {
+        let small: Vec<usize> = self.small().into_iter().filter(|&i| self.items[i].done.is_none() && (1..=QUICK).contains(&self.items[i].mins)).collect();
+        let n = small.len();
+        let Some(here) = small.iter().position(|&i| Some(i) == from) else { return small.first().copied() };
+        if n < 2 { None } else { Some(small[(here + if back { n - 1 } else { 1 }) % n]) }
+    }
+
+    fn leave(&mut self) {
+        let clock = Local::now();
+        let late = clock.hour() >= 21 || clock.hour() < 5;
+        let fits: Vec<usize> = (0..BYES.len()).filter(|&i| match BYES[i].3 {
+            When::Any => true, When::Night => late, When::Did => self.closed() > 0,
+        }).collect();
+        self.bye = Some((fits[clock.timestamp_subsec_micros() as usize % fits.len()], self.now));
+    }
+
+    // ── Typing ─────────────────────────────────────────────────────────────
+
+    fn start(&mut self, target: Target) {
+        let text: Vec<char> = match target {
+            Now(p) => self.projects[p].now.chars().collect(),
+            About(p) => self.projects[p].about.chars().collect(),
+            Item(i) => self.items[i].text.chars().collect(),
+            Step(i, k) => self.items[i].steps[k].text.chars().collect(),
+            Note(n) => self.notes[n].text.chars().collect(),
+            _ => vec![],
+        };
+        self.edit = Some(Edit { cur: text.len(), target, text, pick: 0 });
+    }
+
+    /// Keep what was typed. Anything left empty stays as it was.
+    fn keep(&mut self) {
+        let Some(e) = self.edit.take() else { return };
+        let typed = e.text.iter().collect::<String>().trim().to_string();
+        if typed.is_empty() { return }
+        match e.target {
+            Now(p) => { self.projects[p].now = typed.clone(); self.send(Change::Now(self.projects[p].key.clone(), typed)); }
+            About(p) => { self.projects[p].about = typed.clone(); self.send(Change::About(self.projects[p].key.clone(), typed)); }
+            Step(i, k) => {
+                let was = std::mem::replace(&mut self.items[i].steps[k].text, typed.clone());
+                if was != typed { self.send(Change::StepReworded(self.id(i), was, typed)); }
+            }
+            Note(n) => self.notes[n].text = typed,
+            Item(i) => {
+                let (text, mins) = sized(&typed);
+                let it = &mut self.items[i];
+                let new = !text.is_empty() && text != it.text;
+                if new { it.text = text.clone(); it.done_name = None }
+                if let Some(m) = mins { it.mins = m; it.quick = m <= QUICK || !it.yours }
+                if new { self.send(Change::Reworded(self.id(i), text)); }
+                if let Some(m) = mins { self.send(Change::Sized(self.id(i), m)); }
+            }
+            NewItem(p) => {
+                let (text, mins) = sized(&typed);
+                if text.is_empty() { return }
+                let n = self.project_items(p).iter().map(|&i| self.items[i].n).max().unwrap_or(0) + 1;
+                self.items.push(data::Item {
+                    project: p, n, text, detail: vec![], done_name: None, mins: mins.unwrap_or(0), yours: true,
+                    quick: mins.is_some_and(|m| m <= QUICK), done: None, steps: vec![],
+                });
+                let i = self.items.len() - 1;
+                self.cursor = Item(i);
+                let (project, text) = (self.projects[p].key.clone(), self.items[i].text.clone());
+                if let Some(n) = self.send(Change::Added { project, text, mins, agent: false }) { self.items[i].n = n }
+            }
+            NewStep(i) => {
+                self.items[i].steps.push(data::Step { text: typed.clone(), done: None });
+                self.items[i].done = None;
+                self.send(Change::StepAdded(self.id(i), typed));
+                self.cursor = Step(i, self.items[i].steps.len() - 1);
+            }
+        }
+    }
+
+    /// Open items that share words with the line being typed, best match first.
+    fn related(&self) -> Vec<usize> {
+        const DULL: [&str; 14] = ["the", "and", "for", "with", "that", "this", "about", "from", "into", "some", "have", "one", "ask", "get"];
+        let Some(e) = &self.edit else { return vec![] };
+        let line = e.text.iter().collect::<String>().to_lowercase();
+        let words: Vec<&str> = line.split(' ').filter(|w| !w.starts_with('#'))
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+            .filter(|w| w.chars().count() > 2 && !DULL.contains(w)).collect();
+        let mut hits: Vec<(usize, usize)> = (0..self.items.len()).filter(|&i| self.items[i].done.is_none() && !line.contains(&format!("#{}", self.id(i)))).map(|i| {
+            let p = &self.projects[self.items[i].project];
+            let about = format!("{} {} {} {}", self.items[i].text, p.name, p.key, p.types.join(" ")).to_lowercase();
+            (words.iter().filter(|w| about.split(|c: char| !c.is_alphanumeric()).any(|a| a.starts_with(**w))).count(), i)
+        }).filter(|h| h.0 > 0).collect();
+        hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+        hits.into_iter().map(|h| h.1).take(5).collect()
+    }
+
+    fn hint(&self, i: usize) -> Hint {
+        let p = self.items[i].project;
+        Hint { insert: format!("#{}", self.id(i)), what: self.bare(&self.items[i].text), c: accent(&self.projects[p]), item: Some(i) }
+    }
+
+    /// Completions for the `@project` or `#item` being typed, and where it starts.
+    fn suggest(&self) -> (usize, Vec<Hint>) {
+        let Some(e) = &self.edit else { return (0, vec![]) };
+        let from = e.text[..e.cur].iter().rposition(|&c| c == ' ').map_or(0, |i| i + 1);
+        let word: String = e.text[from..e.cur].iter().collect::<String>().to_lowercase();
+        let mut out = vec![];
+        if let Some(q) = word.strip_prefix('@') {
+            for p in &self.projects {
+                if p.key.contains(q) || p.name.to_lowercase().contains(q) {
+                    out.push(Hint { insert: format!("@{}", p.key), what: p.name.clone(), c: accent(p), item: None });
+                }
+            }
+            let mut who: Vec<Hint> = self.people.iter().filter(|p| p.key.contains(q) || p.name.to_lowercase().contains(q))
+                .map(|p| Hint { insert: format!("@{}", p.key), what: p.name.clone(), c: hex(PERSON), item: None }).collect();
+            // Names that start with what was typed come first, and people always get a place in the list.
+            let late = |h: &Hint| !h.insert[1..].starts_with(q);
+            out.sort_by_key(late);
+            who.sort_by_key(late);
+            out.truncate(5 - who.len().min(2));
+            out.extend(who);
+            out.sort_by_key(late);
+        } else if let Some(q) = word.strip_prefix('#') {
+            let near = self.related();
+            let mut hits: Vec<usize> = (0..self.items.len()).filter(|&i| self.id(i).contains(q) || self.items[i].text.to_lowercase().contains(q)).collect();
+            hits.sort_by_key(|&i| (self.items[i].done.is_some(), !near.contains(&i), !self.id(i).starts_with(q)));
+            out.extend(hits.into_iter().map(|i| self.hint(i)));
+        }
+        if out.iter().any(|o| o.insert == word) { out.clear() }
+        out.truncate(5);
+        (from, out)
+    }
+
+    // ── Notes ──────────────────────────────────────────────────────────────
+
+    fn open_notes(&mut self) {
+        self.hues += 1;
+        self.notes.insert(0, Line { text: String::new(), depth: 0, hue: self.hues });
+        self.notes_open = true;
+        self.start(Note(0));
+    }
+
+    fn close_notes(&mut self) {
+        self.edit = None;
+        self.notes_open = false;
+        for n in &mut self.notes { n.text = n.text.trim().into() }
+        self.notes.retain(|n| !n.text.is_empty());
+        self.tidy();
+        self.send(Change::Notes(self.notes.iter().map(|n| "  ".repeat(n.depth) + &n.text).collect()));
+    }
+
+    /// No point sits more than one level under the line above it, and points take their note's hue.
+    fn tidy(&mut self) {
+        let (mut above, mut hue) = (None::<usize>, 0);
+        for n in &mut self.notes {
+            n.depth = n.depth.min(above.map_or(0, |d| d + 1));
+            if n.depth == 0 { hue = n.hue } else { n.hue = hue }
+            above = Some(n.depth);
+        }
+    }
+
+    /// Move a line and everything under it to another level.
+    fn indent(&mut self, n: usize, to: usize) {
+        let was = self.notes[n].depth;
+        let to = if n == 0 { 0 } else { to.min(self.notes[n - 1].depth + 1).min(3) };
+        let end = (n + 1..self.notes.len()).find(|&k| self.notes[k].depth <= was).unwrap_or(self.notes.len());
+        for l in &mut self.notes[n..end] { l.depth = (l.depth + to).saturating_sub(was).min(3) }
+        if to == 0 && was > 0 { self.hues += 1; self.notes[n].hue = self.hues }
+        self.tidy();
+    }
+
+    fn note_key(&mut self, k: KeyCode, n: usize) {
+        use KeyCode::*;
+        let Some(e) = &self.edit else { return };
+        let (cur, text) = (e.cur, e.text.clone());
+        self.notes[n].text = text.iter().collect();
+        let depth = self.notes[n].depth;
+        let blank = text.iter().all(|&c| c == ' ');
+        match k {
+            // At the start of a line tab makes a sub-point; anywhere else, or when it can't, it puts the card away.
+            Tab if cur == 0 && n > 0 && depth < 3 && depth <= self.notes[n - 1].depth => self.indent(n, depth + 1),
+            Tab => self.close_notes(),
+            BackTab => self.indent(n, depth.saturating_sub(1)),
+            Enter if blank => if depth > 0 { self.indent(n, depth - 1) },
+            Enter => {
+                self.notes[n].text = text[..cur].iter().collect();
+                // Under a note that has points, the new line becomes its first point.
+                let depth = if self.notes.get(n + 1).is_some_and(|l| l.depth > depth) { depth + 1 } else { depth };
+                let hue = if depth > 0 { self.notes[n].hue } else { self.hues += 1; self.hues };
+                self.notes.insert(n + 1, Line { text: text[cur..].iter().collect::<String>().trim_start().into(), depth, hue });
+                self.start(Note(n + 1));
+                self.edit.as_mut().unwrap().cur = 0;
+            }
+            // At the start of a line: step out a level first, then join the line above.
+            Backspace if depth > 0 => self.indent(n, depth - 1),
+            Backspace if n > 0 => {
+                let at = self.notes[n - 1].text.chars().count();
+                let rest = self.notes.remove(n).text;
+                self.notes[n - 1].text += &rest;
+                self.tidy();
+                self.start(Note(n - 1));
+                self.edit.as_mut().unwrap().cur = at;
+            }
+            Backspace if blank && self.notes.len() > 1 => { self.notes.remove(0); self.tidy(); self.start(Note(0)) }
+            Up if n > 0 => self.start(Note(n - 1)),
+            Down if n + 1 < self.notes.len() => self.start(Note(n + 1)),
+            Esc => self.close_notes(),
+            _ => {}
+        }
+    }
+
+    // ── Keys ───────────────────────────────────────────────────────────────
+
+    fn type_key(&mut self, k: KeyCode, ctrl: bool) {
+        use KeyCode::*;
+        let (from, hints) = self.suggest();
+        let e = self.edit.as_mut().unwrap();
+        match k {
+            Char('a') if ctrl => e.cur = 0,
+            Char('e') if ctrl => e.cur = e.text.len(),
+            Char('u') if ctrl => { e.text.drain(..e.cur); e.cur = 0 }
+            Char('w') if ctrl => {
+                let end = e.cur;
+                while e.cur > 0 && e.text[e.cur - 1] == ' ' { e.cur -= 1 }
+                while e.cur > 0 && e.text[e.cur - 1] != ' ' { e.cur -= 1 }
+                e.text.drain(e.cur..end);
+            }
+            Char(c) if !ctrl => { e.text.insert(e.cur, c); e.cur += 1; e.pick = 0 }
+            Backspace if e.cur > 0 => { e.cur -= 1; e.text.remove(e.cur); e.pick = 0 }
+            Left => e.cur = e.cur.saturating_sub(1),
+            Right => e.cur = (e.cur + 1).min(e.text.len()),
+            Home => e.cur = 0,
+            End => e.cur = e.text.len(),
+            Down if !hints.is_empty() => e.pick = (e.pick + 1) % hints.len(),
+            Up if !hints.is_empty() => e.pick = (e.pick + hints.len() - 1) % hints.len(),
+            Tab | Enter if !hints.is_empty() => {
+                let done: Vec<char> = format!("{} ", hints[e.pick.min(hints.len() - 1)].insert).chars().collect();
+                let len = done.len();
+                e.text.splice(from..e.cur, done);
+                e.cur = from + len;
+                e.pick = 0;
+            }
+            _ => match (e.target, k) {
+                (Note(n), _) => self.note_key(k, n),
+                (_, Enter) => self.keep(),
+                (_, Esc) => self.edit = None,
+                _ => {}
+            },
+        }
+    }
+
+    fn key(&mut self, k: KeyCode, ctrl: bool) {
+        use KeyCode::*;
+        if self.bye.is_some() { self.quit = true; return }
+        // Typing cuts the hello short.
+        if self.hi { self.hi = false; self.now = self.now.max(OPEN) }
+        if self.help.take().is_some() { return }
+        // Don't keep a key waiting for the deck.
+        if self.follow.is_some() { self.follow_pick() }
+        // While typing, a question mark is just a question mark, unless a note is still empty.
+        let asks = match &self.edit { None => true, Some(e) => matches!(e.target, Note(_)) && e.text.is_empty() };
+        if k == F(1) || (k == Char('?') && asks) { self.help = Some(self.now); return }
+        if self.edit.is_some() { return self.type_key(k, ctrl) }
+        if let Some(o) = &self.offer {
+            let item = o.item;
+            match k {
+                Char('q') | Esc => self.offer = None,
+                Char(' ') | Enter => { self.offer = None; self.close(Item(item)); self.pick_front() }
+                Right | Left | Char('g' | 'l' | 'h') => {
+                    let back = matches!(k, Left | Char('h'));
+                    if let Some(next) = self.next_offer(Some(item), back) {
+                        self.offer = Some(Offer { first: false, item: next, at: self.now, leaving: Some((item, self.now)), back });
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let shown = self.shown();
+        let card = shown.get(self.at).copied();
+        match k {
+            Char('q') => return self.leave(),
+            Char('g') => return match self.next_offer(None, false) {
+                Some(item) => self.offer = Some(Offer { first: true, item, at: self.now, leaving: None, back: false }),
+                None if self.profile.enough => self.say("Nothing small is left. That's a good day."),
+                None => self.say("Nothing small is left."),
+            },
+            Char('n') => return self.open_notes(),
+            Char('z') => return self.turn_over(),
+            Char('f' | 'F') => {
+                // All, then each type in turn.
+                let types = self.types();
+                let here = self.only.as_ref().and_then(|t| types.iter().position(|o| o == t)).map_or(0, |i| i + 1);
+                let n = types.len() + 1;
+                let to = (here + if k == Char('f') { 1 } else { n - 1 }) % n;
+                return self.pick_type(if to == 0 { None } else { Some(types[to - 1].clone()) });
+            }
+            Char(d @ '0'..='9') => {
+                let to = d as usize - '0' as usize;
+                if to == 0 { self.pick_type(None) } else if let Some(t) = self.types().get(to - 1) { self.pick_type(Some(t.clone())) }
+                return;
+            }
+            Right | Char('l') => { self.turn(1); self.pick_front(); return self.home() }
+            Left | Char('h') => { self.turn(-1); self.pick_front(); return self.home() }
+            Char('u') => return match self.undo.pop() {
+                Some(Undo::Hidden(slot, card)) => { self.send(Change::Hidden(self.projects[card].key.clone(), false)); self.return_card(card, slot) }
+                Some(Undo::Finished { card, slot, status }) => {
+                    self.projects[card].status = status;
+                    self.finished.retain(|f| f.0 != card);
+                    self.send(Change::Status(self.projects[card].key.clone(), STATUS[status].into()));
+                    self.return_card(card, slot);
+                }
+                Some(Undo::Closed(t)) => {
+                    self.reopen(t);
+                    if let (Item(i), false) = (t, self.open) {
+                        self.reveal(self.items[i].project);
+                        self.win = Some(i); self.follow_pick() }
+                }
+                None => {}
+            },
+            _ => {}
+        }
+        match (k, card) {
+            (Char('x'), Some(card)) => {
+                let slot = self.deck.iter().position(|&d| d == card).unwrap_or(0);
+                self.send(Change::Hidden(self.projects[card].key.clone(), true));
+                self.undo.push(Undo::Hidden(slot, card));
+                self.flight = Some(Flight { card, at: self.now, way: Way::Thrown });
+                self.remove_card(card);
+            }
+            (Char('c'), Some(card)) => self.finish(card),
+            (_, Some(p)) if self.open => {
+                let rows = self.rows(p);
+                let here = rows.iter().position(|&r| r == self.cursor).unwrap_or(0);
+                match k {
+                    Down | Char('j') => self.cursor = rows[(here + 1).min(rows.len() - 1)],
+                    Up | Char('k') => self.cursor = rows[here.saturating_sub(1)],
+                    Char(' ') => self.close(self.cursor),
+                    Enter | Char('e') => self.start(self.cursor),
+                    Char('a') => self.start(NewItem(p)),
+                    Tab | Char('+') => if let Item(i) | Step(i, _) = self.cursor { self.start(NewStep(i)) },
+                    // Closing a card has its own key, so the round leaves out "done".
+                    Char('s') => {
+                        // It stays in your hands until you put it down, awake or not.
+                        self.kept = Some(p);
+                        self.projects[p].status = (self.projects[p].status + 1) % DONE;
+                        self.send(Change::Status(self.projects[p].key.clone(), STATUS[self.projects[p].status].into()));
+                    }
+                    Char('r') => self.say("This is where your last session would pick up again."),
+                    Char('p') => self.say("This is where ph would open the repo."),
+                    Esc => { self.open = false; self.let_go(); self.pick_front() }
+                    _ => {}
+                }
+            }
+            // The list goes round at both ends.
+            (Down | Char('j') | Up | Char('k'), _) => {
+                let wins = self.open_wins();
+                let n = wins.len();
+                if n == 0 { return }
+                let down = matches!(k, Down | Char('j'));
+                let to = match self.picked_win().and_then(|p| wins.iter().position(|&i| i == p)) {
+                    Some(here) => (here + if down { 1 } else { n - 1 }) % n,
+                    None => if down { 0 } else { n - 1 },
+                };
+                self.win = Some(wins[to]);
+                self.follow_pick();
+            }
+            (Char(' '), _) => if let Some(i) = self.picked_win() {
+                self.close(Item(i));
+                // Next: another glory on this card, or else the one below it in the list.
+                let wins = self.open_wins();
+                let same = wins.iter().find(|&&o| self.items[o].project == self.items[i].project);
+                let below = self.wins().into_iter().skip_while(|&o| o != i).find(|o| wins.contains(o));
+                self.win = same.copied().or(below).or(wins.first().copied());
+                self.follow = Some(self.now);
+            } else if let Some(i) = self.within_reach() {
+                // Stay here: with that done, the card itself can be closed.
+                self.close(Item(i));
+            } else if let Some(p) = card {
+                match self.left_on(p).len() {
+                    0 => self.say("Nothing left here. c closes the card."),
+                    n => self.say(format!("There are {} things open here. Enter lets you pick one.", count(n))),
+                }
+            },
+            (Tab, _) => self.open_notes(),
+            (Enter, Some(_)) => { self.open = true; self.home() }
+            _ => {}
+        }
+    }
+
+    // ── Letters ────────────────────────────────────────────────────────────
+
+    /// A line as it reads: markdown applied, `@project` and `#item` in their colours.
+    fn rich(&self, s: &str, base: C) -> Ink { self.marked(s, base, false) }
+    /// The words alone, without their markdown.
+    fn bare(&self, s: &str) -> String { self.rich(s, hex(TEXT)).iter().map(|l| l.0).collect() }
+
+    /// `raw` keeps the markers on show, faintly, for text being typed.
+    fn marked(&self, s: &str, base: C, raw: bool) -> Ink {
+        let c: Vec<char> = s.chars().collect();
+        let n = c.len();
+        let (mut style, mut marker, mut colour) = (vec![0u8; n], vec![false; n], vec![base; n]);
+        let word = |i: usize| c.get(i).is_some_and(|c| c.is_ascii_alphanumeric());
+        let mut i = 0;
+        while i < n {
+            let mut step = 1;
+            for (d, bits) in [("**", BOLD), ("__", BOLD), ("~~", STRIKE), ("`", 0), ("*", ITAL), ("_", ITAL)] {
+                let d: Vec<char> = d.chars().collect();
+                let l = d.len();
+                // Markers hug their words from outside, so synth_stats() and 2*3 stay as they are.
+                let opens = !marker[i] && c[i..].starts_with(&d) && i + l < n && c[i + l] != ' ' && c[i + l] != d[0] && (i == 0 || !word(i - 1));
+                if !opens { continue }
+                let closes = |&j: &usize| !marker[j] && c[j..].starts_with(&d) && c[j - 1] != ' ' && !word(j + l) && (l == 2 || c.get(j + 1) != Some(&d[0]));
+                let Some(j) = (i + l + 1..=n - l).find(closes) else { continue };
+                for k in i..j + l {
+                    if k < i + l || k >= j { marker[k] = true } else { style[k] |= bits; if bits == 0 { colour[k] = hex(0x9FD3C0) } }
+                }
+                step = if bits == 0 { j + l - i } else { l };
+                break;
+            }
+            i += step;
+        }
+        let mut at = 0;
+        for w in c.split(|&c| c == ' ') {
+            let lead = w.iter().take_while(|c| !c.is_alphanumeric() && !matches!(c, '@' | '#')).count();
+            let trail = w.iter().rev().take_while(|c| !c.is_alphanumeric()).count();
+            if lead + trail < w.len() {
+                let name: String = w[lead..w.len() - trail].iter().collect();
+                if let Some(to) = self.refers(&name) { for k in at + lead..at + w.len() - trail { colour[k] = to } }
+            }
+            at += w.len() + 1;
+        }
+        (0..n).filter(|&i| raw || !marker[i]).map(|i| (c[i], if marker[i] { hex(FAINT) } else { colour[i] }, style[i])).collect()
+    }
+
+    /// The colour of a reference, faint once its item is closed.
+    fn refers(&self, name: &str) -> Option<C> {
+        if let Some(k) = name.strip_prefix('@') {
+            let person = || self.people.iter().any(|p| p.key == k).then(|| hex(PERSON));
+            return self.projects.iter().find(|p| p.key == k).map(accent).or_else(person);
+        }
+        let k = name.strip_prefix('#')?;
+        let i = (0..self.items.len()).find(|&i| self.id(i) == k)?;
+        Some(if self.items[i].done.is_some() { hex(FAINT) } else { accent(&self.projects[self.items[i].project]) })
+    }
+
+    /// Light runs through a closed item's words and leaves them faint.
+    fn swept(&self, mut ink: Ink, done: Option<f32>) -> Ink {
+        let Some(d) = done else { return ink };
+        let front = (self.now - d) / 0.95 * (ink.len() as f32 + 16.0);
+        for (i, l) in ink.iter_mut().enumerate() {
+            let k = (front - i as f32) / 16.0;
+            if k > 0.0 { l.1 = mix(spectrum(0.12 + k.min(1.0) * 0.7), hex(FAINT), k.powi(3)) }
+        }
+        ink
+    }
+
+    fn mark(&self, done: Option<f32>, small: bool, on: bool) -> &'static str {
+        match done {
+            None if on && !small => "◎",
+            None => if small { "◦" } else { "◯" },
+            Some(d) if self.now - d < 0.16 && !small => "◎",
+            _ => if small { "•" } else { "●" },
+        }
+    }
+
+    /// The text being typed, with its cursor.
+    fn typed(&self) -> Ink {
+        let e = self.edit.as_ref().unwrap();
+        let mut ink = self.marked(&e.text.iter().collect::<String>(), hex(TEXT), true);
+        ink.insert(e.cur, ('▏', hex(GOLD), 0));
+        ink
+    }
+
+    fn editing(&self, t: Target) -> bool { self.edit.as_ref().is_some_and(|e| e.target == t) }
+
+    /// Draw the open editor into a card; returns the next free row.
+    fn typed_into(&self, f: &mut Face, m: &mut Marks, x: i32, y: i32, w: usize) -> i32 {
+        let mut y = y;
+        for l in chunks(&self.typed(), w) {
+            if let Some(at) = l.iter().position(|c| c.0 == '▏') {
+                m.caret = Some((x + l[..at].iter().map(|c| wide(c.0)).sum::<i32>(), y));
+            }
+            f.ink(x, y, &l, false);
+            y += 1;
+        }
+        y
+    }
+
+    // ── Drawing ────────────────────────────────────────────────────────────
+
+    fn face(&self, p: usize, w: i32, h: i32, big: bool) -> (Face, Marks) {
+        let project = &self.projects[p];
+        let (a, text, soft, faint) = (accent(project), hex(TEXT), hex(SOFT), hex(FAINT));
+        let (mut f, mut m) = (Face::new(w, h), Marks::default());
+        let inner = (w - 6).max(8) as usize;
+        let moved = if big { [STATUS[project.status], &project.moved].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ") } else { project.moved.clone() };
+        f.put(3, 1, &cut(&project.types.join(" · "), inner.saturating_sub(moved.width() + 2)), a, false);
+        f.right(1, &moved, faint);
+        f.put(3, 3, &project.name, text, true);
+        let mut y = 5;
+        if big && self.editing(Now(p)) { y = self.typed_into(&mut f, &mut m, 3, y, inner) } else {
+            for l in flow(&self.rich(&project.now, if big && self.cursor == Now(p) { text } else { soft }), inner).iter().take(3) { f.ink(3, y, l, false); y += 1 }
+        }
+        y += 1;
+        if big && (h > 22 || self.cursor == About(p)) {
+            if self.editing(About(p)) { y = self.typed_into(&mut f, &mut m, 3, y, inner.min(72)) } else {
+                for l in flow(&self.rich(&project.about, if self.cursor == About(p) { text } else { faint }), inner.min(72)) { f.ink(3, y, &l, false); y += 1 }
+            }
+            y += 1;
+        }
+        let gap = if big && h > 26 { 2 } else { 1 };
+        let reach = self.within_reach();
+        let mut items = self.project_items(p);
+        // There's little room on a closed card, so what's finished makes way for what's open.
+        if !big { items.sort_by_key(|&i| self.items[i].done.is_some_and(|d| self.now - d > LINGER)) }
+        // Whatever doesn't fit is counted on the last row. The picked item always gets a place.
+        let room = (h - 2 - y).max(0);
+        let picked = if big { items.iter().position(|&i| self.unfolded(i)) } else { items.iter().position(|&i| reach == Some(i)) };
+        let tall = |i: usize| if big && self.unfolded(i) {
+            let it = &self.items[i];
+            let words: usize = it.detail.iter().map(|d| flow(&self.rich(d, faint), inner.saturating_sub(4).clamp(10, 72)).len()).sum();
+            gap + (words + it.steps.len() + self.editing(NewStep(i)) as usize) as i32
+        } else { gap };
+        let adding = if big && self.editing(NewItem(p)) { 2 } else { 0 };
+        let whole = items.iter().map(|&i| tall(i)).sum::<i32>() - (gap - 1) + adding <= room;
+        let mut rest = vec![];
+        if !whole {
+            // On an open card the list moves along with the cursor; on a closed one the picked item takes the last place.
+            // The count goes on the row under the list, which is otherwise left empty.
+            let fits = |l: &[usize]| l.iter().map(|&i| tall(i)).sum::<i32>() <= room - adding;
+            let at = if adding > 0 { items.len().saturating_sub(1) } else { picked.unwrap_or(0) };
+            let mut from = 0;
+            if big { while from < at && !fits(&items[from..=at]) { from += 1 } }
+            let mut to = (from + 1).min(items.len());
+            while to < items.len() && fits(&items[from..=to]) { to += 1 }
+            let mut on = items[from..to].to_vec();
+            if !big && at >= to && let Some(last) = on.last_mut() { *last = items[at] }
+            rest = items.iter().copied().filter(|i| !on.contains(i)).collect();
+            items = on;
+        }
+        for i in items {
+            if y >= h - 2 { break }
+            let it = &self.items[i];
+            let on = if big { self.cursor == Item(i) } else { !self.open && reach == Some(i) };
+            f.put(3, y, self.mark(it.done, false, on), a, false);
+            m.spots.push((Item(i), 3, y));
+            let mut tail = if it.done.is_some() { "done".into() } else if it.yours { length(it.mins) } else { "agent".to_string() };
+            if big && !it.steps.is_empty() && it.done.is_none() {
+                tail = format!("{}/{}   {tail}", it.steps.iter().filter(|s| s.done.is_some()).count(), it.steps.len());
+            }
+            if big { tail = format!("{tail}   {}", self.id(i)) }
+            let room = inner.saturating_sub(4 + tail.width());
+            if big && self.editing(Item(i)) {
+                y = self.typed_into(&mut f, &mut m, 5, y, room) - 1;
+            } else {
+                let ink = clip(self.rich(&it.text, if on { text } else { soft }), room);
+                f.ink(5, y, &self.swept(ink, it.done), on);
+            }
+            f.right(y, &tail, faint);
+            y += 1;
+            if big && self.unfolded(i) {
+                for l in it.detail.iter().flat_map(|d| flow(&self.rich(d, faint), inner.saturating_sub(4).clamp(10, 72))) {
+                    if y >= h - 2 { break }
+                    f.ink(5, y, &l, false);
+                    y += 1;
+                }
+                for (k, s) in it.steps.iter().enumerate() {
+                    if y >= h - 2 { break }
+                    let on = self.cursor == Step(i, k);
+                    f.put(5, y, self.mark(s.done, true, on), a, on);
+                    m.spots.push((Step(i, k), 5, y));
+                    if self.editing(Step(i, k)) { y = self.typed_into(&mut f, &mut m, 7, y, inner - 6) } else {
+                        let ink = clip(self.rich(&s.text, if on { text } else { mix(soft, faint, 0.4) }), inner - 6);
+                        f.ink(7, y, &self.swept(ink, s.done), on);
+                        y += 1;
+                    }
+                }
+                if self.editing(NewStep(i)) {
+                    f.put(5, y, "◦", a, false);
+                    y = self.typed_into(&mut f, &mut m, 7, y, inner - 6);
+                }
+            }
+            y += gap - 1;
+        }
+        if !rest.is_empty() && y < h - 1 {
+            let open = rest.iter().filter(|&&i| self.items[i].done.is_none()).count();
+            let more = if open > 0 { format!("and {open} more") } else { format!("and {} done", rest.len()) };
+            f.put(5, y.min(h - 2), &more, faint, false);
+            y += 1;
+        }
+        if big && self.editing(NewItem(p)) {
+            f.put(3, y, "◯", a, false);
+            y = self.typed_into(&mut f, &mut m, 5, y, inner - 4) + 1;
+        }
+        if big {
+            // Notes that mention this project or one of its items.
+            let (at, tag) = (format!("@{}", project.key), format!("#{}-", project.key));
+            let about: Vec<_> = self.notes.iter().filter(|n| n.text.contains(&at) || n.text.contains(&tag)).collect();
+            if y + 1 < h - 2 && !about.is_empty() {
+                y += 1;
+                for note in &about {
+                    if y >= h - 2 { break }
+                    f.put(3, y, "◎", note_hue(note.hue), false);
+                    f.ink(5, y, &clip(self.rich(&note.text, mix(soft, faint, 0.4)), inner - 4), false);
+                    y += 1;
+                }
+            }
+        }
+        (f, m)
+    }
+
+    /// The notes card: an outline on the left, and on the right what it could link to.
+    fn notes_face(&self, w: i32, h: i32) -> (Face, Option<(i32, i32)>) {
+        let (text, soft, faint) = (hex(TEXT), hex(SOFT), hex(FAINT));
+        let mut f = Face::new(w, h);
+        let roomy = w >= 84;
+        let lw = if roomy { w * 6 / 10 } else { w - 3 };
+        f.put(3, 1, "notes", text, true);
+
+        // Lay every line out first, then scroll so the one being typed stays in view.
+        let mut rows: Vec<(i32, Option<(&str, C)>, Ink)> = vec![];
+        let mut caret = None;
+        for (n, line) in self.notes.iter().enumerate() {
+            if n > 0 && line.depth == 0 && h > 20 { rows.push((0, None, vec![])) }
+            let x = 3 + line.depth as i32 * 3;
+            let room = (lw - x - 2).max(6) as usize;
+            let hue = note_hue(line.hue);
+            let typing = self.editing(Note(n));
+            let lines = if typing { chunks(&self.typed(), room) } else {
+                flow(&self.rich(&line.text, if line.depth == 0 { soft } else { mix(soft, faint, 0.3) }), room)
+            };
+            for (k, l) in lines.into_iter().enumerate() {
+                if typing { if let Some(at) = l.iter().position(|c| c.0 == '▏') {
+                    caret = Some((x + 2 + l[..at].iter().map(|c| wide(c.0)).sum::<i32>(), rows.len() as i32));
+                } }
+                let bullet = if k > 0 { None } else if line.depth == 0 { Some(("◎", hue)) } else { Some(("◦", mix(hue, faint, 0.25))) };
+                rows.push((x, bullet, l));
+            }
+        }
+        let fits = (h - 5).max(1);
+        let skip = caret.map_or(0, |c| (c.1 - fits + 1).max(0));
+        for (k, (x, bullet, l)) in rows.iter().enumerate().skip(skip as usize).take(fits as usize) {
+            let y = 3 + k as i32 - skip;
+            if let Some((b, c)) = bullet { f.put(*x, y, b, *c, false) }
+            f.ink(x + 2, y, l, false);
+        }
+        let caret = caret.map(|(x, y)| (x, 3 + y - skip));
+
+        if roomy {
+            let (x, room) = (lw + 2, (w - lw - 5) as usize);
+            let (_, hints) = self.suggest();
+            let linking = !hints.is_empty();
+            let pick = self.edit.as_ref().map_or(0, |e| e.pick.min(hints.len().saturating_sub(1)));
+            let list = if linking { hints } else { self.related().into_iter().map(|i| self.hint(i)).collect() };
+            let mut y = 3;
+            if !list.is_empty() {
+                f.put(x, 1, if linking { "Link to" } else { "Sounds like" }, text, true);
+                for (n, hint) in list.iter().enumerate() {
+                    if y + 1 >= h - 4 { break }
+                    let on = linking && n == pick;
+                    f.put(x, y, &hint.insert, hint.c, on);
+                    f.put(x, y + 1, &cut(&hint.what, room), if on { text } else { faint }, false);
+                    y += 2;
+                    // The picked item shows a little more of itself.
+                    if let (true, Some(i)) = (on, hint.item) {
+                        let it = &self.items[i];
+                        let mut more = vec![self.projects[it.project].name.clone(), if it.yours { length(it.mins) } else { "agent".into() }];
+                        if !it.steps.is_empty() { more.push(format!("{} steps", it.steps.len())) }
+                        if it.done.is_some() { more.push("done".into()) }
+                        f.put(x, y, &cut(&more.join(" · "), room), faint, false);
+                        y += 1;
+                    }
+                    y += 1;
+                }
+            }
+        }
+        (f, caret)
+    }
+
+    /// A few words in the shadow of a glory. `shown` fades it; `out` sends the rings past the edges of the screen.
+    fn glory(cv: &mut Canvas, (phrase, sound, means): (&str, &str, &str), shown: f32, turn: f32, out: f32) {
+        let (w, h) = (cv.w, cv.h);
+        let under = [sound, means].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+        let (mx, my) = (w as f32 / 2.0, h as f32);
+        let half = (phrase.width().max(under.width()) as f32 / 2.0 + 3.0).min(mx) + out * w as f32 * 0.7;
+        let tall = 7.0 + out * h as f32 * 1.3;
+        let far = 15.0 + out * 14.0;
+        cv.shade(|x, y, c| {
+            let d = round_box(x - mx, y - my, half, tall, 7.0 + out * h as f32).max(0.0);
+            let wave = d / 11.0 - turn;
+            // The words sit in the shadow, so the middle stays dark.
+            let rim = (d / 7.0).min(1.0);
+            mix(c, spectrum(wave), shown * 0.7 * rim * rim * (-d / far).exp() * (0.7 + 0.3 * (wave * std::f32::consts::TAU).cos()))
+        });
+        let words = shown * (1.0 - out * 25.0).max(0.0);
+        if words > 0.02 {
+            for (y, s, c, bold) in [(h / 2 - 1, phrase, TEXT, true), (h / 2 + 1, under.as_str(), SOFT, false)] {
+                cv.put((w - s.width() as i32) / 2, y, s, mix(hex(DARK), hex(c), words), bold, false);
+            }
+        }
+    }
+
+    /// The keys that matter on the screen you're looking at.
+    fn keys(&self) -> (&'static str, Vec<(&'static str, &'static str)>) {
+        if self.notes_open {
+            ("notes", vec![
+                ("enter", "new line"), ("tab", "sub-point, at the start of a line"), ("shift+tab", "back out a level"),
+                ("↑ ↓", "other lines"), ("@", "mention a project or a person"), ("#", "link a work item"), ("tab  esc", "put the notes away"), ("", ""),
+                ("**bold**", ""), ("_slanted_", "or *slanted*"), ("`code`", ""), ("~~gone~~", ""),
+            ])
+        } else if self.offer.is_some() {
+            ("Gimme: a short putt, 15 minutes or less", vec![("← →", "other small things"), ("space", "done"), ("esc", "not now")])
+        } else if self.open {
+            ("This card", vec![
+                ("↑ ↓", "move"), ("← →", "other cards"), ("space", "done, along with its steps"), ("enter", "edit in place"),
+                ("a", "add an item; 15m or 2h sets its size"), ("tab", "add a step"), ("s", "status"),
+                ("c", "close the card once all is done"), ("r", "resume the last session"), ("p", "open in ph"),
+                ("u", "undo"), ("esc", "back"),
+            ])
+        } else {
+            ("glories", vec![
+                ("← →", "cards"), ("↑ ↓", "little glories; the cards follow"), ("space", "done: the glory, or a card's only item"), ("enter", "open the card"),
+                ("tab", "notes"), ("g", "gimme something small"), ("f  1-9  0", "focus on one type, or all again"), ("z", "only awake, only napping, or everything"),
+                ("x", "not today"), ("c", "close the card once all is done"), ("u", "undo"), ("q", "bye"),
+            ])
+        }
+    }
+
+    fn draw(&mut self, w: i32, h: i32) -> Canvas {
+        self.size = (w, h);
+        let mut spots: Vec<(Target, f32, f32)> = vec![];
+        let mut caret: Option<(i32, i32)> = None;
+        let mut cv = Canvas::new(w, h);
+        let (night, text, soft, faint) = (hex(NIGHT), hex(TEXT), hex(SOFT), hex(FAINT));
+        let wide_screen = w >= 100;
+        let pw = if wide_screen { (w * 3 / 10).clamp(32, 44) } else { 0 };
+        let left = w - pw;
+        let shown = self.shown();
+        let week_h = if h >= 32 { 7 } else { 0 };
+        let strip = if wide_screen { 0 } else { 2 };
+        // Everything under the greeting starts at `top`; the types sit between it and the deck.
+        let top = 6;
+        let deck_y = if h >= 32 { 8 } else { 7 };
+        let deck_h = (h - deck_y - 1 - week_h - strip).max(8);
+
+        // The focused card's box, grown when it is open.
+        let (cw, ch) = ((left * 6 / 10).clamp(30, 50), (deck_h - 3).clamp(7, 12));
+        let lerp = |a: i32, b: i32| (a as f32 + (b - a) as f32 * self.grow).round() as i32;
+        let (fw, fh) = (lerp(cw, left - 6), lerp(ch, (h - top - 2).max(4)));
+        let (fx, fy) = ((left - fw) / 2, lerp(deck_y + (deck_h - ch) / 2, top));
+        let (cx, cy) = (fx as f32 + fw as f32 / 2.0, fy as f32 + fh as f32 / 2.0);
+
+        // Night sky, then the glory around the card's shadow.
+        cv.shade(|x, y, _| {
+            let base = mix(hex(0x1D2932), hex(0x141C22), y / (h * 2) as f32);
+            let d = round_box(x - cx, y - cy * 2.0, fw as f32 / 2.0, fh as f32, 8.0).max(0.0);
+            let c = spectrum(d / 13.0 + 0.02);
+            let ripple = 0.72 + 0.28 * (d / 13.0 * std::f32::consts::TAU).cos();
+            mix(base, c, 0.26 * ripple * (-d / 17.0).exp())
+        });
+
+        // Hello on the left; date, time and weather on the right.
+        let clock = Local::now();
+        let part = Self::part(clock.hour());
+        let hello = self.hellos[part].as_deref().unwrap_or(self.profile.hellos[part][clock.ordinal() as usize % 3]);
+        cv.put(3, 1, hello, text, true, false);
+        // How much is napping is nothing to be greeted with, unless you went to look.
+        let napping = self.side == Some(Side::Napping);
+        let here = self.shown().into_iter().filter(|&p| self.awake(p) != napping).count();
+        let are = if here == 1 { "thing is" } else { "things are" };
+        let mut line = match (here, napping) {
+            (0, false) => "nothing is rolling.".into(),
+            (0, true) => "nothing is napping.".into(),
+            (n, false) => format!("{} {are} rolling.", count(n)),
+            (n, true) => format!("{} {are} napping. No rush.", count(n)),
+        };
+        line[..1].make_ascii_uppercase();
+        if let Some(t) = &self.only {
+            let mut day = format!("{t} day. {line}");
+            day[..1].make_ascii_uppercase();
+            line = day;
+        }
+        cv.put(3, 2, &line, soft, false, false);
+        let right = |cv: &mut Canvas, y: i32, s: &str, c: C, bold: bool| cv.put(w - 3 - s.width() as i32, y, s, c, bold, false);
+        right(&mut cv, 1, &clock.format("%H:%M").to_string(), text, true);
+        right(&mut cv, 2, &clock.format("%a %-d %b").to_string(), soft, false);
+        right(&mut cv, 3, &self.weather, faint, false);
+        let (line, since) = match &self.said {
+            Some((s, t)) => (s.as_str(), self.now - t),
+            None => (self.reminder.as_ref().filter(|r| self.items[r.0].done.is_none()).map_or("", |r| r.1.as_str()), 9.0),
+        };
+        cv.put(3, 4, &cut(line, (w - 6) as usize), mix(night, hex(GOLD), ease(since / 0.9)), false, false);
+
+        // The focuses: a few, and how many more there are. While you're choosing, all of them.
+        if self.grow < 0.5 {
+            let y = if h >= 32 { 6 } else { 5 };
+            // At the other end, an open eye if you're only looking at what's awake, a closed one for napping.
+            // Terminals draw these two columns wide. Their room is kept, so nothing moves when one appears.
+            let end = left - 7;
+            if let Some(side) = self.side { cv.put(left - 5, y, if side == Side::Awake { EYE } else { SHUT }, text, false, false); }
+            let types = self.types();
+            let picked = self.only.as_ref().and_then(|t| types.iter().position(|o| o == t));
+            let open = self.row > 0.5;
+            let mut show: Vec<usize> = (0..types.len()).filter(|&n| open || n < FEW || picked == Some(n)).collect();
+            let long = |show: &[usize], gap: i32| 6 + show.iter().map(|&n| types[n].width() as i32 + gap).sum::<i32>() + if show.len() < types.len() { 2 } else { -gap };
+            let gap = if open && long(&show, 3) > end { 2 } else { 3 };
+            while long(&show, gap) > end && let Some(at) = show.iter().rposition(|&n| picked != Some(n)) { show.remove(at); }
+            // The ones that come and go do so softly.
+            let soft_in = |c: C| mix(night, c, (2.0 * self.row - 1.0).abs());
+            let mut x = cv.put(3, y, "all", if picked.is_none() { text } else { faint }, picked.is_none(), false) + gap;
+            for &n in &show {
+                let (t, on) = (&types[n], picked == Some(n));
+                x = cv.put(x, y, t, if on { tint(t) } else if n < FEW { faint } else { soft_in(faint) }, on, false) + gap;
+            }
+            if show.len() < types.len() { cv.put(x, y, &format!("+{}", types.len() - show.len()), soft_in(faint), false, false); }
+        }
+
+        // The week.
+        if week_h > 0 {
+            let y = h - week_h - 1;
+            let col = (left - 6) / 7;
+            for (d, (events, idea)) in self.week.iter().enumerate() {
+                let day = clock - Days::minutes(270) + Days::days(d as i64);
+                let x = 3 + d as i32 * col;
+                let room = (col - 1).max(1) as usize;
+                cv.put(x, y, &format!("{} {}", day.format("%a"), day.day()), if d == 0 { text } else { faint }, d == 0, false);
+                let mut r = y + 1;
+                // Six rows a day. The time always stays readable, and so does how much didn't fit.
+                let fits = if events.len() > 6 { 5 } else { 6 };
+                for (title, time) in events.iter().take(fits) {
+                    let title = if time.is_empty() { cut(title, room) } else { format!("{} {time}", cut(title, room.saturating_sub(6).max(1))) };
+                    cv.put(x, r, &title, soft, false, false);
+                    r += 1;
+                }
+                if events.len() > fits { cv.put(x, r, &format!("and {} more", events.len() - fits), faint, false, false); r += 1 }
+                let idea = self.ideas.iter().find(|i| i.0 == d && self.items[i.1].done.is_none()).map_or(idea, |i| &i.2);
+                // Three lines if they fit above the keys.
+                for l in wrap(idea, room).iter().filter(|l| !l.is_empty()).take((h - 1 - r).clamp(0, 3) as usize) { cv.put(x, r, &cut(l, room), hex(0x8AD6B8), false, true); r += 1 }
+            }
+        }
+
+        let calm = !self.open && self.edit.is_none() && self.offer.is_none();
+        if pw > 0 {
+            let x = left + 1;
+            let room = (pw - 5).max(10) as usize;
+            let mut y = top;
+            cv.put(x, y, "little glories", text, true, false);
+            y += 2;
+            let picked = self.picked_win();
+            let full = if h >= 32 { 3 } else { 2 };
+            // A long list shows the part around the picked one, so the notes keep their place on screen.
+            let mut wins = self.wins();
+            let cap = ((h * 6 / 10 - y) / full).max(2) as usize;
+            let mut rest = 0;
+            if wins.len() > cap {
+                let at = picked.and_then(|p| wins.iter().position(|&i| i == p)).unwrap_or(0);
+                rest = wins.len() - cap;
+                wins = wins.split_off((at + 1).saturating_sub(cap).min(rest));
+                wins.truncate(cap);
+            }
+            for i in wins {
+                let it = &self.items[i];
+                let a = accent(&self.projects[it.project]);
+                // The gap closes softly once an item has gone.
+                let left_over = it.done.map_or(9.0, |d| LINGER - (self.now - d));
+                if left_over < FOLD { y += (full as f32 * left_over / FOLD).round() as i32; continue }
+                let on = calm && picked == Some(i);
+                if it.done.is_some() { cv.glow(x, y, a, 0.5 * (left_over / LINGER)) }
+                cv.put(x, y, self.mark(it.done, false, on), a, false, false);
+                let ink = clip(self.rich(&it.text, if on { text } else { soft }), room - 2);
+                cv.ink(x + 2, y, &self.swept(ink, it.done), on);
+                let who = if it.yours { length(it.mins) } else { "an agent can do it".into() };
+                let sub = plain(&cut(&format!("{} · {who}", self.projects[it.project].name), room - 2), faint);
+                cv.ink(x + 2, y + 1, &sub, false);
+                spots.push((Item(i), x as f32 + 0.5, y as f32 * 2.0 + 1.0));
+                y += full;
+            }
+            if rest > 0 { cv.put(x + 2, y, &format!("and {rest} more"), faint, false, false); y += full - 1 }
+            // Notes, each with a ring in its own colour and its points tucked under it.
+            y += 1;
+            self.notes_y = y;
+            if y < h - 2 {
+                cv.put(x, y, "notes", text, true, false);
+                y += 1;
+                for note in &self.notes {
+                    if note.text.is_empty() { continue }
+                    if note.depth == 0 && h >= 32 { y += 1 }
+                    let (at, hue) = (x + note.depth as i32 * 2, note_hue(note.hue));
+                    for (k, l) in flow(&self.rich(&note.text, if note.depth == 0 { soft } else { faint }), (room - 2).saturating_sub(note.depth * 2).max(6)).iter().take(3).enumerate() {
+                        if y >= h - 1 { break }
+                        if k == 0 { cv.put(at, y, if note.depth == 0 { "◎" } else { "◦" }, hue, false, false); }
+                        cv.ink(at + 2, y, l, false);
+                        y += 1;
+                    }
+                }
+            }
+            // What got done today, in whatever room the notes leave; newest first, whole cards in bold, items under their short names.
+            let mut caught: Vec<(f32, C, String, bool)> = self.items.iter().filter_map(|it| {
+                let at = it.done? + LINGER;
+                let name = it.done_name.clone().unwrap_or_else(|| self.bare(&it.text));
+                (self.now >= at && self.today(at - LINGER)).then(|| (at, accent(&self.projects[it.project]), name, false))
+            }).collect();
+            caught.extend(self.finished.iter().filter(|f| self.today(f.1)).map(|&(p, at)| (at, accent(&self.projects[p]), self.projects[p].name.clone(), true)));
+            caught.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let gap = if h >= 32 { 2 } else { 1 };
+            if !caught.is_empty() && y + gap + 1 < h - 1 {
+                y += gap;
+                cv.put(x, y, "exaltations", text, true, false);
+                y += 1;
+                for (at, a, name, whole) in caught.iter().take(6.min(h - 1 - y) as usize) {
+                    let fresh = 1.0 - ease(self.now - at);
+                    if fresh > 0.0 { cv.glow(x, y, *a, 0.5 * fresh) }
+                    cv.put(x, y, "●", *a, false, false);
+                    cv.put(x + 2, y, &cut(name, room - 2), mix(if *whole { text } else { soft }, hex(GOLD), fresh), *whole, false);
+                    y += 1;
+                }
+            }
+        } else if !self.open {
+            // On a narrow screen the picked win sits on one line under the deck.
+            let y = h - 3;
+            let closing = self.wins().into_iter().filter(|&i| self.items[i].done.is_some()).max_by(|&a, &b| self.items[a].done.partial_cmp(&self.items[b].done).unwrap());
+            if let Some(i) = closing.or(self.picked_win()) {
+                let it = &self.items[i];
+                let a = accent(&self.projects[it.project]);
+                cv.put(3, y, self.mark(it.done, false, true), a, false, false);
+                let end = cv.put(5, y, "", soft, false, false);
+                let ink = clip(self.rich(&it.text, text), (w - 24).max(4) as usize);
+                cv.ink(end, y, &self.swept(ink, it.done), false);
+                right(&mut cv, y, &if it.yours { length(it.mins) } else { "agent".into() }, faint, false);
+                spots.push((Item(i), 3.5, y as f32 * 2.0 + 1.0));
+            }
+        }
+
+        // The deck, far cards first. Cards lean while they travel and stand straight once they arrive.
+        {
+            let lean = ((self.at as f32 - self.pos) * -7.0).clamp(-9.0, 9.0);
+            let mut order: Vec<usize> = (0..shown.len()).filter(|&i| self.away(i, shown.len()).abs() < 2.6).collect();
+            order.sort_by(|&a, &b| self.away(b, shown.len()).abs().total_cmp(&self.away(a, shown.len()).abs()));
+            for i in order {
+                let p = shown[i];
+                let d = self.away(i, shown.len());
+                let front = i == self.at;
+                if !front && self.grow > 0.6 { continue }
+                if self.flight.as_ref().is_some_and(|f| f.way == Way::Back && f.card == p) { continue }
+                let (w1, h1) = if front { (fw, fh) } else { (cw, ch) };
+                let (face, marks) = self.face(p, w1, h1, front && self.grow > 0.5);
+                let mut x = cx + d.clamp(-1.0, 1.0) * cw as f32 * 0.74 + (d - d.clamp(-1.0, 1.0)) * cw as f32 * 0.4;
+                let settled = lean == 0.0;
+                if settled { x = (x - w1 as f32 / 2.0).round() + w1 as f32 / 2.0 }
+                let mut yy = if front { cy } else { cy + d.abs().min(1.0) };
+                if settled { yy = (yy - h1 as f32 / 2.0).round() + h1 as f32 / 2.0 }
+                let fade = (d.abs() * 0.52).min(0.8).max(if front { 0.0 } else { self.grow });
+                cv.lined_card(&face, Pose { x, y: yy, roll: lean * (1.0 - self.grow) }, accent(&self.projects[p]), night, fade, left, Some(self.lines[p]));
+                if front {
+                    let (x0, y0) = (x - w1 as f32 / 2.0, yy - h1 as f32 / 2.0);
+                    for (it, lx, ly) in marks.spots {
+                        // On the main screen a win's ring starts from the list, not from the card.
+                        let spot = (it, x0 + lx as f32 + 0.5, (y0 + ly as f32) * 2.0 + 1.0);
+                        if self.open { spots.push(spot) } else { spots.insert(0, spot) }
+                    }
+                    if let Some((lx, ly)) = marks.caret { caret = Some((x0 as i32 + lx, y0 as i32 + ly)) }
+                }
+            }
+            if let Some(f) = &self.flight {
+                let (face, _) = self.face(f.card, cw, ch, false);
+                let a = accent(&self.projects[f.card]);
+                if f.way == Way::Closed {
+                    // Finished cards don't get thrown: they rise and turn into light.
+                    let t = ((self.now - f.at) / RISE).clamp(0.0, 1.0);
+                    let mut face = face;
+                    for l in &mut face.letters { l.3 = mix(l.3, spectrum(l.0 as f32 / cw as f32 + t), (t * 3.0).min(1.0)) }
+                    // All the way up and out through the top of the screen.
+                    let y = cy - t.powf(1.8) * (cy + ch as f32 / 2.0 + 3.0);
+                    cv.lined_card(&face, Pose { x: cx, y, roll: 0.0 }, mix(a, hex(GOLD), t), mix(night, spectrum(0.3 + t * 0.5), 0.35), t * 0.6, w, Some(self.lines[f.card]));
+                } else {
+                    let t = ((self.now - f.at) / THROW).clamp(0.0, 1.0);
+                    let away = if f.way == Way::Back { 1.0 - ease(t) } else { t * t };
+                    let pose = Pose { x: cx - away * cw as f32 * 1.3, y: cy - away * 7.0, roll: -away * 26.0 };
+                    cv.lined_card(&face, pose, a, night, away * 0.5, left, Some(self.lines[f.card]));
+                }
+            }
+            if shown.is_empty() && self.flight.is_none() {
+                let s = "Nothing here until tomorrow.";
+                cv.put((left - s.len() as i32) / 2, cy as i32, s, soft, false, false);
+            } else if self.grow < 0.3 && deck_h > ch + 2 {
+                let n = shown.len() as i32;
+                for i in 0..n {
+                    let on = i as usize == self.at;
+                    let c = if on { accent(&self.projects[shown[i as usize]]) } else { faint };
+                    cv.put((left - n * 2) / 2 + i * 2, fy + fh + 1, if on { "●" } else { "·" }, c, false, false);
+                }
+            }
+        }
+
+        // The notes card grows out of the notes list, or up from the bottom when there's no list.
+        if self.sheet > 0.0 {
+            let t = self.sheet;
+            cv.dim(hex(0x10171C), 0.6 * t);
+            let (tw, th) = ((w - 8).clamp(16, 124), (h - 6).clamp(6, 38));
+            let to = [(w - tw) / 2, (h - th) / 2, tw, th];
+            let from = if wide_screen { [left - 1, self.notes_y - 1, pw - 1, (h - self.notes_y).max(4)] } else { [to[0], h - 3, tw, 4] };
+            let [x, y, sw, sh] = std::array::from_fn(|k| (from[k] as f32 + (to[k] - from[k]) as f32 * t).round() as i32);
+            let (face, at) = if t > 0.5 { self.notes_face(sw, sh) } else { (Face::new(sw, sh), None) };
+            let pose = Pose { x: x as f32 + sw as f32 / 2.0, y: y as f32 + sh as f32 / 2.0, roll: 0.0 };
+            cv.card(&face, pose, hex(0xB9A5E8), night, 0.0, w);
+            if let Some((lx, ly)) = at { caret = Some((x + lx, y + ly)) }
+            if sw >= 84 { caret = None }
+        }
+
+        // Completions float next to the cursor, unless the notes card has them beside it.
+        let (_, hints) = self.suggest();
+        if let (Some((x, y)), false) = (caret, hints.is_empty()) {
+            let (pw, ph) = (46.min(w - 2), hints.len() as i32 + 2);
+            let mut f = Face::new(pw, ph);
+            let pick = self.edit.as_ref().map_or(0, |e| e.pick.min(hints.len() - 1));
+            for (n, Hint { insert, what, c, .. }) in hints.iter().enumerate() {
+                let y = n as i32 + 1;
+                f.put(3, y, insert, *c, n == pick);
+                let at = 3 + insert.width().max(12) as i32 + 2;
+                f.put(at, y, &cut(what, (pw - at - 2).max(4) as usize), if n == pick { text } else { faint }, false);
+            }
+            let x = (x - 2).clamp(1, (w - pw - 1).max(1));
+            let y = if y + 1 + ph < h { y + 1 } else { y - ph };
+            let pose = Pose { x: x as f32 + pw as f32 / 2.0, y: y as f32 + ph as f32 / 2.0, roll: 0.0 };
+            cv.card(&f, pose, hex(GOLD), night, 0.0, w);
+        }
+
+        // "Give me something": one small card, everything else steps back.
+        if let Some(o) = &self.offer {
+            let t = ease((self.now - o.at) / 0.6);
+            cv.dim(hex(0x10171C), if o.first { 0.72 * t } else { 0.72 });
+            let (ow, oh) = (44.min(w - 4), 11);
+            // What a gimme is, above the card: a big title when there's room, and two lines.
+            let mut about: Vec<String> = vec![];
+            for part in ["In golf, a putt too short to bother taking.".to_string(), format!("Here, {QUICK} minutes or less. You still putt.")] {
+                about.extend(wrap(&part, ow.max(10) as usize));
+            }
+            let big = w >= GIMME_W + 4 && h >= about.len() as i32 + oh + 10;
+            let title = if big { 6 } else { 2 };
+            let lines = title + about.len() as i32;
+            // On a short screen the card moves down to make room; on a tiny one the text goes.
+            let my = ((h - oh) / 2).max(lines + 2).min(h - oh - 1);
+            let first = my - 1 - lines;
+            if first >= 0 {
+                let shown = if o.first { t } else { 1.0 };
+                for y in first..first + lines {
+                    for x in (w - ow) / 2 - 2..(w + ow) / 2 + 2 { cv.set(x, y, ' ', soft, 0); }
+                }
+                if big { gimme(&mut cv, (w - GIMME_W) / 2, first * 2, if o.first { self.now - o.at } else { 9.0 }) }
+                else { cv.put((w - 5) / 2, first, "Gimme", mix(hex(0x10171C), hex(GOLD), shown), true, false); }
+                for (n, l) in about.iter().enumerate() {
+                    cv.put((w - l.width() as i32) / 2, first + title + n as i32, l, mix(hex(0x10171C), soft, shown), false, false);
+                }
+            }
+            let mx = (w - ow) / 2;
+            let (mx, my) = (mx as f32 + ow as f32 / 2.0, my as f32 + oh as f32 / 2.0);
+            let small = |i: usize| {
+                let it = &self.items[i];
+                let p = &self.projects[it.project];
+                let mut f = Face::new(ow, oh);
+                f.put(3, 1, &p.name, accent(p), false);
+                f.right(1, &length(it.mins), faint);
+                for (n, l) in flow(&self.rich(&it.text, text), ow.max(12) as usize - 6).iter().take(4).enumerate() { f.ink(3, 4 + n as i32, l, true) }
+                f.put(3, oh - 2, "space done   ←→ others   esc not now", faint, false);
+                (f, accent(p))
+            };
+            let (f, a) = small(o.item);
+            let rest = 1.0 - t;
+            // Going back, the earlier card flies in again from where it was thrown.
+            if let (true, Some((i, _))) = (o.back, o.leaving) {
+                let (under, tint) = small(i);
+                cv.card(&under, Pose { x: mx, y: my, roll: 0.0 }, tint, night, t * 0.6, w);
+            }
+            let pose = if o.back { Pose { x: mx - rest * 60.0, y: my - rest * 4.0, roll: -24.0 * rest } }
+                else { Pose { x: mx, y: my + rest * 9.0, roll: rest * 11.0 } };
+            cv.card(&f, pose, a, night, rest * 0.7, w);
+            if let (false, Some((i, at))) = (o.back, o.leaving) {
+                let t = ((self.now - at) / THROW).clamp(0.0, 1.0);
+                let (f, a) = small(i);
+                cv.card(&f, Pose { x: mx - t * t * 60.0, y: my - t * 4.0, roll: -24.0 * t }, a, night, t * 0.5, w);
+            }
+            spots.push((Item(o.item), mx, my * 2.0));
+        }
+
+        // A closed item's ring of light, passing over everything.
+        for b in &self.blooms {
+            let t = (self.now - b.at) / BLOOM;
+            if t < 0.0 { continue }
+            let (r, strength) = (ease(t) * b.reach, (1.0 - t).powi(2) * 0.75);
+            let thick = (4.0 + 7.0 * t) * (b.reach / 62.0).sqrt();
+            cv.shade(|x, y, c| {
+                let band = ((x - b.x).hypot(y - b.y) - r) / thick;
+                if band.abs() > 2.0 { return c }
+                mix(c, spectrum(0.42 + band * 0.2), strength * (-band * band * 1.6).exp())
+            });
+        }
+
+        // Help for this screen, on a card of its own.
+        if let Some(at) = self.help {
+            let t = ease((self.now - at) / 0.45);
+            cv.dim(hex(0x10171C), 0.72 * t);
+            let (title, keys) = self.keys();
+            let (hw, hh) = (58.min(w - 4), (keys.len() as i32 + 5).min(h - 2));
+            let mut f = Face::new(hw, hh);
+            f.put(3, 1, title, text, true);
+            for (n, (key, what)) in keys.iter().enumerate() {
+                let y = 3 + n as i32;
+                if y >= hh - 1 { break }
+                f.ink(3, y, &self.marked(key, hex(GOLD), what.is_empty() || key.starts_with('_')), false);
+                f.put(16, y, &cut(what, (hw - 19).max(4) as usize), soft, false);
+            }
+            let x = ((w - hw) / 2) as f32 + hw as f32 / 2.0;
+            let y = ((h - hh) / 2) as f32 + hh as f32 / 2.0;
+            cv.card(&f, Pose { x, y: y + (1.0 - t) * 7.0, roll: 0.0 }, hex(GOLD), night, (1.0 - t) * 0.8, w);
+        }
+
+        let keys = if self.help.is_some() { "any key puts this away" }
+            else if self.offer.is_some() { "" }
+            else if !hints.is_empty() { "tab complete   ↑↓ choose" }
+            else if self.notes_open { "" }
+            else if self.edit.is_some() { "enter keep   esc never mind" }
+            else if self.open { "↑↓ move   space done   enter edit   a add   tab step   esc back" }
+            else if w < 110 { "←→ cards   ↑↓ glories   space done   tab notes   g gimme" }
+            else { "←→ cards   ↑↓ little glories   space done   enter open   tab notes   f focus   g gimme" };
+        cv.put(3, h - 1, &cut(keys, (w - 6) as usize), hex(0x566973), false, false);
+
+        // Goodbye: everything steps back and one last glory forms around the words.
+        if let Some((which, at)) = self.bye {
+            let t = self.now - at;
+            let (phrase, sound, means, _) = BYES[which];
+            cv.dim(hex(DARK), ease(t / 0.5));
+            if t > 0.3 { cv.px.iter_mut().for_each(|p| p.ch = ' ') }
+            let shown = ease(t / 0.8) * (1.0 - ((t - BYE + 0.5) / 0.5).clamp(0.0, 1.0));
+            Self::glory(&mut cv, (phrase, sound, means), shown, t * 0.16, 0.0);
+        }
+        // Arriving: the same glory without words, opening outwards from the first frame.
+        if self.hi {
+            let out = (self.now / OPEN).clamp(0.0, 1.0);
+            cv.dim(hex(DARK), 1.0 - ease(out));
+            Self::glory(&mut cv, ("", "", ""), 1.0 - out * out, 0.3 - self.now * 0.3, out);
+        }
+        self.spots = spots;
+        cv
+    }
+}
+
+/// `glories --shot W H FILE KEYS [PROFILE]`: play keys without a terminal and dump the cells, for checking the look.
+/// In KEYS, `.` waits 0.1 s, `>` `<` `v` `^` are arrows, `E` enter, `T` tab, `S` space, `Q` esc, and `[text]` types text.
+/// `=N;` picks goodbye number N.
+fn shot(a: &[String]) -> std::io::Result<()> {
+    let (w, h) = (a[0].parse().unwrap(), a[1].parse().unwrap());
+    let mut app = App::new(profile(a.get(4).map_or("home", |s| s)).unwrap());
+    app.draw(w, h);
+    let (mut literal, mut number) = (false, None::<String>);
+    for k in a[3].chars() {
+        if let Some(n) = &mut number {
+            if k == ';' { app.bye = Some((n.parse().unwrap(), app.now)); number = None } else { n.push(k) }
+            continue;
+        }
+        match k {
+            ']' => literal = false,
+            c if literal => app.key(KeyCode::Char(c), false),
+            '[' => literal = true,
+            '=' => number = Some(String::new()),
+            '.' => for _ in 0..4 { app.tick(0.025) },
+            '>' => app.key(KeyCode::Right, false),
+            '<' => app.key(KeyCode::Left, false),
+            'v' => app.key(KeyCode::Down, false),
+            '^' => app.key(KeyCode::Up, false),
+            'E' => app.key(KeyCode::Enter, false),
+            'T' => app.key(KeyCode::Tab, false),
+            'Q' => app.key(KeyCode::Esc, false),
+            'S' => app.key(KeyCode::Char(' '), false),
+            c => app.key(KeyCode::Char(c), false),
+        }
+        app.draw(w, h);
+    }
+    let cv = app.draw(w, h);
+    let mut out = format!("{w} {h}\n");
+    for p in &cv.px {
+        let c = |c: C| format!("{:02x}{:02x}{:02x}", c[0] as u8, c[1] as u8, c[2] as u8);
+        out += &format!("{} {} {} {} {}\n", p.ch as u32, c(p.fg), c(p.half[0]), c(p.half[1]), p.style & BOLD);
+    }
+    std::fs::write(&a[2], out)
+}
+
+fn main() -> std::io::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--shot") && args.len() >= 5 { return shot(&args[1..]) }
+    let named = args.first().filter(|a| NAMES.contains(&a.as_str()));
+    let name = named.map_or("home", |s| s);
+    let rest = &args[named.is_some() as usize..];
+    let fail = |e: String| -> ! { eprintln!("glories: {e}"); std::process::exit(2) };
+    if let Err(e) = source::welcome(name) { fail(format!("couldn't make a place for your cards: {e}")) }
+    if !rest.is_empty() {
+        match command::run(name, rest) { Ok(out) => { println!("{out}"); return Ok(()) } Err(e) => fail(e) }
+    }
+    let chosen = profile(name).unwrap_or_else(|e| fail(e));
+    let mut term = ratatui::init();
+    let mut app = App::new(chosen);
+    if let Some((dir, _)) = source::places(name) {
+        app.outside = Some(outside::watch(&dir.join("settings")));
+        app.writer = words::writer(&dir.join("settings"));
+    }
+    let mut last = Instant::now();
+    let result = (|| -> std::io::Result<()> {
+        let mut looked = Instant::now();
+        while !app.quit {
+            term.draw(|f| {
+                let a = f.area();
+                app.draw(a.width as i32, a.height as i32).write(f.buffer_mut());
+            })?;
+            // Look for changes from elsewhere once a second. Nothing is drawn unless there are any.
+            if app.profile.source.live() {
+                let minute = Local::now().minute();
+                let redraw = loop {
+                    if looked.elapsed() >= LOOK { looked = Instant::now(); if app.look() { break true } }
+                    if app.moving() || event::poll(LOOK.saturating_sub(looked.elapsed()))? { break false }
+                    if Local::now().minute() != minute { break true }
+                };
+                if redraw { continue }
+            }
+            // Sleep until a key or the next minute unless something is in motion.
+            let moving = app.moving();
+            let minute = Duration::from_millis(60_050 - (Local::now().timestamp_millis() % 60_000) as u64);
+            let ready = event::poll(if moving { Duration::from_millis(24) } else { minute })?;
+            let dt = last.elapsed().as_secs_f32();
+            last = Instant::now();
+            app.tick(if moving { dt.min(0.06) } else { 0.0 });
+            if ready {
+                if let Event::Key(k) = event::read()? {
+                    if k.kind != KeyEventKind::Release {
+                        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+                        if ctrl && k.code == KeyCode::Char('c') { app.quit = true } else { app.key(k.code, ctrl) }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    ratatui::restore();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(name: &str) -> App { App::new(profile(name).unwrap()) }
+
+    fn play(app: &mut App, s: &str) {
+        for c in s.chars() {
+            app.key(match c { '\t' => KeyCode::Tab, '\n' => KeyCode::Enter, '\x1b' => KeyCode::Esc, '↓' => KeyCode::Down, '↑' => KeyCode::Up, c => KeyCode::Char(c) }, false);
+            app.draw(120, 40);
+        }
+    }
+
+    #[test]
+    fn tab_completes_projects_and_items() {
+        let mut app = app("demo");
+        play(&mut app, "\t@ra\tand #clock\t\x1b");
+        assert_eq!(app.notes[0].text, "@radio and #drums-1");
+    }
+
+    #[test]
+    fn main_screen_arrows_and_space_close_wins() {
+        let mut app = app("demo");
+        let second = app.open_wins()[1];
+        play(&mut app, "↓ ");
+        assert!(app.items[second].done.is_some() && app.items[0].done.is_none());
+        play(&mut app, "u");
+        assert!(app.items[second].done.is_none());
+    }
+
+    #[test]
+    fn cards_are_edited_in_place() {
+        let mut app = app("demo");
+        play(&mut app, "\n\n now\n");
+        assert_eq!(app.items[0].text, "Run the pedalboard test now");
+        play(&mut app, "a");
+        play(&mut app, "buy a hub 10m\n");
+        let it = app.items.last().unwrap();
+        assert_eq!((it.text.as_str(), it.mins, it.quick, it.n), ("buy a hub", 10, true, 3));
+        play(&mut app, "\t");
+        play(&mut app, "find one\n ");
+        assert!(app.items.last().unwrap().steps[0].done.is_some() && app.items.last().unwrap().done.is_none());
+    }
+
+    #[test]
+    fn reopening_an_item_keeps_steps_finished_earlier() {
+        let mut app = app("demo");
+        play(&mut app, "\n↓ ");
+        app.tick(1.0);
+        play(&mut app, "↑ ");
+        assert!(app.items[0].steps.iter().all(|s| s.done.is_some()));
+        play(&mut app, "u");
+        assert_eq!(app.items[0].steps.iter().filter(|s| s.done.is_some()).count(), 1);
+    }
+
+    fn outline(app: &App) -> Vec<(usize, &str)> { app.notes.iter().map(|n| (n.depth, n.text.as_str())).collect() }
+
+    #[test]
+    fn notes_are_an_outline() {
+        let mut app = app("demo");
+        let before = app.notes.len();
+        play(&mut app, "\tgig\n\tbring cables\nand tape\n\ncall sam\x1b");
+        assert_eq!(outline(&app)[..4], [(0, "gig"), (1, "bring cables"), (1, "and tape"), (0, "call sam")]);
+        assert_eq!(app.notes.len(), before + 4);
+        assert_eq!(app.notes[0].hue, app.notes[2].hue);
+        assert_ne!(app.notes[0].hue, app.notes[3].hue);
+    }
+
+    #[test]
+    fn notes_can_be_changed_joined_and_emptied() {
+        let mut app = app("demo");
+        play(&mut app, "\t↓!\x1b");
+        assert_eq!(app.notes[0].text, "ask about the bench power supply!");
+        play(&mut app, "\t↓");
+        app.key(KeyCode::Char('u'), true);
+        play(&mut app, "\x1b");
+        assert_eq!(outline(&app)[..2], [(0, "@radio stations by mood?"), (1, "_rainy_, late, cooking")]);
+        play(&mut app, "\tab\ncd");
+        app.key(KeyCode::Home, false);
+        app.key(KeyCode::Backspace, false);
+        play(&mut app, "-\x1b");
+        assert_eq!(app.notes[0].text, "ab-cd");
+    }
+
+    #[test]
+    fn the_top_line_grows_and_only_undo_shortens_it() {
+        let mut app = app("demo");
+        let start = app.line(0);
+        app.close(Step(0, 0));
+        app.tick(0.03);
+        let stepped = app.line(0);
+        assert!(stepped.0 > start.0);
+        app.close(Item(0));
+        app.tick(0.03);
+        let closed = app.line(0);
+        assert!(closed.0 > stepped.0 && closed.1 == 0.0);
+        // More work on the card leaves the line where it was.
+        app.items.push(data::Item { project: 0, n: 99, text: "More".into(), detail: vec![], done_name: None, mins: 5, yours: true, quick: false, done: None, steps: vec![] });
+        app.tick(0.03);
+        assert_eq!(app.line(0), closed);
+        app.reopen(Item(0));
+        assert!(app.line(0).0 < closed.0);
+        // One item is all the reverb box has. Finished, it goes all the way and turns to glory; new work takes the colours back.
+        app.close(Item(10));
+        assert_eq!(app.line(6), (1.0, 1.0));
+        for _ in 0..200 { app.tick(0.03) }
+        assert_eq!(app.lines[6], (1.0, 1.0));
+        app.reopen(Item(10));
+        assert_eq!(app.line(6).1, 0.0);
+    }
+
+    #[test]
+    fn people_can_be_mentioned() {
+        let mut app = app("demo");
+        play(&mut app, "\tcable for @no\t\x1b");
+        assert_eq!(app.notes[0].text, "cable for @noor");
+        assert_eq!(app.rich("@noor", hex(TEXT))[0].1, hex(PERSON));
+        assert_eq!(app.rich("@nobody", hex(TEXT))[0].1, hex(TEXT));
+        play(&mut app, "\t@");
+        assert!(app.suggest().1.iter().any(|h| h.insert == "@noor") && app.suggest().1.iter().any(|h| h.insert == "@radio"));
+    }
+
+    #[test]
+    fn markdown_reads_well() {
+        let app = app("demo");
+        let look = |s: &str| app.rich(s, hex(TEXT)).iter().map(|l| (l.0, l.2)).collect::<Vec<_>>();
+        assert_eq!(look("a **b** _c_"), [('a', 0), (' ', 0), ('b', BOLD), (' ', 0), ('c', ITAL)]);
+        assert_eq!(app.bare("run synth_stats() and 2*3*4 or `a_b_`"), "run synth_stats() and 2*3*4 or a_b_");
+        assert_eq!(look("**_x_**"), [('x', BOLD | ITAL)]);
+        assert_eq!(app.bare("** _ ` ~~ *"), "** _ ` ~~ *");
+        assert_eq!(app.rich("**@radio**", hex(TEXT))[0].1, accent(&app.projects[1]));
+    }
+
+    #[test]
+    fn a_card_closes_only_when_everything_on_it_is_done() {
+        let mut app = app("demo");
+        play(&mut app, "cc");
+        assert_eq!(app.deck.len(), 8);
+        // Finishing an item finishes its steps too.
+        play(&mut app, "\n ↓c");
+        assert!(app.items[0].steps.iter().all(|s| s.done.is_some()) && app.deck.len() == 8);
+        app.cursor = Item(1);
+        play(&mut app, " c");
+        assert!(app.deck.len() == 7 && app.projects[0].status == DONE);
+        play(&mut app, "u");
+        assert!(app.deck[0] == 0 && app.projects[0].status == 0 && app.finished.is_empty());
+        // A step added to a finished item is something left to do.
+        play(&mut app, "\n");
+        app.cursor = Item(0);
+        play(&mut app, "\tone more\nc");
+        assert_eq!(app.deck.len(), 8);
+    }
+
+    #[test]
+    fn the_deck_follows_the_picked_glory() {
+        let mut app = app("demo");
+        play(&mut app, "↓↓");
+        let i = app.picked_win().unwrap();
+        assert_eq!(app.shown()[app.at], app.items[i].project);
+        play(&mut app, "\n");
+        assert!(app.open && app.cursor == Item(i));
+        // A card put away for the day takes its glories along.
+        play(&mut app, "\x1bx");
+        assert!(!app.wins().contains(&i));
+    }
+
+    #[test]
+    fn the_picked_glory_belongs_to_the_front_card() {
+        let mut app = app("demo");
+        let agrees = |app: &App| app.picked_win().is_none_or(|i| app.shown()[app.at] == app.items[i].project);
+        for k in [KeyCode::Right, KeyCode::Right, KeyCode::Right, KeyCode::Left, KeyCode::Down, KeyCode::Up, KeyCode::Char('x'), KeyCode::Char('u'), KeyCode::Char('f')] {
+            app.key(k, false);
+            assert!(agrees(&app), "after {k:?}");
+        }
+        // The editor has no small things and just one item: nothing is picked, and space finishes that item.
+        play(&mut app, "0");
+        for _ in 0..3 { app.key(KeyCode::Right, false) }
+        assert!(app.projects[app.shown()[app.at]].key == "editor" && app.picked_win().is_none());
+        play(&mut app, " ");
+        assert!(app.items[6].done.is_some() && app.projects[app.shown()[app.at]].key == "editor");
+        play(&mut app, "cu");
+        assert!(app.projects[3].status == 0);
+        // The drum pads have two: space asks instead of guessing.
+        for _ in 0..2 { app.key(KeyCode::Right, false) }
+        play(&mut app, " ");
+        assert!(app.items[8].done.is_none() && app.items[9].done.is_none() && app.said.as_ref().unwrap().0.contains("two things"));
+        // After closing one, the deck catches up by itself.
+        play(&mut app, "↓ ");
+        for _ in 0..80 { app.tick(0.025) }
+        assert!(app.picked_win().is_some() && app.follow.is_none() && agrees(&app));
+    }
+
+    #[test]
+    fn tab_opens_and_closes_notes_and_help_is_everywhere() {
+        let mut app = app("demo");
+        play(&mut app, "\t\t");
+        assert!(!app.notes_open && app.edit.is_none());
+        play(&mut app, "\tmilk\n\teggs\t");
+        assert!(!app.notes_open);
+        assert_eq!(outline(&app)[..2], [(0, "milk"), (1, "eggs")]);
+        for open in ["", "\n", "\x1bg", "\x1b\t"] {
+            play(&mut app, open);
+            play(&mut app, "?");
+            assert!(app.help.is_some(), "no help after {open:?}");
+            play(&mut app, "?");
+            assert!(app.help.is_none());
+        }
+        play(&mut app, "why?\t");
+        assert_eq!(app.notes[0].text, "why?");
+    }
+
+    #[test]
+    fn a_type_filters_cards_and_wins() {
+        let mut app = app("demo");
+        let music = app.types().iter().position(|t| t == "music").unwrap() + 1;
+        play(&mut app, &music.to_string());
+        assert!(!app.shown().is_empty() && app.shown().iter().all(|&p| app.projects[p].types.contains(&"music".to_string())));
+        assert!(app.wins().iter().all(|&i| app.projects[app.items[i].project].types.contains(&"music".to_string())));
+        play(&mut app, "xu0");
+        assert_eq!(app.shown().len(), 8);
+        for _ in 0..=app.types().len() { play(&mut app, "f") }
+        assert!(app.only.is_none());
+    }
+
+    #[test]
+    fn a_side_is_only_a_filter() {
+        let mut app = app("demo");
+        let top = |app: &mut App| { let cv = app.draw(140, 42); (0..8 * cv.w).map(|i| cv.px[i as usize].ch).collect::<String>() };
+        assert!(app.shown().len() == 8 && top(&mut app).contains("Five things are rolling. "));
+        let wins = app.wins();
+        play(&mut app, "z");
+        assert!(app.shown().len() == 5 && app.shown().iter().all(|&p| app.awake(p)) && app.wins() == wins);
+        play(&mut app, "z");
+        assert!(app.shown().len() == 3 && !app.shown().iter().any(|&p| app.awake(p)) && app.wins() == wins);
+        assert!(top(&mut app).contains("Three things are napping. No rush."));
+        // A type that only naps goes along to everything, but not to the awake side.
+        let learning = app.types().iter().position(|t| t == "learning").unwrap() + 1;
+        play(&mut app, &format!("{learning}z"));
+        assert!(app.side.is_none() && app.only.is_some() && app.shown().len() == 1);
+        play(&mut app, "z");
+        assert!(app.only.is_none() && app.shown().len() == 5);
+        // A card you put to sleep stays until you put it down.
+        let p = app.shown()[0];
+        play(&mut app, "\ns");
+        assert!(app.open && app.shown()[app.at] == p && !app.awake(p));
+        play(&mut app, "\x1b");
+        assert!(!app.shown().contains(&p) && app.shown().len() == 4 && app.said.as_ref().unwrap().0.contains("napping now"));
+        // With everything napping, there are no sides to pick.
+        for q in &mut app.projects { q.status = 2 }
+        play(&mut app, "z");
+        assert!(app.side.is_none() && !top(&mut app).contains("awake  napping"));
+    }
+
+    #[test]
+    fn the_focus_row_folds() {
+        let mut app = app("demo");
+        let row = |app: &mut App, w: i32| {
+            let cv = app.draw(w, 42);
+            assert!(app.types().len() == 5 || app.side.is_some());
+            (0..w).map(|x| cv.px[(6 * cv.w + x) as usize].ch).collect::<String>().split("little").next().unwrap().trim().to_string()
+        };
+        let wait = |app: &mut App, s: f32| for _ in 0..(s / 0.025) as i32 { app.tick(0.025) };
+        wait(&mut app, 1.0);
+        let few = row(&mut app, 140);
+        assert!(few.starts_with("all   dev   hardware   music   machine learning   +1") && few.ends_with("+1"), "{few}");
+        // The last one shows while you're choosing, and also once it's picked.
+        play(&mut app, "F");
+        wait(&mut app, 1.0);
+        assert!(row(&mut app, 140).contains("machine learning   learning") && !row(&mut app, 140).contains('+') && app.moving());
+        wait(&mut app, 3.0);
+        assert!(app.row == 0.0 && row(&mut app, 140).contains("   learning"));
+        // In little room the picked one stays and the rest is counted.
+        app.side = Some(Side::Napping);
+        let cv = app.draw(46, 42);
+        let narrow = (0..46).map(|x| cv.px[(6 * cv.w + x) as usize].ch).collect::<String>();
+        assert!(narrow.contains("learning") && narrow.contains('+') && narrow.contains(SHUT) && !narrow.contains(EYE), "{narrow}");
+    }
+
+    #[test]
+    fn napping_glories_take_turns_and_bring_their_card() {
+        let mut app = app("demo");
+        let wins = app.open_wins();
+        let naps: Vec<bool> = wins.iter().map(|&i| !app.awake(app.items[i].project)).collect();
+        assert_eq!(naps[..4], [false, true, false, true]);
+        play(&mut app, "z");
+        for _ in 0..wins.len() {
+            play(&mut app, "↓");
+            let p = app.items[app.picked_win().unwrap()].project;
+            assert_eq!(app.shown()[app.at], p);
+            assert_eq!(app.shown().len(), if app.awake(p) { 5 } else { 6 });
+        }
+        // Moving on sends the visitor home, and the side stays picked.
+        while app.guest.is_none() { play(&mut app, "↓") }
+        app.key(KeyCode::Right, false);
+        assert!(app.guest.is_none() && app.shown().len() == 5 && app.side == Some(Side::Awake) && app.awake(app.shown()[app.at]));
+    }
+
+    #[test]
+    fn changes_reach_the_source() {
+        use std::{cell::RefCell, rc::Rc};
+        struct Heard(Rc<RefCell<Vec<Change>>>);
+        impl source::Source for Heard {
+            fn load(&self) -> data::Day { data::work() }
+            fn send(&self, c: &Change) -> Result<Option<u32>, String> { self.0.borrow_mut().push(c.clone()); Ok(None) }
+        }
+        let heard = Rc::new(RefCell::new(vec![]));
+        let mut app = App::new(Profile { source: Box::new(Heard(heard.clone())), ..profile("work").unwrap() });
+        let i = app.picked_win().unwrap();
+        let steps: Vec<String> = app.items[i].steps.iter().map(|s| s.text.clone()).collect();
+        play(&mut app, " u\ns");
+        assert_eq!(*heard.borrow(), [
+            Change::Closed("gateway-2".into(), Some(steps.clone())), Change::Reopened("gateway-2".into(), steps), Change::Status("gateway".into(), "waiting".into()),
+        ]);
+    }
+
+    #[test]
+    fn quick_wins_go_round_both_ways() {
+        let mut app = app("demo");
+        let first = app.picked_win();
+        play(&mut app, "↑");
+        assert_eq!(app.picked_win(), app.open_wins().last().copied());
+        play(&mut app, "↓");
+        assert_eq!(app.picked_win(), first);
+        play(&mut app, "glh");
+        assert_eq!(app.offer.as_ref().map(|o| o.item), app.next_offer(None, false));
+    }
+
+    #[test]
+    fn work_never_says_you_are_done_while_things_are_open() {
+        for (name, relaxed) in [("demo", true), ("work", false)] {
+            let mut app = app(name);
+            for _ in 0..app.open_wins().len() { play(&mut app, " ") }
+            assert_eq!(app.said.as_ref().unwrap().0.contains("music"), relaxed);
+        }
+    }
+
+    #[test]
+    fn finished_things_never_move_the_notes() {
+        let row = |cv: &Canvas, s: &str| (0..cv.h).find(|&y| (0..cv.w).map(|x| cv.px[(y * cv.w + x) as usize].ch).collect::<String>().contains(s));
+        for h in [24, 32, 42] {
+            let mut app = app("demo");
+            app.hi = false;
+            let before = row(&app.draw(140, h), "notes");
+            assert!(before.is_some());
+            for i in 0..app.items.len() { app.items[i].done = Some(-100.0) }
+            let after = row(&app.draw(140, h), "notes");
+            assert!(after.is_some() && after <= before);
+            if h == 42 { assert!(row(&app.draw(140, h), "exaltations") > after) }
+        }
+    }
+
+    /// An app on real files, and a second way in, as an agent would have.
+    fn shared(name: &str) -> (App, store::Store, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("glories-app-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cards")).unwrap();
+        for (key, work) in [("one", "- [ ] #one-1 First (10m)\n- [ ] #one-2 Second\n  - [ ] a step\n"), ("two", "- [ ] #two-1 Other (5m)\n")] {
+            let f = dir.join(format!("cards/{key}.md"));
+            std::fs::write(&f, format!("---\nslug: {key}\nstatus: active\ntypes: [dev]\nnow: Fine.\n---\n## Work\n{work}")).unwrap();
+            std::fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(2)).unwrap();
+        }
+        let open = |who| store::Store::open(&dir, &dir.join("cards"), who).unwrap();
+        let app = App::new(Profile { source: Box::new(open("you")), enough: true, hellos: data::HOME_HELLOS });
+        (app, open("agent"), dir)
+    }
+    fn added(project: &str, text: &str) -> Change { Change::Added { project: project.into(), text: text.into(), mins: None, agent: false } }
+
+    #[test]
+    fn changes_from_elsewhere_arrive_without_moving_the_screen() {
+        let (mut app, agent, dir) = shared("arrive");
+        app.draw(120, 40);
+        play(&mut app, "l\n");
+        assert_eq!((app.projects[app.shown()[app.at]].key.as_str(), app.open), ("two", true));
+        assert!(!app.look(), "nothing new");
+        agent.change(&added("two", "Fresh")).unwrap();
+        agent.change(&Change::Closed("one-1".into(), None)).unwrap();
+        assert!(app.look());
+        app.draw(120, 40);
+        assert_eq!((app.projects[app.shown()[app.at]].key.as_str(), app.open), ("two", true));
+        assert!(app.items.iter().any(|i| i.text == "Fresh") && app.items.iter().filter(|i| i.done.is_some()).count() == 1);
+        // Typing is never interrupted; the news waits for the end of it.
+        play(&mut app, "aMine");
+        agent.change(&added("two", "Meanwhile")).unwrap();
+        assert!(!app.look() && app.edit.is_some());
+        play(&mut app, "\n");
+        assert!(app.look());
+        let mut two: Vec<(u32, &str)> = app.items.iter().filter(|i| app.projects[i.project].key == "two").map(|i| (i.n, i.text.as_str())).collect();
+        two.sort();
+        assert_eq!(two, [(1, "Other"), (2, "Fresh"), (3, "Meanwhile"), (4, "Mine")]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_card_does_not_close_over_work_you_have_not_seen() {
+        let (mut app, agent, dir) = shared("close");
+        app.draw(120, 40);
+        let two = app.projects.iter().position(|p| p.key == "two").unwrap();
+        let i = app.items.iter().position(|i| i.project == two).unwrap();
+        app.close(Item(i));
+        agent.change(&added("two", "Fresh")).unwrap();
+        app.finish(two);
+        assert!(app.deck.contains(&two) && app.said.as_ref().unwrap().0.contains("Fresh"));
+        app.look();
+        assert!(app.items.iter().any(|i| i.text == "Fresh"));
+        // A step that just arrived stops the item it's on, and shows up.
+        agent.change(&Change::StepAdded("one-2".into(), "another".into())).unwrap();
+        let i = app.items.iter().position(|i| i.text == "Second").unwrap();
+        app.close(Item(i));
+        assert!(app.items[i].done.is_none() && app.said.as_ref().unwrap().0.contains("another"));
+        app.look();
+        let i = app.items.iter().position(|i| i.text == "Second").unwrap();
+        assert_eq!(app.items[i].steps.len(), 2);
+        // An item taken away meanwhile comes back finished.
+        let gone = app.items.iter().position(|i| i.text == "First").unwrap();
+        agent.change(&Change::Removed("one-1".into())).unwrap();
+        app.close(Item(gone));
+        app.look();
+        assert!(app.items.iter().any(|i| i.text == "First" && i.done.is_some()));
+        // Undo still finds it after all that.
+        play(&mut app, "u");
+        assert!(app.items.iter().any(|i| i.text == "First" && i.done.is_none()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_card_says_when_there_is_more() {
+        let mut app = app("demo");
+        app.hi = false;
+        let text = |f: &Face| {
+            let mut rows = vec![vec![' '; f.w as usize]; f.h as usize];
+            for l in &f.letters { rows[l.1 as usize][l.0 as usize] = l.2 }
+            rows.into_iter().map(|r| r.into_iter().collect::<String>()).collect::<Vec<_>>().join("\n")
+        };
+        assert!(!text(&app.face(0, 50, 12, false).0).contains("more"));
+        for n in 10..22 {
+            app.items.push(data::Item { project: 0, n, text: format!("Extra {n}"), detail: vec![], done_name: None, mins: 5, yours: true, quick: true, done: None, steps: vec![] });
+        }
+        let all = app.project_items(0);
+        // The picked item is on the card wherever it is in the list, and what's shown plus what's counted is everything.
+        for i in app.open_wins().into_iter().filter(|&i| app.items[i].project == 0).collect::<Vec<_>>() {
+            app.win = Some(i);
+            let (f, m) = app.face(0, 50, 12, false);
+            assert!(m.spots.iter().any(|s| s.0 == Item(i)));
+            assert!(text(&f).contains(&format!("and {} more", all.len() - m.spots.len())), "{}", text(&f));
+        }
+        app.open = true;
+        for h in [14, 20, 30] {
+            for &i in &all {
+                app.cursor = Item(i);
+                let (f, m) = app.face(0, 80, h, true);
+                assert!(m.spots.iter().any(|s| s.0 == Item(i)), "{i} at {h}");
+                let shown = m.spots.iter().filter(|s| matches!(s.0, Item(_))).count();
+                assert_eq!(shown < all.len(), text(&f).contains(&format!("and {} more", all.len() - shown)));
+            }
+        }
+    }
+
+    #[test]
+    fn many_little_glories_leave_room_for_notes() {
+        let mut app = app("demo");
+        app.hi = false;
+        for n in 10..50 {
+            app.items.push(data::Item { project: 1, n, text: format!("Extra {n}"), detail: vec![], done_name: None, mins: 5, yours: true, quick: true, done: None, steps: vec![] });
+        }
+        for h in [24, 30, 42, 60] {
+            for _ in 0..50 {
+                play(&mut app, "↓");
+                let cv = app.draw(140, h);
+                let rows: Vec<String> = (0..h).map(|y| (0..140).map(|x| cv.px[(y * 140 + x) as usize].ch).collect()).collect();
+                assert!(rows.iter().any(|r| r.contains("notes")) && rows.iter().any(|r| r.contains(" more")));
+                let picked = Item(app.picked_win().unwrap());
+                assert!(app.spots.iter().any(|s| s.0 == picked && s.1 > 90.0), "the picked one is in the list");
+            }
+        }
+    }
+
+    #[test]
+    fn the_deck_goes_round() {
+        let mut app = app("demo");
+        let n = app.shown().len();
+        app.draw(120, 40);
+        let settle = |app: &mut App| for _ in 0..80 { app.tick(0.03); app.draw(120, 40); };
+        settle(&mut app);
+        play(&mut app, "h");
+        assert_eq!(app.at, n - 1);
+        assert!((app.pos - n as f32).abs() < 0.01, "one card back, not all the way across");
+        settle(&mut app);
+        assert_eq!((app.pos, app.away(0, n), app.away(n - 2, n)), ((n - 1) as f32, 1.0, -1.0));
+        play(&mut app, "l");
+        assert_eq!((app.at, app.pos), (0, -1.0));
+        for _ in 0..n { play(&mut app, "l"); settle(&mut app) }
+        assert_eq!((app.at, app.pos), (0, 0.0));
+        // Down to two cards, one, and none.
+        for left in (0..n).rev() {
+            play(&mut app, "xllhl");
+            settle(&mut app);
+            assert_eq!(app.shown().len(), left);
+            assert!(left == 0 || app.away(app.at, left) == 0.0);
+        }
+    }
+
+    #[test]
+    fn a_full_day_keeps_its_times() {
+        let mut app = app("demo");
+        app.hi = false;
+        app.week = vec![((0..9).map(|n| ("A very long title for a meeting".to_string(), format!("1{n}:00"))).collect(), String::new()); 7];
+        let cv = app.draw(140, 42);
+        let rows: Vec<String> = (0..42).map(|y| (0..140).map(|x| cv.px[(y * 140 + x) as usize].ch).collect()).collect();
+        assert!(rows.iter().any(|r| r.matches("14:00").count() == 7) && rows.iter().any(|r| r.contains("and 4 more")));
+        assert!(rows.last().unwrap().contains("cards"));
+    }
+
+    #[test]
+    fn draws_at_any_size() {
+        for (w, h) in [(20, 8), (60, 16), (80, 24), (99, 30), (100, 30), (240, 70)] {
+            let mut app = app("demo");
+            app.draw(w, h);
+            for k in "\n\t#c\x1b\x1bgq".chars() { play(&mut app, &k.to_string()); app.tick(0.1); app.draw(w, h); }
+        }
+    }
+}

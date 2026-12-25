@@ -1,0 +1,15 @@
+[package]
+name = "glories"
+version = "0.1.0"
+edition = "2024"
+description = "A daily planner for the terminal that never feels like a job"
+license = "MIT"
+repository = "https://github.com/mechanical-dance/glories"
+
+[dependencies]
+chrono = "0.4.46"
+libc = "0.2.192"
+ratatui = "0.30.2"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde_json = "1.0.157"
+unicode-width = "0.2.3"

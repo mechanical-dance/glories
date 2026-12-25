@@ -1,0 +1,73 @@
+//! `glories [PROFILE] show|add|done|…`: the same changes as in the app, for agents and scripts.
+
+use crate::card::minutes;
+use crate::source::{places, Change};
+use crate::store::Store;
+
+const HELP: &str = "glories [PROFILE] COMMAND
+
+  show [PROJECT]            projects, or one project's work
+  add PROJECT TEXT…         new item; a last word like 10m or 2h is its size, and --agent marks it for an agent
+  done ITEM [STEP]          finish an item and its steps, or only one step by its place (1, 2, …)
+  reopen ITEM [STEP]        take that back
+  edit ITEM TEXT…           reword an item
+  size ITEM 10m             change its size
+  step ITEM TEXT…           add a step
+  remove ITEM               take it off the card; restore ITEM brings it back
+  now PROJECT TEXT…         the sentence on the card
+  status PROJECT WORD       active, blocked, parked, idea or done
+  history [PROJECT|ITEM]    what changed, when and by whom
+  sync                      bring cards and database in step
+
+Items look like radio-1. Set GLORIES_WHO to sign your changes.";
+
+pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    if matches!(a[0], "help" | "--help" | "-h") { return Ok(HELP.into()) }
+    let known = ["show", "add", "done", "reopen", "edit", "size", "step", "remove", "restore", "now", "status", "history", "sync"];
+    if !known.contains(&a[0]) { return Err(format!("no command or profile called {}. Try glories help.", a[0])) }
+    let (dir, cards) = places(profile).ok_or_else(|| format!("{profile} is only a sample, with nothing to change. Try glories {}.", a[0]))?;
+    let who = std::env::var("GLORIES_WHO").ok().filter(|w| !w.is_empty()).unwrap_or("command".into());
+    let store = Store::open(&dir, &cards, &who)?;
+    // A card that was saved a moment ago counts too.
+    store.settle()?;
+    // The project of an item, to show how it stands afterwards.
+    let owner = |r: &str| r.trim_start_matches('#').rsplit_once('-').map_or(String::new(), |r| r.0.to_string());
+    let after = |c: Change, key: String| -> Result<String, String> {
+        let n = store.change(&c)?;
+        store.settle()?;
+        let shown = store.show(&key)?;
+        Ok(match n { Some(n) => format!("added #{key}-{n}\n\n{shown}"), None => shown })
+    };
+    let step = |r: &str, k: &str| -> Result<String, String> {
+        let steps = store.steps(r)?;
+        k.parse::<usize>().ok().and_then(|k| steps.get(k.checked_sub(1)?)).map(|s| s.0.clone()).ok_or_else(|| format!("{r} has {} steps, and {k} isn't one of them", steps.len()))
+    };
+    let out = match a[..] {
+        ["show"] => Ok(store.keys()?.iter().map(|(k, s, n)| format!("{k:16} {s:8} {n}")).collect::<Vec<_>>().join("\n")),
+        ["show", key] => store.show(key),
+        ["add", key, ref text @ ..] if !text.is_empty() => {
+            let agent = text.contains(&"--agent");
+            let mut words: Vec<&str> = text.iter().copied().filter(|w| *w != "--agent").flat_map(str::split_whitespace).collect();
+            let mins = words.last().and_then(|w| minutes(w)).filter(|_| words.len() > 1);
+            if mins.is_some() { words.pop(); }
+            after(Change::Added { project: key.into(), text: words.join(" "), mins, agent }, key.into())
+        }
+        ["done", r] => after(Change::Closed(r.trim_start_matches('#').into(), None), owner(r)),
+        ["done", r, k] => after(Change::StepDone(r.into(), step(r, k)?, true), owner(r)),
+        ["reopen", r] => after(Change::Reopened(r.into(), vec![]), owner(r)),
+        ["reopen", r, k] => after(Change::StepDone(r.into(), step(r, k)?, false), owner(r)),
+        ["edit", r, ref text @ ..] if !text.is_empty() => after(Change::Reworded(r.into(), text.join(" ")), owner(r)),
+        ["size", r, m] => after(Change::Sized(r.into(), minutes(m).ok_or("sizes look like 10m or 2h")?), owner(r)),
+        ["step", r, ref text @ ..] if !text.is_empty() => after(Change::StepAdded(r.into(), text.join(" ")), owner(r)),
+        ["remove", r] => after(Change::Removed(r.into()), owner(r)),
+        ["restore", r] => after(Change::Restored(r.into()), owner(r)),
+        ["now", key, ref text @ ..] if !text.is_empty() => after(Change::Now(key.into(), text.join(" ")), key.into()),
+        ["status", key, to] => after(Change::Status(key.into(), to.into()), key.into()),
+        ["history"] => Ok(store.history("")?.join("\n")),
+        ["history", what] => Ok(store.history(what)?.join("\n")),
+        ["sync"] => Ok("in step".into()),
+        _ => Err(format!("{} needs something else.\n\n{HELP}", a[0])),
+    }?;
+    Ok(match crate::source::Source::trouble(&store) { Some(t) => format!("{out}\n\n{t}"), None => out })
+}
