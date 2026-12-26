@@ -16,9 +16,10 @@ const HELP: &str = "glories [PROFILE] COMMAND
   remove ITEM               take it off the card; restore ITEM brings it back
   now PROJECT TEXT…         the sentence on the card
   status PROJECT WORD       active, blocked, parked, idea or done
-  on ITEM                   this agent session works on it now; off ITEM takes that back. A project will do too
+  on ITEM                   this agent session works on it now; off ITEM takes that back. on PROJECT is for
+                            work that isn't an item
   title                     what this session should be called
-  links                     the items this session is on, the latest first, and whether each is open or done
+  links                     what this session is on, the latest first, and whether each item is open or done
   history [PROJECT|ITEM]    what changed, when and by whom
   sync                      bring cards and database in step
   metrics                   numbers for Prometheus or VictoriaMetrics. metrics on serves them at 127.0.0.1:9104 from
@@ -72,7 +73,7 @@ pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
         ["title", ref who @ ..] if who.len() < 2 => { let (agent, id) = named(who.first())?; Ok(store.title(&agent, &id)?.unwrap_or_default()) }
         ["links", ref who @ ..] if who.len() < 2 => {
             let (agent, id) = named(who.first())?;
-            Ok(store.on(&agent, &id)?.iter().map(|(item, done, text)| format!("{item} {} {text}", if *done { "done" } else { "open" })).collect::<Vec<_>>().join("\n"))
+            Ok(store.on(&agent, &id)?.iter().map(|(item, done, text)| format!("{item} {} {text}", if *done { "done" } else { "open" }).trim_end().to_string()).collect::<Vec<_>>().join("\n"))
         }
         ["show"] => Ok(store.keys()?.iter().map(|(k, s, n)| format!("{k:16} {s:8} {n}")).collect::<Vec<_>>().join("\n")),
         ["show", key] => store.show(key),

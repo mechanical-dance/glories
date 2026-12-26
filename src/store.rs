@@ -505,11 +505,13 @@ impl Store {
         let mut q = self.db.prepare_cached("SELECT p.key, s.n, s.agent, s.id FROM sessions s JOIN projects p ON p.id = s.project ORDER BY s.at DESC, s.rowid DESC").map_err(say)?;
         q.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))).and_then(Iterator::collect).map_err(say)
     }
-    /// The items a session is on, the latest first: which one, whether it's done, and what it says.
+    /// What a session is on, the latest first: which item, whether it's done, and what it says. For work that
+    /// isn't an item, it's the project's name and no text.
     pub fn on(&self, agent: &str, id: &str) -> Res<Vec<(String, bool, String)>> {
         let mut out = vec![];
         for (key, (n, a, i)) in self.linked()? {
-            if n == 0 || a != agent || i != id { continue }
+            if a != agent || i != id { continue }
+            if n == 0 { out.push((key, false, String::new())); continue }
             let p = self.project(&key)?;
             out.extend(self.kept(p.id)?.into_iter().find(|k| k.work.n == n).map(|k| (format!("{key}-{n}"), k.work.done.is_some(), k.work.text)));
         }
@@ -879,6 +881,7 @@ mod tests {
         assert_eq!(s.title("omp", "a").unwrap().unwrap(), "radio-2 Index errors");
         assert_eq!(s.on("omp", "a").unwrap()[0], ("radio-2".into(), false, "Index errors".into()));
         assert!(s.on("omp", "nobody").unwrap().is_empty());
+        assert_eq!(s.on("claude", "b").unwrap(), [("radio".into(), false, String::new())], "work that isn't an item");
         let mut known = Source::sessions(&s, "radio");
         known.sort();
         assert_eq!(known, [(0, "claude".into(), "b".into()), (1, "omp".into(), "a".into()), (2, "omp".into(), "a".into())]);

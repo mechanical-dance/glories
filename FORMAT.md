@@ -84,7 +84,7 @@ agent: omp
 ```
 
 - **Starting:** the item is the session's goal (`/goal` in Claude Code, `--goal` in omp), and the card goes along as context. `agent:` is `claude` or `omp`, with any options you like behind it. Without one, the `agent:` line in the profile's `settings` file counts, and without that it's `claude`.
-- **Which session belongs to what:** the database remembers it per item, and an item can have many. Sessions started with `n` are known from the start. Others say it themselves with `glories on radio-1`, and whoever finishes an item with `glories done` worked on it. glories never guesses: without a session, it says so.
+- **Which session belongs to what:** the database remembers it per item, and an item can have many. Sessions started with `n` are known from the start. Others say it themselves with `glories on radio-1`, or `glories on radio` for work that isn't an item, and whoever finishes an item with `glories done` worked on it. glories never guesses: without a session, it says so.
 - **Names:** `glories title` gives the name a session should have, like `radio-1 Design a station picker`. Sessions started with `n` in Claude Code get it right away.
 - **Dates:** Claude Code deletes a session 30 days after its last use, or after `cleanupPeriodDays`. For an open item, that counts as a date like `due`. In the last week, items say how many days are left, and the first one of each project moves to the top of the little glories.
 - A session that's still open isn't opened twice.

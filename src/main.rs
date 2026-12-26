@@ -380,7 +380,12 @@ impl App {
         // The front card belongs where it's heading, also with only two cards.
         if i == self.at { d } else { d - (d / n).round() * n }
     }
-    fn project_items(&self, p: usize) -> Vec<usize> { (0..self.items.len()).filter(|&i| self.items[i].project == p).collect() }
+    /// A project's items as its card lists them: what's finished sinks below the open ones after its moment.
+    fn project_items(&self, p: usize) -> Vec<usize> {
+        let mut items: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].project == p).collect();
+        items.sort_by_key(|&i| self.items[i].done.is_some_and(|d| self.now - d > LINGER));
+        items
+    }
     fn id(&self, i: usize) -> String { format!("{}-{}", self.projects[self.items[i].project].key, self.items[i].n) }
     /// Awake is what you're working on. Waiting, resting and someday all count as napping.
     fn awake(&self, p: usize) -> bool { self.projects[p].status == 0 }
@@ -625,6 +630,12 @@ impl App {
             if o.leaving.is_some_and(|l| now - l.1 > THROW) { o.leaving = None }
         }
         if self.follow.is_some_and(|at| now - at > LINGER) { self.follow_pick() }
+        // A finished item sinks to the bottom of its card. The cursor stays up here, on the next open one.
+        if self.open && self.edit.is_none() && let Item(i) | Step(i, _) = self.cursor
+            && self.items[i].done.is_some_and(|d| now - d > LINGER && now - dt - d <= LINGER) {
+            let left = self.left_on(self.items[i].project);
+            if let Some(&to) = left.iter().find(|&&o| o > i).or(left.last()) { self.cursor = Item(to) }
+        }
         if self.bye.is_some_and(|b| now - b.1 > BYE) { self.quit = true }
     }
 
@@ -1246,13 +1257,16 @@ impl App {
         Some(if self.items[i].done.is_some() { hex(FAINT) } else { accent(&self.projects[self.items[i].project]) })
     }
 
-    /// Light runs through a closed item's words and leaves them faint.
+    /// Light runs through a closed item's words and leaves them faint and struck through.
     fn swept(&self, mut ink: Ink, done: Option<f32>) -> Ink {
         let Some(d) = done else { return ink };
         let front = (self.now - d) / 0.95 * (ink.len() as f32 + 16.0);
         for (i, l) in ink.iter_mut().enumerate() {
             let k = (front - i as f32) / 16.0;
-            if k > 0.0 { l.1 = mix(spectrum(0.12 + k.min(1.0) * 0.7), hex(FAINT), k.powi(3)) }
+            if k > 0.0 {
+                l.1 = mix(spectrum(0.12 + k.min(1.0) * 0.7), hex(FAINT), k.powi(3));
+                l.2 |= STRIKE;
+            }
         }
         ink
     }
@@ -1314,8 +1328,6 @@ impl App {
         let gap = if big && h > 26 { 2 } else { 1 };
         let reach = self.within_reach();
         let mut items = self.project_items(p);
-        // There's little room on a closed card, so what's finished makes way for what's open.
-        if !big { items.sort_by_key(|&i| self.items[i].done.is_some_and(|d| self.now - d > LINGER)) }
         // Whatever doesn't fit is counted on the last row. The picked item always gets a place.
         let room = (h - 2 - y).max(0);
         let picked = if big { items.iter().position(|&i| self.unfolded(i)) } else { items.iter().position(|&i| reach == Some(i)) };
@@ -2124,6 +2136,28 @@ mod tests {
         assert!(app.items[second].done.is_some() && app.items[0].done.is_none());
         play(&mut app, "u");
         assert!(app.items[second].done.is_none());
+    }
+
+    #[test]
+    fn finished_items_sink_and_are_struck_through() {
+        let mut app = app("demo");
+        play(&mut app, "\n");
+        let Item(first) = app.cursor else { panic!("not on an item") };
+        let p = app.items[first].project;
+        let before = app.project_items(p);
+        assert!(app.left_on(p).len() > 1);
+        app.close(Item(first));
+        assert_eq!(app.project_items(p), before, "it has its moment where it was");
+        for _ in 0..60 { app.tick(LINGER / 30.0) }
+        let after = app.project_items(p);
+        let done = after.iter().position(|&i| app.items[i].done.is_some()).unwrap();
+        assert!(after[done..].contains(&first) && after[done..].iter().all(|&i| app.items[i].done.is_some()));
+        assert!(matches!(app.cursor, Item(i) if app.items[i].done.is_none()), "the cursor stays with the open ones");
+        let row = |t: usize| app.rows(p).iter().position(|r| *r == Item(t)).unwrap();
+        assert!(row(first) > row(after[0]), "the arrows follow the same order");
+        assert!(app.swept(vec![('a', hex(TEXT), 0)], app.items[first].done)[0].2 & STRIKE != 0);
+        play(&mut app, "u");
+        assert_eq!(app.project_items(p), before);
     }
 
     #[test]
