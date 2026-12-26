@@ -37,7 +37,8 @@ pub fn repo(dir: &Path, key: &str) -> Result<String, String> {
 /// Pick up the last of these sessions, unless it's still open somewhere.
 pub fn resume(known: &[Known]) -> Result<String, String> {
     let home = home();
-    let s = last(on_disk(&home), known).ok_or("No session on this yet. n starts one.")?;
+    if known.is_empty() { return Err("No session on this yet. n starts one.".into()) }
+    let s = last(on_disk(&home), known).ok_or("Its session isn't saved yet, or it's gone by now.")?;
     if open(&home, &s) { return Err("Its session is still open somewhere, so it's not opened twice.".into()) }
     let at = started_in(&s.file).filter(|d| d.is_dir()).ok_or("The folder its session worked in is gone.")?;
     tab(&at, &[s.agent, "--resume", &s.id])?;
