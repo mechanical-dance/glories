@@ -6,6 +6,7 @@ mod command;
 mod data;
 mod jump;
 mod outside;
+mod search;
 mod source;
 mod store;
 mod words;
@@ -126,6 +127,7 @@ struct App {
     blooms: Vec<Bloom>,
     said: Option<(String, f32)>,
     offer: Option<Offer>,
+    search: Option<search::Search>,
     bye: Option<(usize, f32)>,
     /// Each project's top line as shown: how far it's lit, and how much of it is in glory colours.
     lines: Vec<(f32, f32)>,
@@ -260,7 +262,7 @@ impl App {
             notes_open: false, sheet: 0.0, only: None, side: None, chose: -9.0, row: 0.0, kept: None, guest: None, finished, help: None, hi: true,
             now: 0.0, deck, projects: day.projects, at: 0, pos: -0.6,
             open: false, grow: 0.0, win: None, follow: None, cursor: Now(0), edit: None, undo: vec![], flight: None, blooms: vec![],
-            said: None, offer: None, bye: None, lines: vec![], held: vec![], notes_y: 0, stale: false, blind: false, morning: false, size: (0, 0), spots: vec![], quit: false,
+            said: None, offer: None, search: None, bye: None, lines: vec![], held: vec![], notes_y: 0, stale: false, blind: false, morning: false, size: (0, 0), spots: vec![], quit: false,
         };
         app.take_notes(&day.notes);
         app.held = (0..app.projects.len()).map(|p| app.share(p).max(app.projects[p].held)).collect();
@@ -638,6 +640,7 @@ impl App {
             || self.finished.iter().any(|f| self.now - f.1 < 1.2)
             || !self.blooms.is_empty()
             || self.flight.is_some()
+            || self.search.as_ref().is_some_and(|s| self.now - s.at < 0.6)
             || self.offer.as_ref().is_some_and(|o| self.now - o.at < if o.first { 1.6 } else { 0.8 } || o.leaving.is_some())
             || self.said.as_ref().is_some_and(|s| self.now - s.1 < 1.0)
             || self.items.iter().any(|i| fresh(i.done) || i.steps.iter().any(|s| fresh(s.done)))
@@ -1053,9 +1056,10 @@ impl App {
         // Don't keep a key waiting for the deck.
         if self.follow.is_some() { self.follow_pick() }
         // While typing, a question mark is just a question mark, unless a note is still empty.
-        let asks = match &self.edit { None => true, Some(e) => matches!(e.target, Note(_)) && e.text.is_empty() };
+        let asks = match &self.edit { None => self.search.is_none(), Some(e) => matches!(e.target, Note(_)) && e.text.is_empty() };
         if k == F(1) || (k == Char('?') && asks) { self.help = Some(self.now); return }
         if self.edit.is_some() { return self.type_key(k, ctrl) }
+        if self.search.is_some() { return self.search_key(k, ctrl) }
         if let Some(o) = &self.offer {
             let item = o.item;
             match k {
@@ -1075,6 +1079,7 @@ impl App {
         let card = shown.get(self.at).copied();
         match k {
             Char('q') => return self.leave(),
+            Char('/') => return self.search = Some(search::Search::new(self.now)),
             Char('g') => return match self.next_offer(None, false) {
                 Some(item) => self.offer = Some(Offer { first: true, item, at: self.now, leaving: None, back: false }),
                 None if self.profile.enough => self.say("Nothing small is left. That's a good day."),
@@ -1505,6 +1510,8 @@ impl App {
                 ("↑ ↓", "other lines"), ("@", "mention a project or a person"), ("#", "link a work item"), ("tab  esc", "put the notes away"), ("", ""),
                 ("**bold**", ""), ("_slanted_", "or *slanted*"), ("`code`", ""), ("~~gone~~", ""),
             ])
+        } else if self.search.is_some() {
+            ("Search", vec![("a-z", "words, or parts of them, in any order"), ("↑ ↓", "choose"), ("enter", "go there"), ("esc", "never mind")])
         } else if self.offer.is_some() {
             ("Gimme: a short putt, 15 minutes or less", vec![("← →", "other small things"), ("space", "done"), ("esc", "not now")])
         } else if self.open {
@@ -1513,12 +1520,12 @@ impl App {
                 ("a", "add an item; 15m or 2h sets its size"), ("tab", "add a step"), ("s", "status"),
                 ("c", "close the card once all is done"), ("n", "new agent session, with this item as its goal"),
                 ("r", "resume the item's last session"), ("p", "open the repo in your editor"),
-                ("u", "undo"), ("esc", "back"),
+                ("/", "search"), ("u", "undo"), ("esc", "back"),
             ])
         } else {
             ("glories", vec![
                 ("← →", "cards"), ("↑ ↓", "little glories; the cards follow"), ("space", "done: the glory, or a card's only item"), ("enter", "open the card"),
-                ("tab", "notes"), ("g", "gimme something small"), ("f  1-9  0", "focus on one type, or all again"), ("z", "only awake, only napping, or everything"),
+                ("tab", "notes"), ("/", "search every card"), ("g", "gimme something small"), ("f  1-9  0", "focus on one type, or all again"), ("z", "only awake, only napping, or everything"),
                 ("x", "not today"), ("c", "close the card once all is done"), ("u", "undo"), ("q", "bye"),
             ])
         }
@@ -1637,7 +1644,7 @@ impl App {
             }
         }
 
-        let calm = !self.open && self.edit.is_none() && self.offer.is_none();
+        let calm = !self.open && self.edit.is_none() && self.offer.is_none() && self.search.is_none();
         if pw > 0 {
             let x = left + 1;
             let room = (pw - 5).max(10) as usize;
@@ -1880,6 +1887,8 @@ impl App {
             spots.push((Item(o.item), mx, my * 2.0));
         }
 
+        self.draw_search(&mut cv, night);
+
         // A closed item's ring of light, passing over everything.
         for b in &self.blooms {
             let t = (self.now - b.at) / BLOOM;
@@ -1914,12 +1923,13 @@ impl App {
 
         let keys = if self.help.is_some() { "any key puts this away" }
             else if self.offer.is_some() { "" }
+            else if self.search.is_some() { "↑↓ choose   enter go there   esc never mind" }
             else if !hints.is_empty() { "tab complete   ↑↓ choose" }
             else if self.notes_open { "" }
             else if self.edit.is_some() { "enter keep   esc never mind" }
             else if self.open { "↑↓ move   space done   enter edit   a add   tab step   esc back" }
             else if w < 110 { "←→ cards   ↑↓ glories   space done   tab notes   g gimme" }
-            else { "←→ cards   ↑↓ little glories   space done   enter open   tab notes   f focus   g gimme" };
+            else { "←→ cards   ↑↓ little glories   space done   enter open   tab notes   / search   f focus   g gimme" };
         cv.put(3, h - 1, &cut(keys, (w - 6) as usize), hex(0x566973), false, false);
 
         // Goodbye: everything steps back and one last glory forms around the words.
@@ -2059,6 +2069,46 @@ mod tests {
         let mut app = app("demo");
         play(&mut app, "\t@ra\tand #clock\t\x1b");
         assert_eq!(app.notes[0].text, "@radio and #drums-1");
+    }
+
+    #[test]
+    fn search_finds_and_goes_there() {
+        let mut app = app("demo");
+        let i = (0..app.items.len()).find(|&i| !app.items[i].steps.is_empty() && app.items[i].done.is_none()).unwrap();
+        let (p, id) = (app.items[i].project, app.id(i));
+        play(&mut app, &format!("/#{id}\n"));
+        assert!(app.open && app.search.is_none() && app.cursor == Item(i));
+        // Letters are only letters in there, a step is found on its own words, and esc leaves everything as it was.
+        play(&mut app, "\x1b/qu?x\x1b");
+        assert!(app.search.is_none() && app.bye.is_none() && app.help.is_none() && !app.open);
+        let step = app.items[i].steps[0].text.clone();
+        play(&mut app, &format!("/{step}\n"));
+        assert!(app.cursor == Step(i, 0));
+        // A card put away for today comes back, and undo doesn't bring it a second time.
+        play(&mut app, "\x1b");
+        app.at = app.shown().iter().position(|&d| d == p).unwrap();
+        play(&mut app, "x");
+        assert!(!app.deck.contains(&p));
+        let key = app.projects[p].key.clone();
+        play(&mut app, &format!("/@{key}\n\x1bu"));
+        assert_eq!(app.deck.iter().filter(|&&d| d == p).count(), 1);
+        assert_eq!(app.shown()[app.at], p);
+    }
+
+    #[test]
+    fn search_puts_the_nearest_first() {
+        let mut app = app("demo");
+        let done = |app: &App, t: &Target| matches!(t, Item(i) if app.items[*i].done.is_some());
+        assert!(app.hits("").iter().all(|t| matches!(t, Now(_))));
+        for p in 0..app.projects.len() {
+            let hits = app.hits(&app.projects[p].key.clone());
+            if app.projects[p].status != DONE { assert!(hits[0] == Now(p)) }
+            let first = hits.iter().position(|t| done(&app, t)).unwrap_or(hits.len());
+            assert!(hits[first..].iter().all(|t| !matches!(t, Item(i) if app.items[*i].done.is_none())), "open work comes before finished");
+        }
+        assert!(app.hits("zzqx").is_empty());
+        play(&mut app, "/zzqx\n");
+        assert!(app.search.is_some(), "enter on nothing stays");
     }
 
     #[test]

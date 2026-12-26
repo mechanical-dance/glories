@@ -1,0 +1,148 @@
+//! `/`: find any card, item or step by a few letters, and go there.
+
+use super::*;
+
+const ROWS: usize = 10;
+
+pub struct Search { text: String, pick: usize, pub at: f32 }
+impl Search { pub fn new(at: f32) -> Self { Self { text: String::new(), pick: 0, at } } }
+
+/// How well one typed word fits: 0 starts a word, 1 is inside one, 2 has its letters in order within one.
+fn fit(q: &str, text: &str) -> Option<usize> {
+    if let Some(at) = text.find(q) {
+        let starts = |at: usize| !text[..at].ends_with(char::is_alphanumeric);
+        return Some(if starts(at) || text.match_indices(q).any(|(at, _)| starts(at)) { 0 } else { 1 });
+    }
+    let loose = |w: &str| {
+        let mut left = w.chars();
+        w.chars().next() == q.chars().next() && q.chars().all(|c| left.any(|l| l == c))
+    };
+    (q.chars().count() > 2 && text.split(|c: char| !c.is_alphanumeric()).any(loose)).then_some(2)
+}
+/// All typed words together; every one has to be there somewhere.
+fn fits(words: &[&str], text: &str) -> Option<usize> { words.iter().map(|q| fit(q, text)).sum() }
+
+impl App {
+    /// What the typed words find, nearest first: cards, then open work, then what's finished. With nothing typed, the cards.
+    pub fn hits(&self, typed: &str) -> Vec<Target> {
+        let typed = typed.to_lowercase();
+        // `@` and `#` are how you'd write it in a note; they're not needed here.
+        let words: Vec<&str> = typed.split_whitespace().map(|w| w.trim_start_matches(['@', '#'])).filter(|w| !w.is_empty()).collect();
+        let live = |p: usize| self.projects[p].status != DONE;
+        let away = |p: usize| !self.deck.contains(&p);
+        let mut hits: Vec<((usize, bool, usize), Target)> = vec![];
+        for (n, p) in self.projects.iter().enumerate().filter(|p| live(p.0)) {
+            if let Some(far) = fits(&words, &format!("{} {}", p.key, p.name).to_lowercase()) { hits.push(((0, away(n), far), Now(n))) }
+        }
+        for (i, it) in self.items.iter().enumerate().filter(|i| !words.is_empty() && live(i.1.project)) {
+            let id = self.id(i);
+            let around = format!("{id} {}", self.projects[it.project].name).to_lowercase();
+            let own = format!("{around} {}", self.bare(&it.text).to_lowercase());
+            let group = |done: bool| 1 + done as usize;
+            if let Some(far) = fits(&words, &own) {
+                let exact = words == [id.as_str()];
+                hits.push(((if exact { 0 } else { group(it.done.is_some()) }, false, far), Item(i)));
+                continue;
+            }
+            for (k, s) in it.steps.iter().enumerate() {
+                if let Some(far) = fits(&words, &format!("{around} {}", self.bare(&s.text).to_lowercase())) {
+                    hits.push(((group(it.done.is_some() || s.done.is_some()), true, far), Step(i, k)));
+                }
+            }
+        }
+        hits.sort_by_key(|h| h.0);
+        hits.into_iter().map(|h| h.1).collect()
+    }
+
+    pub fn search_key(&mut self, k: KeyCode, ctrl: bool) {
+        use KeyCode::*;
+        let Some(s) = &mut self.search else { return };
+        match k {
+            Esc => return self.search = None,
+            Char('u') if ctrl => s.text.clear(),
+            Char('w') if ctrl => { let keep = s.text.trim_end().rfind(' ').map_or(0, |i| i + 1); s.text.truncate(keep) }
+            Char(c) if !ctrl => s.text.push(c),
+            Backspace => { s.text.pop(); }
+            Up | Down | Enter => {
+                let (typed, pick) = (s.text.clone(), s.pick);
+                let hits = self.hits(&typed);
+                let n = hits.len();
+                if n == 0 { return }
+                let pick = pick.min(n - 1);
+                if k == Enter { self.search = None; return self.go(hits[pick]) }
+                if let Some(s) = &mut self.search { s.pick = (pick + if k == Down { 1 } else { n - 1 }) % n }
+                return;
+            }
+            _ => return,
+        }
+        s.pick = 0;
+    }
+
+    /// Open the card something is on, with the cursor there, whatever was filtered out or put away.
+    fn go(&mut self, to: Target) {
+        let p = match to { Item(i) | Step(i, _) => self.items[i].project, Now(p) => p, _ => return };
+        self.let_go();
+        if !self.deck.contains(&p) {
+            self.send(Change::Hidden(self.projects[p].key.clone(), false));
+            self.undo.retain(|u| !matches!(u, Undo::Hidden(_, o) if *o == p));
+            self.return_card(p, self.at);
+        }
+        self.reveal(p);
+        if let Some(at) = self.shown().iter().position(|&d| d == p) {
+            self.at = at;
+            let n = self.shown().len() as f32;
+            self.pos += ((at as f32 - self.pos) / n).round() * n;
+        }
+        self.pick_front();
+        self.open = true;
+        self.home();
+        if !matches!(to, Now(_)) { self.cursor = to }
+    }
+
+    pub fn draw_search(&self, cv: &mut Canvas, night: C) {
+        let Some(s) = &self.search else { return };
+        let (w, h) = (cv.w, cv.h);
+        let t = ease((self.now - s.at) / 0.45);
+        cv.dim(hex(0x10171C), 0.72 * t);
+        let (text, soft, faint) = (hex(TEXT), hex(SOFT), hex(FAINT));
+        let hits = self.hits(&s.text);
+        let rows = ROWS.min((h - 7).max(1) as usize);
+        let (sw, sh) = (72.min(w - 4), rows as i32 + 5);
+        let inner = (sw - 6).max(8) as usize;
+        let mut f = Face::new(sw, sh);
+        // The end of a long line is where you're typing.
+        let over = s.text.chars().count().saturating_sub(inner.saturating_sub(8));
+        let mut line: Ink = s.text.chars().skip(over).map(|c| (c, text, 0)).collect();
+        line.push(('▏', hex(GOLD), 0));
+        if s.text.is_empty() { line.extend(plain("search", faint)) }
+        f.ink(3, 1, &line, false);
+        if !s.text.trim().is_empty() { f.right(1, &hits.len().to_string(), faint) }
+        let pick = s.pick.min(hits.len().saturating_sub(1));
+        let from = (pick + 1).saturating_sub(rows);
+        let name = |t: &Target| match *t { Item(i) | Step(i, _) => self.id(i), Now(p) => self.projects[p].key.clone(), _ => String::new() };
+        // Names line up, as wide as the widest on show.
+        let col = hits.iter().skip(from).take(rows).map(|t| name(t).width()).max().unwrap_or(0).min(inner / 2);
+        for (n, hit) in hits.iter().enumerate().skip(from).take(rows) {
+            let y = 3 + (n - from) as i32;
+            let on = n == pick;
+            let (p, what, done) = match *hit {
+                Now(p) => (p, self.projects[p].name.clone(), false),
+                Item(i) => (self.items[i].project, self.bare(&self.items[i].text), self.items[i].done.is_some()),
+                Step(i, k) => (self.items[i].project, self.bare(&self.items[i].steps[k].text), self.items[i].done.is_some() || self.items[i].steps[k].done.is_some()),
+                _ => continue,
+            };
+            let mark = match *hit { Item(_) => self.mark(done.then_some(-9.0), false, on), Step(..) => self.mark(done.then_some(-9.0), true, on), _ => " " };
+            let a = accent(&self.projects[p]);
+            f.put(3, y, mark, if done { faint } else { a }, false);
+            f.put(5, y, &cut(&name(hit), col), if done { faint } else { a }, false);
+            let tail = if done { "done" } else { "" };
+            let x = 5 + col as i32 + 2;
+            let room = (sw - 3 - x - if done { 6 } else { 0 }).max(4) as usize;
+            f.put(x, y, &cut(&what, room), if on { text } else if done { faint } else { soft }, on);
+            f.right(y, tail, faint);
+        }
+        if hits.is_empty() { f.put(3, 3, "Nothing like that.", faint, false) }
+        let pose = Pose { x: w as f32 / 2.0, y: h as f32 / 2.0 + (1.0 - t) * 7.0, roll: 0.0 };
+        cv.card(&f, pose, hex(GOLD), night, (1.0 - t) * 0.8, w);
+    }
+}

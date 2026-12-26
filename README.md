@@ -48,6 +48,7 @@ Press `g` when you can't decide:
 | `s` | change the open card's status |
 | `n` | on an item of an open card: start an agent session with that item as its goal |
 | `r` / `p` | pick up the item's last agent session, or open the repo, in a new tab |
+| `/` | search every card, item and step |
 | `g` | gimme something small |
 | `f`, `1` to `9`, `0` | focus on one type of project, or all again |
 | `z` | only awake, only napping, or everything |
