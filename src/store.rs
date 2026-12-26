@@ -490,6 +490,16 @@ impl Store {
         let mut q = self.db.prepare_cached("SELECT p.key, s.n, s.agent, s.id FROM sessions s JOIN projects p ON p.id = s.project ORDER BY s.at DESC, s.rowid DESC").map_err(say)?;
         q.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))).and_then(Iterator::collect).map_err(say)
     }
+    /// The items a session is on, the latest first: which one, whether it's done, and what it says.
+    pub fn on(&self, agent: &str, id: &str) -> Res<Vec<(String, bool, String)>> {
+        let mut out = vec![];
+        for (key, (n, a, i)) in self.linked()? {
+            if n == 0 || a != agent || i != id { continue }
+            let p = self.project(&key)?;
+            out.extend(self.kept(p.id)?.into_iter().find(|k| k.work.n == n).map(|k| (format!("{key}-{n}"), k.work.done.is_some(), k.work.text)));
+        }
+        Ok(out)
+    }
     /// What a session should be called: the last item it went to work on.
     pub fn title(&self, agent: &str, id: &str) -> Res<Option<String>> {
         let Some((key, (n, ..))) = self.linked()?.into_iter().find(|(_, (n, a, i))| *n > 0 && a == agent && i == id) else { return Ok(None) };
@@ -852,6 +862,8 @@ mod tests {
         // Going to work on something else changes the name; the first item keeps its session.
         s.link("radio-2", "omp", "a", true).unwrap();
         assert_eq!(s.title("omp", "a").unwrap().unwrap(), "radio-2 Index errors");
+        assert_eq!(s.on("omp", "a").unwrap()[0], ("radio-2".into(), false, "Index errors".into()));
+        assert!(s.on("omp", "nobody").unwrap().is_empty());
         let mut known = Source::sessions(&s, "radio");
         known.sort();
         assert_eq!(known, [(0, "claude".into(), "b".into()), (1, "omp".into(), "a".into()), (2, "omp".into(), "a".into())]);
