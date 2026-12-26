@@ -753,7 +753,7 @@ impl App {
 
     /// The next small thing after `from`, or the one before it, going round at the ends.
     fn next_offer(&self, from: Option<usize>, back: bool) -> Option<usize> {
-        let small: Vec<usize> = self.small().into_iter().filter(|&i| self.items[i].done.is_none() && (1..=QUICK).contains(&self.items[i].mins)).collect();
+        let small: Vec<usize> = self.small().into_iter().filter(|&i| self.items[i].yours && self.items[i].done.is_none() && (1..=QUICK).contains(&self.items[i].mins)).collect();
         let n = small.len();
         let Some(here) = small.iter().position(|&i| Some(i) == from) else { return small.first().copied() };
         if n < 2 { None } else { Some(small[(here + if back { n - 1 } else { 1 }) % n]) }
@@ -2317,6 +2317,14 @@ mod tests {
         assert_eq!(app.picked_win(), first);
         play(&mut app, "glh");
         assert_eq!(app.offer.as_ref().map(|o| o.item), app.next_offer(None, false));
+    }
+
+    #[test]
+    fn gimme_leaves_agent_work_to_agents() {
+        let mut app = app("demo");
+        assert!(app.next_offer(None, false).is_some());
+        for it in &mut app.items { it.yours = false; it.quick = true; it.mins = 5 }
+        assert_eq!(app.next_offer(None, false), None);
     }
 
     #[test]

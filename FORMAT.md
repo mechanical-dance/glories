@@ -55,7 +55,7 @@ The items are under `## Work`. The top one is next.
 
 - **Number:** stays with the item when the list is reordered, and is never reused. A new item gets the highest number so far plus one, kept in the frontmatter as `last_item`.
 - **In the brackets, all optional:** a size (`10m`, `3h`), `agent` if it can be handed to one, `due 2026-12-30`, `done 2026-12-25`. No size means nobody has judged it yet.
-- **Little glories:** open items of 15 minutes or less, and `agent` items. Gimme only offers the 15-minute ones.
+- **Little glories:** open items of 15 minutes or less, and `agent` items. Gimme only offers the 15-minute ones that aren't for an agent.
 - **Indented text** is detail, shown when the card is open. **Indented checkboxes** are steps.
 - **Finished items** stay for two weeks, so the top line has something to show. Then glories takes them out; the database keeps them.
 
