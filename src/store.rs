@@ -8,7 +8,7 @@ use crate::jump::Known;
 use crate::card::{merge, one_line, pick, Card, Head, Lost, Part, Work};
 use crate::data::{self, Day};
 use crate::source::{Change, Source};
-use crate::words;
+use crate::{trouble, words};
 use chrono::{DateTime, Local, NaiveDate, TimeDelta, TimeZone};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::cell::{Cell, RefCell};
@@ -19,7 +19,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Res<T> = Result<T, String>;
-fn say(e: impl std::fmt::Display) -> String { e.to_string() }
+/// Something the database wouldn't do. That's never your doing, so it goes on record.
+fn say(e: rusqlite::Error) -> String { let e = e.to_string(); trouble::note("database", &e); e }
+/// The same for files.
+fn disk(e: std::io::Error) -> String { let e = e.to_string(); trouble::note("files", &e); e }
 
 /// How long finished items stay on a card.
 const KEEP_DAYS: i64 = 14;
@@ -137,7 +140,8 @@ impl Store {
     /// `dir` holds `glories.db`; the cards are in `cards`.
     pub fn open(dir: &Path, cards: &Path, who: &str) -> Res<Store> {
         if !cards.is_dir() { return Err(format!("there are no cards at {}", cards.display())) }
-        fs::create_dir_all(dir).map_err(say)?;
+        fs::create_dir_all(dir).map_err(disk)?;
+        trouble::keep_in(dir);
         let db = Connection::open(dir.join("glories.db")).map_err(say)?;
         db.busy_timeout(Duration::from_secs(5)).map_err(say)?;
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;").map_err(say)?;
@@ -154,12 +158,23 @@ impl Store {
             // The local model's answer for each of the last days.
             store.db.execute_batch("CREATE TABLE IF NOT EXISTS words (day TEXT PRIMARY KEY, text TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS sessions (project INTEGER NOT NULL, n INTEGER NOT NULL, agent TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL,
-                    PRIMARY KEY (project, n, agent, id))").map_err(say)
+                    PRIMARY KEY (project, n, agent, id))").map_err(say)?;
+            // How big an item was when it was finished, and whose: changing the item later doesn't change what was done.
+            if store.one::<i64>("SELECT count(*) FROM pragma_table_info('history') WHERE name = 'mins'", [])? == 0 {
+                store.db.execute_batch("ALTER TABLE history ADD COLUMN mins INTEGER; ALTER TABLE history ADD COLUMN agent INTEGER;").map_err(say)?;
+            }
+            store.weigh()
         })?;
         store.back_up(dir)?;
         store.sync()?;
         store.seen.set((store.version()?, day_of(Local::now())));
         Ok(store)
+    }
+
+    /// Note the size and the owner of whatever was finished, on its line in the history.
+    fn weigh(&self) -> Res<()> {
+        self.run("UPDATE history SET (mins, agent) = (SELECT coalesce(i.mins, 0), i.agent FROM items i WHERE i.project = history.project AND i.n = history.n)
+            WHERE what = 'finished' AND agent IS NULL", []).map(|_| ())
     }
 
     /// A copy of the database from the start of each day it's opened, for two weeks.
@@ -168,12 +183,12 @@ impl Store {
         let dir = dir.join("backups");
         let to = dir.join(format!("glories-{}.db", day_of(Local::now())));
         if to.exists() { return Ok(()) }
-        fs::create_dir_all(&dir).map_err(say)?;
+        fs::create_dir_all(&dir).map_err(disk)?;
         // Written under another name first, so a copy is either whole or not there.
         let half = dir.join(format!(".half-{}-{}", std::process::id(), Local::now().timestamp_nanos_opt().unwrap_or(0) ^ self as *const Store as i64));
         self.run("VACUUM INTO ?", [half.to_string_lossy()])?;
-        fs::rename(&half, &to).map_err(say)?;
-        let mut old: Vec<PathBuf> = fs::read_dir(&dir).map_err(say)?.filter_map(|f| Some(f.ok()?.path()))
+        fs::rename(&half, &to).map_err(disk)?;
+        let mut old: Vec<PathBuf> = fs::read_dir(&dir).map_err(disk)?.filter_map(|f| Some(f.ok()?.path()))
             .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("glories-"))).collect();
         old.sort();
         for p in old.iter().rev().skip(14) { let _ = fs::remove_file(p); }
@@ -257,7 +272,7 @@ impl Store {
                 if k.gone { self.log(who, project, Some(w.n), "came back", None, Some(&w.text))? }
                 if o.text != w.text { self.log(who, project, Some(w.n), "reworded", Some(&o.text), Some(&w.text))? }
                 match (o.done, w.done) {
-                    (None, Some(_)) => self.log(who, project, Some(w.n), "finished", None, Some(&w.text))?,
+                    (None, Some(_)) => { self.log(who, project, Some(w.n), "finished", None, Some(&w.text))?; self.weigh()? }
                     (Some(_), None) => self.log(who, project, Some(w.n), "reopened", None, Some(&w.text))?,
                     _ => {}
                 }
@@ -289,7 +304,7 @@ impl Store {
 
     /// Bring every card and the database in step. Says whether anything here changed.
     pub fn sync(&self) -> Res<bool> {
-        let mut files: Vec<String> = fs::read_dir(&self.cards).map_err(say)?.filter_map(|f| f.ok()?.file_name().into_string().ok())
+        let mut files: Vec<String> = fs::read_dir(&self.cards).map_err(disk)?.filter_map(|f| f.ok()?.file_name().into_string().ok())
             .filter(|f| f.ends_with(".md") && f != "README.md" && !f.starts_with('.')).collect();
         files.sort();
         let mut changed = false;
@@ -308,7 +323,7 @@ impl Store {
             if missing != was { self.run("UPDATE projects SET missing = ? WHERE id = ?", params![missing, id])?; changed = true }
         }
         let old = self.trouble.replace(trouble.clone());
-        for t in trouble { if !old.contains(&t) { self.unsaid.borrow_mut().push(format!("{}: {}", t.0, t.1)) } }
+        for t in trouble { if !old.contains(&t) { let t = format!("{}: {}", t.0, t.1); trouble::note("card", &t); self.unsaid.borrow_mut().push(t) } }
         Ok(changed)
     }
 
@@ -324,7 +339,7 @@ impl Store {
             if ours && known.is_some_and(|k| !k.1) && !had { return Ok((false, None)) }
             // Unless it's as we left it, it may still be half written. The next look is soon enough.
             if !ours && at.elapsed().is_ok_and(|e| e < SETTLE) { return Ok((false, self.trouble.borrow().iter().find(|t| t.0 == file).map(|t| t.1.clone()))) }
-            let text = fs::read_to_string(&path).map_err(say)?;
+            let text = fs::read_to_string(&path).map_err(disk)?;
             if text.trim().is_empty() { return Err("it's empty, so I left everything as it was".into()) }
             if stamp(&path).is_none_or(|s| s.0 != mark) { continue }
             let mut retry = false;
@@ -680,7 +695,7 @@ impl Store {
     pub fn settle(&self) -> Res<()> {
         for _ in 0..10 {
             self.sync()?;
-            let young = fs::read_dir(&self.cards).map_err(say)?.filter_map(|f| f.ok()?.metadata().ok()?.modified().ok()).any(|t| t.elapsed().is_ok_and(|e| e < SETTLE));
+            let young = fs::read_dir(&self.cards).map_err(disk)?.filter_map(|f| f.ok()?.metadata().ok()?.modified().ok()).any(|t| t.elapsed().is_ok_and(|e| e < SETTLE));
             if !young { break }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -766,7 +781,7 @@ impl Source for Store {
         let synced = self.sync().unwrap_or_else(|e| { let e = format!("couldn't read the cards: {e}"); if !self.unsaid.borrow().contains(&e) { self.unsaid.borrow_mut().push(e) } false });
         let now = (self.version().unwrap_or(0), day_of(Local::now()));
         let was = self.seen.replace(now);
-        if was.1 != now.1 && let Some(dir) = self.db.path().and_then(|p| Path::new(p).parent()) && let Err(e) = self.back_up(dir) { self.unsaid.borrow_mut().push(format!("no backup today: {e}")) }
+        if was.1 != now.1 && let Some(dir) = self.db.path().and_then(|p| Path::new(p).parent()) && let Err(e) = self.back_up(dir) { trouble::note("backup", &e); self.unsaid.borrow_mut().push(format!("no backup today: {e}")) }
         (self.more.take() || synced || was != now, was.1 != now.1)
     }
     fn sessions(&self, key: &str) -> Vec<Known> { self.linked().unwrap_or_default().into_iter().filter(|l| l.0 == key).map(|l| l.1).collect() }

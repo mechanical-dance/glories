@@ -5,10 +5,12 @@ mod card;
 mod command;
 mod data;
 mod jump;
+mod metrics;
 mod outside;
 mod search;
 mod source;
 mod store;
+mod trouble;
 mod words;
 
 use canvas::*;
@@ -466,7 +468,7 @@ impl App {
                 }
                 outside::Word::Week(Ok(w)) => { self.week = w.into_iter().map(|e| (e, String::new())).collect(); self.blind = false }
                 // Once is enough; the calendar is tried again every few minutes.
-                outside::Word::Week(Err(e)) => if !std::mem::replace(&mut self.blind, true) { self.say(format!("No calendar: {e}")) },
+                outside::Word::Week(Err(e)) => if !std::mem::replace(&mut self.blind, true) { trouble::note("calendar", &e); self.say(format!("No calendar: {e}")) },
             }
         }
         if let Some(t) = trouble { self.say(t) }
@@ -484,7 +486,7 @@ impl App {
         match self.answer.as_ref().map(|a| a.try_recv()) {
             Some(Err(TryRecvError::Empty)) => return,
             Some(Ok(Some(text))) => { self.profile.source.keep_words(&text); self.stale = true; self.answer = None }
-            Some(_) => { self.answer = None; self.ask_at = Instant::now() + Duration::from_secs(30 * 60) }
+            Some(_) => { trouble::note("words", "the local model gave no usable text"); self.answer = None; self.ask_at = Instant::now() + Duration::from_secs(30 * 60) }
             None => {}
         }
         if self.ask_at > Instant::now() { return }
@@ -2005,6 +2007,9 @@ fn main() -> std::io::Result<()> {
     }
     let chosen = profile(name).unwrap_or_else(|e| fail(e));
     let mut term = ratatui::init();
+    // A crash goes on record too, and then as usual.
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| { trouble::note("crash", &p.to_string()); usual(p) }));
     let mut app = App::new(chosen);
     if let Some((dir, _)) = source::places(name) {
         app.outside = Some(outside::watch(&dir.join("settings")));

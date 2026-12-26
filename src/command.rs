@@ -21,6 +21,8 @@ const HELP: &str = "glories [PROFILE] COMMAND
   links                     the items this session is on, the latest first, and whether each is open or done
   history [PROJECT|ITEM]    what changed, when and by whom
   sync                      bring cards and database in step
+  metrics                   numbers for Prometheus or VictoriaMetrics. metrics on serves them at 127.0.0.1:9104 from
+                            now on, also after a restart; on PORT somewhere else; off stops it
 
 Items look like radio-1. Set GLORIES_WHO to sign your changes. Claude Code and omp sessions are recognized;
 on, off, title and links also take one as claude:ID or omp:ID.";
@@ -40,7 +42,7 @@ fn named(s: Option<&&str>) -> Result<(String, String), String> {
 pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     if matches!(a[0], "help" | "--help" | "-h") { return Ok(HELP.into()) }
-    let known = ["show", "add", "done", "reopen", "edit", "size", "step", "remove", "restore", "now", "status", "history", "sync", "on", "off", "title", "links"];
+    let known = ["show", "add", "done", "reopen", "edit", "size", "step", "remove", "restore", "now", "status", "history", "sync", "on", "off", "title", "links", "metrics"];
     if !known.contains(&a[0]) { return Err(format!("no command or profile called {}. Try glories help.", a[0])) }
     let (dir, cards) = places(profile).ok_or_else(|| format!("{profile} is only a sample, with nothing to change. Try glories {}.", a[0]))?;
     let who = std::env::var("GLORIES_WHO").ok().filter(|w| !w.is_empty()).or_else(|| session().map(|(a, i)| format!("{a}:{}", i.chars().take(8).collect::<String>()))).unwrap_or("command".into());
@@ -95,6 +97,11 @@ pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
         ["history"] => Ok(store.history("")?.join("\n")),
         ["history", what] => Ok(store.history(what)?.join("\n")),
         ["sync"] => Ok("in step".into()),
+        ["metrics"] => return Ok(crate::metrics::read(&dir).trim_end().into()),
+        ["metrics", "on"] => crate::metrics::on(profile, crate::metrics::PORT),
+        ["metrics", "on", port] => crate::metrics::on(profile, port.parse().map_err(|_| format!("{port} isn't a port"))?),
+        ["metrics", "off"] => crate::metrics::off(profile),
+        ["metrics", "serve", port] => { drop(store); return crate::metrics::serve(&dir, port.parse().map_err(|_| format!("{port} isn't a port"))?) }
         _ => Err(format!("{} needs something else.\n\n{HELP}", a[0])),
     }?;
     Ok(match crate::source::Source::trouble(&store) { Some(t) => format!("{out}\n\n{t}"), None => out })

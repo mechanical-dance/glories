@@ -111,9 +111,19 @@ Weather and daily text are lines in `~/.local/share/glories/home/settings`. With
 | Daily text | `words: http://127.0.0.1:8001 my-model`, any OpenAI-compatible server on this Mac | nothing; other addresses are refused |
 | People for `@` | run `contacts/build.sh`, open glories and allow it once | nothing; only names are read, and only glories can read them |
 | Calendar | run `calendar/build.sh`, open glories and allow it once | nothing; only glories can read it |
+| Metrics | `glories metrics on`, off again with `glories metrics off` | nothing; it only answers this Mac |
 | Back to work | a `repo:` line on a card, see [FORMAT.md](FORMAT.md); needs [Zellij](https://zellij.dev) | nothing |
 
 With daily text, a local model writes the hellos, one thing not to forget and a few ideas for the week. Lines that sound like a coach are thrown away.
+
+## Metrics
+
+`glories metrics on` serves numbers for Prometheus or VictoriaMetrics at `http://127.0.0.1:9104/metrics`, all the time and after a restart, whether glories is open or not. `glories metrics` prints them once.
+
+- **Work:** what got finished per project, how big it was, and whether you or an agent did it. What's open, and when a project last moved.
+- **Health:** whether the database is readable and sound, its size, the last backup, and errors by kind.
+
+Item texts and notes are never in there; project names are. Errors are also in `errors.jsonl` next to the database, one JSON object per line, for a log collector. [FORMAT.md](FORMAT.md) lists every metric.
 
 ## Not there yet
 

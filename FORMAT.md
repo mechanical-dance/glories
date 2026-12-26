@@ -1,6 +1,6 @@
 # How glories keeps things
 
-A SQLite database (`glories.db`) holds everything, with a history of every change. The project cards show the work as text, and both stay in step: glories looks once a second, and every `glories` command looks too. There is no daemon.
+A SQLite database (`glories.db`) holds everything, with a history of every change. The project cards show the work as text, and both stay in step: glories looks once a second, and every `glories` command looks too. There is no daemon, unless you turn on `glories metrics`, which only reads.
 
 `glories` opens your projects, in `~/.local/share/glories/home/`: the database, and one text file per project in `cards/`. `glories trial` is a place to try things. `glories demo` and `glories work` are samples.
 
@@ -110,3 +110,26 @@ Once a day a model on this Mac writes the hellos, one thing not to forget, and t
 ## Still to do
 
 A Jira source for work.
+
+## Metrics
+
+`glories metrics` counts from the history, so nothing is lost while nobody is scraping. A counter's time in your graphs is when it was scraped; the history has the exact one.
+
+| metric | labels | what it is |
+|---|---|---|
+| `glories_finished_total` | `project`, `owner`, `by` | items finished; finishing one again after reopening it counts again |
+| `glories_finished_minutes_total` | `project`, `owner`, `by` | their sizes at that moment |
+| `glories_changes_total` | `project`, `what`, `by` | every line in the history: `added`, `reopened`, `step finished` and so on |
+| `glories_open_items`, `glories_open_minutes` | `project`, `owner` | what's still open; items without a size count 0 minutes |
+| `glories_project_info` | `project`, `status`, `types` | always 1 |
+| `glories_project_changed_timestamp_seconds` | `project` | when something last happened |
+| `glories_sessions` | `project`, `agent` | agent sessions linked to the project |
+| `glories_up`, `glories_database_ok` | | the database can be read; SQLite finds it sound |
+| `glories_database_bytes`, `glories_wal_bytes`, `glories_backup_timestamp_seconds` | | sizes, and the last backup |
+| `glories_cards_missing`, `glories_cards_unsaved` | | cards that are gone, or not up to date yet |
+| `glories_errors_total` | `kind` | lines in `errors.jsonl`: `database`, `files`, `card`, `backup`, `calendar`, `words`, `metrics`, `crash` |
+| `glories_build_info` | `version` | always 1 |
+
+`owner` is whose item it is, `you` or `agent`. `by` is who made the change: `you` in glories, `card` for an edited card, `claude`, `omp`, or whatever `GLORIES_WHO` says before a colon. For finished work per day, try `sum by (project) (increase(glories_finished_total[1d]))`.
+
+`errors.jsonl` starts over at 1 MB and keeps the one before as `errors.old.jsonl`. The same error again within a minute is written once.
