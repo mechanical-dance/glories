@@ -1,6 +1,7 @@
-//! From a card back to the work itself: the last agent session, or the repo, in a new Zellij tab.
+//! From a card to the work itself: an agent session, new or old, or the repo, in a new Zellij tab.
 //!
-//! The card says where: `repo: ~/code/radio` and `sessions: [claude:ID, omp:ID]`. If those lines live in another folder of
+//! glories remembers which session worked on which item (`glories on`). The card says the rest: `repo: ~/code/radio`
+//! and `agent: omp`. If those lines live in another folder of
 //! notes with the same file names, a `links: FOLDER` line in the settings says which.
 
 use crate::card::{field, front};
@@ -8,13 +9,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
-/// Where a project's work is.
+/// Where a project's work is, and which agent starts on it.
 #[derive(Default, Debug, PartialEq)]
-struct Links { repo: Option<PathBuf>, sessions: Vec<(String, String)> }
+struct Links { repo: Option<PathBuf>, agent: Option<String>, notes: Option<PathBuf> }
 
 /// A session on disk: which agent, its id, its file, and when it was last written.
 #[derive(Clone, Debug, PartialEq)]
-struct Session { agent: &'static str, id: String, file: PathBuf, at: SystemTime }
+struct Session { agent: &'static str, id: String, at: SystemTime, file: PathBuf }
+
+/// A session of a project as glories remembers it: the item (0 for the project as a whole), the agent and the id.
+pub type Known = (u32, String, String);
 
 fn home() -> PathBuf { std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default() }
 fn full(home: &Path, s: &str) -> PathBuf { s.strip_prefix("~/").map_or_else(|| PathBuf::from(s), |rest| home.join(rest)) }
@@ -30,32 +34,106 @@ pub fn repo(dir: &Path, key: &str) -> Result<String, String> {
     Ok("The repo is open in a new tab.".into())
 }
 
-/// Pick the project's last session up again, unless it's still open somewhere.
-pub fn resume(dir: &Path, key: &str) -> Result<String, String> {
+/// Pick up the last of these sessions, unless it's still open somewhere.
+pub fn resume(known: &[Known]) -> Result<String, String> {
     let home = home();
-    let last = last(&home, &links(&home, dir, key)).ok_or("There's no session to pick up for this one yet.")?;
-    if open(&home, &last) { return Err("Its last session is still open somewhere, so it's not opened twice.".into()) }
-    let at = started_in(&last.file).filter(|d| d.is_dir()).ok_or("The folder its last session worked in is gone.")?;
-    tab(&at, &[last.agent, "--resume", &last.id])?;
-    Ok("Your last session is open in a new tab.".into())
+    let s = last(on_disk(&home), known).ok_or("No session on this yet. n starts one.")?;
+    if open(&home, &s) { return Err("Its session is still open somewhere, so it's not opened twice.".into()) }
+    let at = started_in(&s.file).filter(|d| d.is_dir()).ok_or("The folder its session worked in is gone.")?;
+    tab(&at, &[s.agent, "--resume", &s.id])?;
+    Ok("Your session is open in a new tab.".into())
+}
+fn last(all: Vec<Session>, known: &[Known]) -> Option<Session> {
+    all.into_iter().filter(|s| known.iter().any(|(_, a, id)| a == s.agent && *id == s.id)).max_by_key(|s| s.at)
 }
 
-/// What the project's card says, and then what the notes with the same file name add.
-fn links(home: &Path, dir: &Path, key: &str) -> Links {
-    let mut out = Links::default();
-    let Some((name, text)) = std::fs::read_dir(dir.join("cards")).ok().into_iter().flatten().flatten().find_map(|e| {
+/// What a new session is for: `name` like `radio-1 Design a dial`, the goal, and the project's card as it is now.
+pub struct Job { pub key: String, pub item: String, pub name: String, pub goal: String }
+
+/// Which agent a project starts with, and a new id for its session. An `agent:` line on the card says so, or one in the settings.
+pub fn plan(dir: &Path, key: &str) -> Result<(String, String), String> {
+    let agent = links(&home(), dir, key).agent.or_else(|| setting(dir, "agent:")).unwrap_or("claude".into());
+    let name = agent.split_whitespace().next().unwrap_or("").to_string();
+    if !["claude", "omp"].contains(&name.as_str()) { return Err(format!("glories can start claude or omp, not {name}.")) }
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).map_err(|e| e.to_string())?;
+    (b[6], b[8]) = (b[6] & 0x0f | 0x40, b[8] & 0x3f | 0x80);
+    let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    Ok((agent, [&hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]].join("-")))
+}
+/// Start it, with the item as its goal and the card to go by.
+pub fn start(dir: &Path, job: &Job, agent: &str, id: &str) -> Result<String, String> {
+    let home = home();
+    let links = links(&home, dir, &job.key);
+    // Without a repo yet, the folder with the project's notes will do.
+    let at = links.repo.clone().or_else(|| links.notes.as_ref()?.parent().map(PathBuf::from)).filter(|d| d.is_dir()).ok_or("This card doesn't say where its repo is. A `repo: ~/path` line at its top will do.")?;
+    let words = command(agent, id, job, &brief(dir, &links, job));
+    tab(&at, &words.iter().map(String::as_str).collect::<Vec<_>>())?;
+    Ok("It's started in a new tab.".into())
+}
+fn command(agent: &str, id: &str, job: &Job, brief: &str) -> Vec<String> {
+    let mut words: Vec<String> = agent.split_whitespace().map(String::from).collect();
+    let omp = words[0] == "omp";
+    words.push(format!("--session-id={id}"));
+    words.push(format!("--append-system-prompt={brief}"));
+    if omp { words.push(format!("--goal={}", job.goal)) } else { words.extend([format!("--name={}", job.name), format!("/goal {}", job.goal)]) }
+    words
+}
+fn brief(dir: &Path, links: &Links, job: &Job) -> String {
+    let card = card(dir, &job.key).map(|c| c.1).unwrap_or_default();
+    let notes = links.notes.as_ref().and_then(|f| Some(format!("\nMore about the project, from {}:\n\n{}\n", f.display(), std::fs::read_to_string(f).ok()?))).unwrap_or_default();
+    format!("The user started this session from glories, their planner, to work on #{item}. The project's card:\n\n{card}\n{notes}\n\
+        Stay with #{item}. If you move on to another item, run `glories on ITEM`, so this session is found under it. When something is finished and checked, \
+        run `glories done ITEM`, or `glories done ITEM STEP` for one step. Leave an item open if the user still has to do or check something.\n", item = job.item)
+}
+
+/// Days until each item's newest session is deleted. Claude Code does that after a while; omp keeps its sessions.
+pub fn ending(known: &[(String, Known)]) -> Vec<(String, u32, i64)> {
+    if known.is_empty() { return vec![] }
+    let home = home();
+    let keep = keep(&home);
+    let all = on_disk(&home);
+    let mut out: Vec<(String, u32, i64)> = vec![];
+    let mut newest: std::collections::HashMap<(&str, u32), &Session> = Default::default();
+    for (key, (n, agent, id)) in known {
+        let Some(s) = all.iter().find(|s| s.agent == agent && s.id == *id) else { continue };
+        let best = newest.entry((key, *n)).or_insert(s);
+        if s.at > best.at { *best = s }
+    }
+    for ((key, n), s) in newest { if let Some(d) = s.days(keep) { out.push((key.into(), n, d)) } }
+    out
+}
+/// How many days Claude Code keeps a session after its last use.
+fn keep(home: &Path) -> i64 {
+    std::fs::read_to_string(home.join(".claude/settings.json")).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v["cleanupPeriodDays"].as_i64()).unwrap_or(30)
+}
+impl Session {
+    fn days(&self, keep: i64) -> Option<i64> {
+        (self.agent == "claude").then(|| (keep - self.at.elapsed().map_or(0, |e| (e.as_secs() / 86400) as i64)).max(0))
+    }
+}
+
+/// A project's card: its file name and text.
+fn card(dir: &Path, key: &str) -> Option<(String, String)> {
+    std::fs::read_dir(dir.join("cards")).ok()?.flatten().find_map(|e| {
         let name = e.file_name().into_string().ok().filter(|n| n.ends_with(".md"))?;
         let text = std::fs::read_to_string(e.path()).ok()?;
         let own = head(&text, "key").or_else(|| head(&text, "slug")).unwrap_or_else(|| name.trim_end_matches(".md").into());
         (own == key).then_some((name, text))
-    }) else { return out };
-    let more = std::fs::read_to_string(dir.join("settings")).ok()
-        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("links:")).map(|l| full(home, l.trim()).join(&name)))
-        .and_then(|f| std::fs::read_to_string(f).ok());
+    })
+}
+fn setting(dir: &Path, name: &str) -> Option<String> {
+    std::fs::read_to_string(dir.join("settings")).ok()?.lines().find_map(|l| l.strip_prefix(name)).map(|l| l.trim().to_string()).filter(|l| !l.is_empty())
+}
+/// What the project's card says, and then what the notes with the same file name add.
+fn links(home: &Path, dir: &Path, key: &str) -> Links {
+    let mut out = Links::default();
+    let Some((name, text)) = card(dir, key) else { return out };
+    out.notes = setting(dir, "links:").map(|l| full(home, &l).join(&name)).filter(|f| f.is_file());
+    let more = out.notes.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
     for text in [Some(text), more].into_iter().flatten() {
         if out.repo.is_none() { out.repo = head(&text, "repo").and_then(|r| place(home, &r)) }
-        let list = head(&text, "sessions").unwrap_or_default();
-        out.sessions.extend(list.trim_matches(['[', ']']).split(',').filter_map(|s| s.trim().trim_matches('"').split_once(':')).map(|(a, id)| (a.trim().into(), id.trim().into())));
+        if out.agent.is_none() { out.agent = head(&text, "agent") }
     }
     out
 }
@@ -71,19 +149,11 @@ fn place(home: &Path, s: &str) -> Option<PathBuf> {
     Some(if whole.is_dir() { whole } else { full(home, s.split([' ', ',']).next()?) })
 }
 
-/// The newest of the sessions on the card and those started by hand in the repo.
-fn last(home: &Path, links: &Links) -> Option<Session> {
-    let claude = home.join(".claude/projects");
-    let omp = home.join(".omp/agent/sessions");
-    let mut all: Vec<Session> = vec![];
-    for dir in folders(&claude) { all.extend(files(&dir, "claude").into_iter().filter(|s| links.sessions.iter().any(|(a, id)| a == "claude" && *id == s.id))) }
-    for dir in folders(&omp) { all.extend(files(&dir, "omp").into_iter().filter(|s| links.sessions.iter().any(|(a, id)| a == "omp" && *id == s.id))) }
-    if let Some(repo) = &links.repo {
-        let name = |p: &Path| p.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>();
-        all.extend(files(&claude.join(name(repo)), "claude").into_iter().filter(|s| by_hand(&s.file)));
-        if let Ok(rest) = repo.strip_prefix(home) { all.extend(files(&omp.join(format!("-{}", name(rest))), "omp")) }
-    }
-    all.into_iter().max_by_key(|s| s.at)
+fn on_disk(home: &Path) -> Vec<Session> {
+    let all = |dir: &str, agent| folders(&home.join(dir)).into_iter().flat_map(move |d| files(&d, agent)).collect::<Vec<_>>();
+    let mut out = all(".claude/projects", "claude");
+    out.extend(all(".omp/agent/sessions", "omp"));
+    out
 }
 fn folders(dir: &Path) -> Vec<PathBuf> { std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect() }
 /// Claude Code names a file after its session; omp puts the time and `_` in front.
@@ -97,16 +167,11 @@ fn files(dir: &Path, agent: &'static str) -> Vec<Session> {
 }
 
 /// The first lines of a session, as far as they can be read.
-fn start(file: &Path) -> impl Iterator<Item = serde_json::Value> {
+fn opening(file: &Path) -> impl Iterator<Item = serde_json::Value> {
     use std::io::BufRead;
     std::fs::File::open(file).into_iter().flat_map(|f| std::io::BufReader::new(f).lines().take(80).map_while(Result::ok)).filter_map(|l| serde_json::from_str(&l).ok())
 }
-fn started_in(file: &Path) -> Option<PathBuf> { start(file).find_map(|l| l["cwd"].as_str().map(PathBuf::from)) }
-/// Not a background worker or a script.
-fn by_hand(file: &Path) -> bool {
-    start(file).find(|l| l["type"] == "user").is_some_and(|l| l["sessionKind"] != "bg" && l["entrypoint"].as_str().is_none_or(|e| e == "cli"))
-}
-
+fn started_in(file: &Path) -> Option<PathBuf> { opening(file).find_map(|l| l["cwd"].as_str().map(PathBuf::from)) }
 /// Claude Code lists what's running; omp keeps its file open.
 fn open(home: &Path, s: &Session) -> bool {
     if s.agent == "omp" {
@@ -153,33 +218,39 @@ mod tests {
         put(dir.join("cards/kitchen.md"), "---\nkey: radio\n---\n", 0);
         put(dir.join("cards/other.md"), "---\nslug: other\nrepo: none\n---\n", 0);
         put(dir.join("settings"), "links: ~/notes\n", 0);
-        put(h.join("notes/kitchen.md"), "---\nrepo: ~/code/my.radio (the new one)\nsessions: [omp:aa-1, claude:bb-2, claude:gone]\n---\n", 0);
+        put(h.join("notes/kitchen.md"), "---\nrepo: ~/code/my.radio (the new one)\nagent: omp --model x\nsessions: [omp:aa-1, claude:bb-2, claude:gone]\n---\n", 0);
         let l = links(&h, &dir, "radio");
-        assert_eq!(l, Links { repo: Some(h.join("code/my.radio")), sessions: vec![("omp".into(), "aa-1".into()), ("claude".into(), "bb-2".into()), ("claude".into(), "gone".into())] });
-        assert_eq!((links(&h, &dir, "other"), last(&h, &Links::default())), (Links::default(), None));
+        assert_eq!(l, Links { repo: Some(h.join("code/my.radio")), agent: Some("omp --model x".into()), notes: Some(h.join("notes/kitchen.md")) });
+        assert_eq!(links(&h, &dir, "other").repo, None);
 
-        let newest = || last(&h, &l).map(|s| (s.agent, s.id));
-        assert_eq!(newest(), None);
+        // The last one that worked on it, and never one that didn't.
         put(h.join(".claude/projects/-elsewhere/bb-2.jsonl"), "{\"type\":\"title\"}\n{\"type\":\"user\",\"cwd\":\"/elsewhere\"}\n", 90);
-        assert_eq!(newest(), Some(("claude", "bb-2".into())));
         put(h.join(".omp/agent/sessions/-x/2026-01-01T00-00-00_aa-1.jsonl"), "{\"type\":\"session\",\"cwd\":\"/x\"}\n", 60);
-        assert_eq!(newest(), Some(("omp", "aa-1".into())));
-        assert_eq!(started_in(&last(&h, &l).unwrap().file), Some("/x".into()));
+        put(h.join(".claude/projects/-elsewhere/stray.jsonl"), "{\"type\":\"user\",\"cwd\":\"/elsewhere\"}\n", 1);
+        let of = |known: &[(&str, &str)]| last(on_disk(&h), &known.iter().map(|(a, i)| (1, a.to_string(), i.to_string())).collect::<Vec<_>>());
+        assert_eq!((of(&[]), of(&[("claude", "gone")])), (None, None));
+        assert_eq!(of(&[("claude", "bb-2"), ("omp", "aa-1"), ("claude", "gone")]).map(|s| (s.agent, s.id, started_in(&s.file))), Some(("omp", "aa-1".into(), Some("/x".into()))));
+        let mut s = of(&[("claude", "bb-2")]).unwrap();
+        assert_eq!((s.id.as_str(), of(&[("omp", "aa-1")]).unwrap().days(30)), ("bb-2", None));
 
-        // Sessions in the repo count without being on the card, but not the workers.
-        let repo = h.join("code/my.radio").to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>();
-        put(h.join(".claude/projects").join(&repo).join("worker.jsonl"), "{\"type\":\"user\",\"sessionKind\":\"bg\",\"entrypoint\":\"cli\"}\n", 5);
-        put(h.join(".claude/projects").join(&repo).join("script.jsonl"), "{\"type\":\"user\",\"entrypoint\":\"sdk-cli\"}\n", 5);
-        assert_eq!(newest(), Some(("omp", "aa-1".into())));
-        put(h.join(".claude/projects").join(&repo).join("mine.jsonl"), "{\"type\":\"user\",\"entrypoint\":\"cli\"}\n", 10);
-        assert_eq!(newest(), Some(("claude", "mine".into())));
+        // A session lasts 30 days, unless Claude Code is told otherwise.
+        assert_eq!(s.days(keep(&h)), Some(30));
+        put(h.join(".claude/settings.json"), "{\"cleanupPeriodDays\": 7}", 0);
+        s.at = SystemTime::now() - Duration::from_secs(5 * 86400 + 60);
+        assert_eq!(s.days(keep(&h)), Some(2));
+
+        // Starting: the item is the goal, and the card and the notes come along.
+        let job = Job { key: "radio".into(), item: "radio-1".into(), name: "radio-1 Turn".into(), goal: "Turn \"it\"".into() };
+        let text = brief(&dir, &l, &job);
+        assert!(text.contains("key: radio") && text.contains("(the new one)") && text.contains("#radio-1"));
+        assert_eq!(command("omp --model x", "id", &job, "B"), ["omp", "--model", "x", "--session-id=id", "--append-system-prompt=B", "--goal=Turn \"it\""]);
+        assert_eq!(command("claude", "id", &job, "B"), ["claude", "--session-id=id", "--append-system-prompt=B", "--name=radio-1 Turn", "/goal Turn \"it\""]);
 
         // Still running, and not running anymore.
-        let s = last(&h, &l).unwrap();
         assert!(!open(&h, &s));
-        put(h.join(".claude/sessions/1.json"), &format!("{{\"sessionId\":\"mine\",\"pid\":{}}}", std::process::id()), 0);
+        put(h.join(".claude/sessions/1.json"), &format!("{{\"sessionId\":\"bb-2\",\"pid\":{}}}", std::process::id()), 0);
         assert!(open(&h, &s));
-        put(h.join(".claude/sessions/1.json"), "{\"sessionId\":\"mine\",\"pid\":99999999}", 0);
+        put(h.join(".claude/sessions/1.json"), "{\"sessionId\":\"bb-2\",\"pid\":99999999}", 0);
         assert!(!open(&h, &s));
         std::fs::remove_dir_all(&h).unwrap();
     }

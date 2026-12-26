@@ -46,7 +46,8 @@ Press `g` when you can't decide:
 | `tab` | notes; on an open card, add a step |
 | `a` | add an item to the open card |
 | `s` | change the open card's status |
-| `r` / `p` | pick up the open card's last agent session, or open its repo, in a new tab |
+| `n` | on an item of an open card: start an agent session with that item as its goal |
+| `r` / `p` | pick up the item's last agent session, or open the repo, in a new tab |
 | `g` | gimme something small |
 | `f`, `1` to `9`, `0` | focus on one type of project, or all again |
 | `z` | only awake, only napping, or everything |
@@ -109,7 +110,7 @@ Weather and daily text are lines in `~/.local/share/glories/home/settings`. With
 | Daily text | `words: http://127.0.0.1:8001 my-model`, any OpenAI-compatible server on this Mac | nothing; other addresses are refused |
 | People for `@` | run `contacts/build.sh`, open glories and allow it once | nothing; only names are read, and only glories can read them |
 | Calendar | run `calendar/build.sh`, open glories and allow it once | nothing; only glories can read it |
-| Back to work | `repo:` and `sessions:` lines on a card, see [FORMAT.md](FORMAT.md); needs [Zellij](https://zellij.dev) | nothing |
+| Back to work | a `repo:` line on a card, see [FORMAT.md](FORMAT.md); needs [Zellij](https://zellij.dev) | nothing |
 
 With daily text, a local model writes the hellos, one thing not to forget and a few ideas for the week. Lines that sound like a coach are thrown away.
 

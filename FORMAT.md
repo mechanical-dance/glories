@@ -74,18 +74,21 @@ Read in the background and kept in memory only: never in the database, a card, o
 - **Calendar:** every 5 minutes, glories runs `calendar/week week YYYY-MM-DD` and reads seven days of lines from it: date, time (empty for all day) and title, with tabs between. It reads the Mac's calendar and answers only when glories itself started it, so agents can't read events through it. Build it with `calendar/build.sh`; macOS asks once, and again after a rebuild. A program of your own at `~/.local/bin/agenda` that prints the same goes first. Without either, the week only shows ideas.
 - **Weather:** Open-Meteo, every 20 minutes, with coordinates rounded to 0.1 degree. The place is the `weather:` line in the profile's `settings` file; without it there is no weather and no request.
 
-## Back to work
+## Agent sessions
 
-On an open card, `r` picks up the project's last agent session and `p` opens its repo in `$VISUAL` or `$EDITOR`, each in a new Zellij tab. Two lines at the top of the card say where:
+On an open card, `n` starts an agent on the item under the cursor, `r` picks up that item's last session (or the project's, if no item is picked), and `p` opens the repo in `$VISUAL` or `$EDITOR`. Each opens in a new Zellij tab. Two lines at the top of the card say where, and with what:
 
 ```yaml
 repo: ~/code/radio
-sessions: [claude:SESSION-ID, omp:SESSION-ID]
+agent: omp
 ```
 
-- The last session is the newest of the listed ones and those you started yourself in the repo, from Claude Code or omp. Background workers only count when they're listed.
+- **Starting:** the item is the session's goal (`/goal` in Claude Code, `--goal` in omp), and the card goes along as context. `agent:` is `claude` or `omp`, with any options you like behind it. Without one, the `agent:` line in the profile's `settings` file counts, and without that it's `claude`.
+- **Which session belongs to what:** the database remembers it per item, and an item can have many. Sessions started with `n` are known from the start. Others say it themselves with `glories on radio-1`, and whoever finishes an item with `glories done` worked on it. glories never guesses: without a session, it says so.
+- **Names:** `glories title` gives the name a session should have, like `radio-1 Design a station picker`. Sessions started with `n` in Claude Code get it right away.
+- **Dates:** Claude Code deletes a session 30 days after its last use, or after `cleanupPeriodDays`. For an open item, that counts as a date like `due`. In the last week, items say how many days are left, and the first one of each project moves to the top of the little glories.
 - A session that's still open isn't opened twice.
-- If you keep these lines in another folder of notes, with the same file names as the cards, put `links: ~/that/folder` in the profile's `settings` file. The card's own lines go first.
+- If you keep the `repo:` and `agent:` lines in another folder of notes, with the same file names as the cards, put `links: ~/that/folder` in the `settings` file. The card's own lines go first, and the notes go along as context too.
 
 ## Backups
 

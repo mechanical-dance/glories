@@ -26,6 +26,11 @@ const NIGHT: u32 = 0x18222A;
 const GOLD: u32 = 0xE6CF8C;
 const DARK: u32 = 0x12191F;
 const PERSON: u32 = 0xE79DBB;
+/// With this many days left, something moves up and says so.
+const SOON: i64 = 7;
+const NOWHERE: &str = "This one's made up, so there's nowhere to go.";
+fn days(left: i64) -> String { match left { ..0 => "past its date".into(), 0 => "last day".into(), 1 => "1 day left".into(), n => format!("{n} days left") } }
+
 /// The longest a quick win takes, in minutes.
 const QUICK: u32 = 15;
 
@@ -290,9 +295,16 @@ impl App {
     /// turns, and so do the projects, so a small thing can bring any of them back.
     fn small(&self) -> Vec<usize> {
         let mut seen: Vec<(usize, usize, usize)> = vec![];
+        // One per project is enough: its first item with the fewest days left.
+        let mut first: Vec<(usize, i64, usize)> = vec![];
+        for (i, it) in self.items.iter().enumerate().filter(|(_, it)| it.done.is_none()) {
+            let Some(d) = it.left.filter(|d| *d <= SOON) else { continue };
+            match first.iter_mut().find(|f| f.0 == it.project) { Some(f) => if d < f.1 { *f = (it.project, d, i) }, None => first.push((it.project, d, i)) }
+        }
+        let runs_out = |i: usize| first.iter().find(|f| f.2 == i).map(|f| f.1);
         let mut out: Vec<_> = (0..self.items.len()).filter(|&i| {
             let it = &self.items[i];
-            it.quick && self.fits(it.project) && it.done.is_none_or(|d| self.now - d < LINGER || self.today(d))
+            (it.quick || runs_out(i).is_some()) && self.fits(it.project) && it.done.is_none_or(|d| self.now - d < LINGER || self.today(d))
         }).map(|i| {
             let p = self.items[i].project;
             let at = seen.iter().position(|s| s.0 == p).unwrap_or_else(|| {
@@ -301,7 +313,8 @@ impl App {
                 seen.len() - 1
             });
             seen[at].2 += 1;
-            ((seen[at].2, seen[at].1, !self.awake(p)), i)
+            // What runs out goes first, whatever its size.
+            ((runs_out(i).unwrap_or(i64::MAX), seen[at].2, seen[at].1, !self.awake(p)), i)
         }).collect();
         out.sort();
         out.into_iter().map(|o| o.1).collect()
@@ -630,10 +643,35 @@ impl App {
             || self.items.iter().any(|i| fresh(i.done) || i.steps.iter().any(|s| fresh(s.done)))
     }
 
-    /// Go to a project's work in a new tab, and say how that went.
-    fn jump(&mut self, p: usize, to: fn(&std::path::Path, &str) -> Result<String, String>) {
-        let said = match &self.dir { Some(dir) => to(dir, &self.projects[p].key).unwrap_or_else(|e| e), None => "This one's made up, so there's nowhere to go.".into() };
-        self.say(said);
+    /// Say how going somewhere else went.
+    fn jumped(&mut self, to: Result<String, String>) { self.said = Some((to.unwrap_or_else(|e| e), self.now)) }
+    /// The item the cursor is on, or the one its step belongs to.
+    fn current(&self) -> Option<usize> { match self.cursor { Item(i) | Step(i, _) => Some(i), _ => None } }
+    /// Pick up the last session on the current item, or on the project if no item is picked.
+    fn pick_up(&mut self, p: usize) {
+        if self.dir.is_none() { return self.say(NOWHERE) }
+        let on = self.current().map(|i| self.items[i].n);
+        let mut known = self.profile.source.sessions(&self.projects[p].key);
+        known.retain(|k| on.is_none_or(|n| k.0 == n));
+        self.jumped(jump::resume(&known));
+    }
+    /// Start an agent on the current item, with the item as its goal and the card to go by.
+    fn begin(&mut self) {
+        let Some(i) = self.current() else { return self.say("Pick an item first. Then n starts a session on it.") };
+        let Some(dir) = &self.dir else { return self.say(NOWHERE) };
+        let it = &self.items[i];
+        if it.done.is_some() { return self.say("That one's done already.") }
+        let key = self.projects[it.project].key.clone();
+        let mut goal = format!("#{key}-{} is finished and checked, or only the user's part of it is left and they know what that is: {}", it.n, it.text);
+        for d in &it.detail { goal += &format!("\n{d}") }
+        for s in it.steps.iter().filter(|s| s.done.is_none()) { goal += &format!("\n- {}", s.text) }
+        let (n, job) = (it.n, jump::Job { item: format!("{key}-{}", it.n), name: store::name(&key, it.n, &it.text), goal, key: key.clone() });
+        let to = jump::plan(dir, &key).and_then(|(agent, id)| {
+            let name = agent.split(' ').next().unwrap_or("").to_string();
+            self.profile.source.link(&key, n, &name, &id, true)?;
+            jump::start(dir, &job, &agent, &id).inspect_err(|_| { let _ = self.profile.source.link(&key, n, &name, &id, false); })
+        });
+        self.jumped(to);
     }
     fn say(&mut self, s: impl Into<String>) { self.said = Some((s.into(), self.now)) }
 
@@ -818,7 +856,7 @@ impl App {
                 let n = self.project_items(p).iter().map(|&i| self.items[i].n).max().unwrap_or(0) + 1;
                 self.items.push(data::Item {
                     project: p, n, text, detail: vec![], done_name: None, mins: mins.unwrap_or(0), yours: true,
-                    quick: mins.is_some_and(|m| m <= QUICK), done: None, steps: vec![],
+                    quick: mins.is_some_and(|m| m <= QUICK), done: None, steps: vec![], left: None,
                 });
                 let i = self.items.len() - 1;
                 self.cursor = Item(i);
@@ -1042,7 +1080,6 @@ impl App {
                 None if self.profile.enough => self.say("Nothing small is left. That's a good day."),
                 None => self.say("Nothing small is left."),
             },
-            Char('n') => return self.open_notes(),
             Char('z') => return self.turn_over(),
             Char('f' | 'F') => {
                 // All, then each type in turn.
@@ -1103,8 +1140,9 @@ impl App {
                         self.projects[p].status = (self.projects[p].status + 1) % DONE;
                         self.send(Change::Status(self.projects[p].key.clone(), STATUS[self.projects[p].status].into()));
                     }
-                    Char('r') => self.jump(p, jump::resume),
-                    Char('p') => self.jump(p, jump::repo),
+                    Char('r') => self.pick_up(p),
+                    Char('n') => self.begin(),
+                    Char('p') => { let to = self.dir.as_ref().map_or_else(|| Err(NOWHERE.into()), |dir| jump::repo(dir, &self.projects[p].key)); self.jumped(to) }
                     Esc => { self.open = false; self.let_go(); self.pick_front() }
                     _ => {}
                 }
@@ -1303,6 +1341,7 @@ impl App {
             f.put(3, y, self.mark(it.done, false, on), a, false);
             m.spots.push((Item(i), 3, y));
             let mut tail = if it.done.is_some() { "done".into() } else if it.yours { length(it.mins) } else { "agent".to_string() };
+            if let Some(d) = it.left.filter(|d| *d <= SOON && it.done.is_none()) { tail = if big && !tail.is_empty() { format!("{}   {tail}", days(d)) } else { days(d) } }
             if big && !it.steps.is_empty() && it.done.is_none() {
                 tail = format!("{}/{}   {tail}", it.steps.iter().filter(|s| s.done.is_some()).count(), it.steps.len());
             }
@@ -1472,7 +1511,8 @@ impl App {
             ("This card", vec![
                 ("↑ ↓", "move"), ("← →", "other cards"), ("space", "done, along with its steps"), ("enter", "edit in place"),
                 ("a", "add an item; 15m or 2h sets its size"), ("tab", "add a step"), ("s", "status"),
-                ("c", "close the card once all is done"), ("r", "resume the last session"), ("p", "open the repo in your editor"),
+                ("c", "close the card once all is done"), ("n", "new agent session, with this item as its goal"),
+                ("r", "resume the item's last session"), ("p", "open the repo in your editor"),
                 ("u", "undo"), ("esc", "back"),
             ])
         } else {
@@ -1627,7 +1667,7 @@ impl App {
                 cv.put(x, y, self.mark(it.done, false, on), a, false, false);
                 let ink = clip(self.rich(&it.text, if on { text } else { soft }), room - 2);
                 cv.ink(x + 2, y, &self.swept(ink, it.done), on);
-                let who = if it.yours { length(it.mins) } else { "an agent can do it".into() };
+                let who = if let Some(d) = it.left.filter(|d| *d <= SOON) { days(d) } else if it.yours { length(it.mins) } else { "an agent can do it".into() };
                 let sub = plain(&cut(&format!("{} · {who}", self.projects[it.project].name), room - 2), faint);
                 cv.ink(x + 2, y + 1, &sub, false);
                 spots.push((Item(i), x as f32 + 0.5, y as f32 * 2.0 + 1.0));
@@ -2098,7 +2138,7 @@ mod tests {
         let closed = app.line(0);
         assert!(closed.0 > stepped.0 && closed.1 == 0.0);
         // More work on the card leaves the line where it was.
-        app.items.push(data::Item { project: 0, n: 99, text: "More".into(), detail: vec![], done_name: None, mins: 5, yours: true, quick: false, done: None, steps: vec![] });
+        app.items.push(data::Item { project: 0, n: 99, text: "More".into(), detail: vec![], done_name: None, mins: 5, yours: true, quick: false, done: None, steps: vec![], left: None });
         app.tick(0.03);
         assert_eq!(app.line(0), closed);
         app.reopen(Item(0));
@@ -2329,6 +2369,26 @@ mod tests {
     }
 
     #[test]
+    fn what_runs_out_soon_comes_first() {
+        let mut app = app("demo");
+        let i = (0..app.items.len()).find(|&i| !app.items[i].quick && app.items[i].done.is_none() && app.projects[app.items[i].project].status != DONE).unwrap();
+        assert!(!app.small().contains(&i));
+        app.items[i].left = Some(SOON + 1);
+        assert!(!app.small().contains(&i));
+        app.items[i].left = Some(3);
+        assert_eq!(app.small()[0], i);
+        // With more of them on one card, only one goes first; bigger ones stay out of the list.
+        let p = app.items[i].project;
+        for k in 0..app.items.len() { if app.items[k].project == p { app.items[k].left = Some(3) } }
+        let small = app.small();
+        assert!(app.items[small[0]].project == p && app.items[small[1]].project != p);
+        assert!(small.iter().filter(|&&k| !app.items[k].quick).count() <= 1);
+        let cv = app.draw(140, 42);
+        assert!((0..cv.h).any(|y| (0..cv.w).map(|x| cv.px[(y * cv.w + x) as usize].ch).collect::<String>().contains("3 days left")));
+        assert_ne!(app.next_offer(None, false), Some(i), "a gimme is still small");
+    }
+
+    #[test]
     fn gimme_leaves_agent_work_to_agents() {
         let mut app = app("demo");
         assert!(app.next_offer(None, false).is_some());
@@ -2444,7 +2504,7 @@ mod tests {
         };
         assert!(!text(&app.face(0, 50, 12, false).0).contains("more"));
         for n in 10..22 {
-            app.items.push(data::Item { project: 0, n, text: format!("Extra {n}"), detail: vec![], done_name: None, mins: 5, yours: true, quick: true, done: None, steps: vec![] });
+            app.items.push(data::Item { project: 0, n, text: format!("Extra {n}"), detail: vec![], done_name: None, mins: 5, yours: true, quick: true, done: None, steps: vec![], left: None });
         }
         let all = app.project_items(0);
         // The picked item is on the card wherever it is in the list, and what's shown plus what's counted is everything.
@@ -2471,7 +2531,7 @@ mod tests {
         let mut app = app("demo");
         app.hi = false;
         for n in 10..50 {
-            app.items.push(data::Item { project: 1, n, text: format!("Extra {n}"), detail: vec![], done_name: None, mins: 5, yours: true, quick: true, done: None, steps: vec![] });
+            app.items.push(data::Item { project: 1, n, text: format!("Extra {n}"), detail: vec![], done_name: None, mins: 5, yours: true, quick: true, done: None, steps: vec![], left: None });
         }
         for h in [24, 30, 42, 60] {
             for _ in 0..50 {

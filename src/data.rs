@@ -66,6 +66,8 @@ pub struct Item {
     pub quick: bool,
     pub done: Option<f32>,
     pub steps: Vec<Step>,
+    /// Days left, if it has a date or its last agent session is going to be deleted.
+    pub left: Option<i64>,
 }
 
 fn p(key: &str, name: &str, types: &[&str], status: usize, now: &str, moved: &str, about: &str) -> Project {
@@ -86,7 +88,7 @@ fn numbered(mut items: Vec<Item>) -> Vec<Item> {
 
 fn i(project: usize, text: &str, done_name: &str, mins: u32, yours: bool, quick: bool, steps: &[&str]) -> Item {
     let steps = steps.iter().map(|s| Step { text: s.to_string(), done: None }).collect();
-    Item { project, n: 0, text: text.into(), detail: vec![], done_name: Some(done_name.into()), mins, yours, quick, done: None, steps }
+    Item { project, n: 0, text: text.into(), detail: vec![], done_name: Some(done_name.into()), mins, yours, quick, done: None, steps, left: None }
 }
 
 fn people(names: &[(&str, &str)]) -> Vec<Person> {

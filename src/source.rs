@@ -1,6 +1,7 @@
 //! Where a day comes from, and how each profile behaves. The screen only knows `Source` and `Profile`,
 //! so real project cards, or a file that another agent fills from Jira, can replace the samples.
 
+use crate::jump::Known;
 use crate::data::{self, Day};
 use crate::store::Store;
 use std::path::PathBuf;
@@ -41,6 +42,10 @@ pub trait Source {
     fn wants_words(&self) -> Option<String> { None }
     /// Keep its answer for the rest of the day.
     fn keep_words(&self, _answer: &str) {}
+    /// The agent sessions that worked on a project.
+    fn sessions(&self, _key: &str) -> Vec<Known> { vec![] }
+    /// Remember that a session works on an item (0 for the project as a whole), or forget it.
+    fn link(&self, _key: &str, _n: u32, _agent: &str, _id: &str, _on: bool) -> Result<(), String> { Ok(()) }
     /// Something wrong that you should know about, once.
     fn trouble(&self) -> Option<String> { None }
 }

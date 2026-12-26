@@ -4,6 +4,7 @@
 //! can't act on something that has just changed under them. A card is merged from three versions: the one both
 //! sides last agreed on (`base`), the file, and the database.
 
+use crate::jump::Known;
 use crate::card::{merge, one_line, pick, Card, Head, Lost, Part, Work};
 use crate::data::{self, Day};
 use crate::source::{Change, Source};
@@ -45,6 +46,12 @@ CREATE TABLE hidden (project INTEGER NOT NULL, day TEXT NOT NULL, PRIMARY KEY (p
 CREATE TABLE outline (id INTEGER PRIMARY KEY CHECK (id = 1), text TEXT NOT NULL);
 INSERT INTO outline VALUES (1, '');
 PRAGMA user_version = 1;";
+
+/// A session's name: the item it's on, short enough for a tab or a list.
+pub fn name(key: &str, n: u32, text: &str) -> String {
+    let all = format!("{key}-{n} {}", text.replace('`', ""));
+    if all.chars().count() <= 60 { all } else { format!("{}…", all.chars().take(59).collect::<String>().trim_end()) }
+}
 
 pub struct Store {
     db: Connection,
@@ -145,7 +152,9 @@ impl Store {
                 n => Err(format!("this database is from a newer glories (version {n})")),
             }?;
             // The local model's answer for each of the last days.
-            store.db.execute_batch("CREATE TABLE IF NOT EXISTS words (day TEXT PRIMARY KEY, text TEXT NOT NULL)").map_err(say)
+            store.db.execute_batch("CREATE TABLE IF NOT EXISTS words (day TEXT PRIMARY KEY, text TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS sessions (project INTEGER NOT NULL, n INTEGER NOT NULL, agent TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL,
+                    PRIMARY KEY (project, n, agent, id))").map_err(say)
         })?;
         store.back_up(dir)?;
         store.sync()?;
@@ -466,6 +475,28 @@ impl Store {
         Ok(out)
     }
 
+    /// Remember which agent session works on what: an item like `radio-1`, or a whole project.
+    pub fn link(&self, what: &str, agent: &str, id: &str, on: bool) -> Res<()> {
+        let what = what.trim_start_matches('#');
+        let (key, n) = match self.row(what)? { Some(_) => (what.to_string(), 0), None => reference(what)? };
+        let p = self.project(&key)?;
+        if n > 0 && !self.kept(p.id)?.iter().any(|k| k.work.n == n) { return Err(format!("there's no #{key}-{n}")) }
+        if on { self.run("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?)", params![p.id, n, agent, id, Local::now().timestamp()])?; }
+        else { self.run("DELETE FROM sessions WHERE project = ? AND n = ? AND agent = ? AND id = ?", params![p.id, n, agent, id])?; }
+        Ok(())
+    }
+    /// Every session glories remembers, with its project; the latest first.
+    pub fn linked(&self) -> Res<Vec<(String, Known)>> {
+        let mut q = self.db.prepare_cached("SELECT p.key, s.n, s.agent, s.id FROM sessions s JOIN projects p ON p.id = s.project ORDER BY s.at DESC, s.rowid DESC").map_err(say)?;
+        q.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))).and_then(Iterator::collect).map_err(say)
+    }
+    /// What a session should be called: the last item it went to work on.
+    pub fn title(&self, agent: &str, id: &str) -> Res<Option<String>> {
+        let Some((key, (n, ..))) = self.linked()?.into_iter().find(|(_, (n, a, i))| *n > 0 && a == agent && i == id) else { return Ok(None) };
+        let p = self.project(&key)?;
+        Ok(self.kept(p.id)?.into_iter().find(|k| k.work.n == n).map(|k| name(&key, n, &k.work.text)))
+    }
+
     /// Change an item in place, whether or not someone took it off the card meanwhile.
     fn item(&self, r: &str, f: impl FnOnce(&mut Work) -> Res<()>) -> Res<()> {
         let (key, n) = reference(r)?;
@@ -676,14 +707,18 @@ impl Store {
         // What's moving first, then what moved last.
         rows.sort_by(|a, b| (a.2.status, std::cmp::Reverse(a.1), &a.2.key).cmp(&(b.2.status, std::cmp::Reverse(b.1), &b.2.key)));
         let mut items = vec![];
-        for (project, (id, ..)) in rows.iter().enumerate() {
+        let ending = crate::jump::ending(&self.linked()?);
+        for (project, (id, _, about)) in rows.iter().enumerate() {
             for k in self.kept(*id)?.into_iter().filter(|k| !k.gone) {
                 let done = k.at.map(ago);
                 let w = k.work;
+                // The last session on it is worth picking up before it's gone, so that counts as a date too.
+                let fades = ending.iter().find(|e| e.0 == about.key && e.1 == w.n).map(|e| e.2);
+                let left = if done.is_some() { None } else { w.due.map(|d| (d - today).num_days()).into_iter().chain(fades).min() };
                 items.push(data::Item {
                     project, n: w.n, text: w.text, detail: w.detail, done_name: None, mins: w.mins.unwrap_or(0), yours: !w.agent,
                     quick: w.agent || w.mins.is_some_and(|m| m <= crate::QUICK), done,
-                    steps: w.steps.into_iter().map(|(text, d)| data::Step { text, done: d.then_some(done.unwrap_or(-60.0)) }).collect(),
+                    steps: w.steps.into_iter().map(|(text, d)| data::Step { text, done: d.then_some(done.unwrap_or(-60.0)) }).collect(), left,
                 });
             }
         }
@@ -724,6 +759,8 @@ impl Source for Store {
         if was.1 != now.1 && let Some(dir) = self.db.path().and_then(|p| Path::new(p).parent()) && let Err(e) = self.back_up(dir) { self.unsaid.borrow_mut().push(format!("no backup today: {e}")) }
         (self.more.take() || synced || was != now, was.1 != now.1)
     }
+    fn sessions(&self, key: &str) -> Vec<Known> { self.linked().unwrap_or_default().into_iter().filter(|l| l.0 == key).map(|l| l.1).collect() }
+    fn link(&self, key: &str, n: u32, agent: &str, id: &str, on: bool) -> Res<()> { Store::link(self, &if n > 0 { format!("{key}-{n}") } else { key.into() }, agent, id, on) }
     fn wants_words(&self) -> Option<String> { self.question().ok().flatten() }
     fn keep_words(&self, answer: &str) {
         let today = day_of(Local::now());
@@ -800,6 +837,27 @@ mod tests {
         s.run("UPDATE words SET day = ?", [(day_of(Local::now()) - chrono::Days::new(1)).to_string()]).unwrap();
         let q = s.wants_words().unwrap();
         assert!(q.contains("radio-1:") && !q.contains("radio-2:") && s.load().reminder.is_none());
+    }
+
+    #[test]
+    fn sessions_belong_to_items() {
+        let p = Place::new();
+        let s = p.open("you");
+        assert_eq!(s.title("omp", "a").unwrap(), None);
+        s.link("#radio-1", "omp", "a", true).unwrap();
+        s.link("radio", "claude", "b", true).unwrap();
+        assert!(s.link("radio-9", "omp", "a", true).is_err() && s.link("tv-1", "omp", "a", true).is_err());
+        assert_eq!(s.title("omp", "a").unwrap().unwrap(), "radio-1 Sign in");
+        assert_eq!(s.title("claude", "b").unwrap(), None);
+        // Going to work on something else changes the name; the first item keeps its session.
+        s.link("radio-2", "omp", "a", true).unwrap();
+        assert_eq!(s.title("omp", "a").unwrap().unwrap(), "radio-2 Index errors");
+        let mut known = Source::sessions(&s, "radio");
+        known.sort();
+        assert_eq!(known, [(0, "claude".into(), "b".into()), (1, "omp".into(), "a".into()), (2, "omp".into(), "a".into())]);
+        s.link("radio-2", "omp", "a", false).unwrap();
+        assert_eq!(s.title("omp", "a").unwrap().unwrap(), "radio-1 Sign in");
+        assert!(name("radio", 1, &"long ".repeat(30)).chars().count() <= 60);
     }
 
     #[test]

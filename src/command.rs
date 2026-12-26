@@ -16,18 +16,33 @@ const HELP: &str = "glories [PROFILE] COMMAND
   remove ITEM               take it off the card; restore ITEM brings it back
   now PROJECT TEXT…         the sentence on the card
   status PROJECT WORD       active, blocked, parked, idea or done
+  on ITEM                   this agent session works on it now; off ITEM takes that back. A project will do too
+  title                     what this session should be called
   history [PROJECT|ITEM]    what changed, when and by whom
   sync                      bring cards and database in step
 
-Items look like radio-1. Set GLORIES_WHO to sign your changes.";
+Items look like radio-1. Set GLORIES_WHO to sign your changes. Claude Code and omp sessions are recognized;
+on, off and title also take one as claude:ID or omp:ID.";
+
+/// The agent session this runs in, if any.
+fn session() -> Option<(String, String)> {
+    let id = |v: &str| std::env::var(v).ok().filter(|s| !s.is_empty());
+    id("PI_SESSION_ID").map(|i| ("omp".into(), i)).or_else(|| id("CLAUDE_CODE_SESSION_ID").map(|i| ("claude".into(), i)))
+}
+fn named(s: Option<&&str>) -> Result<(String, String), String> {
+    match s {
+        Some(s) => s.split_once(':').filter(|(a, i)| ["claude", "omp"].contains(a) && !i.is_empty()).map(|(a, i)| (a.into(), i.into())).ok_or_else(|| format!("{s} isn't a session like claude:ID or omp:ID")),
+        None => session().ok_or("this doesn't run in an agent session. Name one, like claude:ID or omp:ID".into()),
+    }
+}
 
 pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     if matches!(a[0], "help" | "--help" | "-h") { return Ok(HELP.into()) }
-    let known = ["show", "add", "done", "reopen", "edit", "size", "step", "remove", "restore", "now", "status", "history", "sync"];
+    let known = ["show", "add", "done", "reopen", "edit", "size", "step", "remove", "restore", "now", "status", "history", "sync", "on", "off", "title"];
     if !known.contains(&a[0]) { return Err(format!("no command or profile called {}. Try glories help.", a[0])) }
     let (dir, cards) = places(profile).ok_or_else(|| format!("{profile} is only a sample, with nothing to change. Try glories {}.", a[0]))?;
-    let who = std::env::var("GLORIES_WHO").ok().filter(|w| !w.is_empty()).unwrap_or("command".into());
+    let who = std::env::var("GLORIES_WHO").ok().filter(|w| !w.is_empty()).or_else(|| session().map(|(a, i)| format!("{a}:{}", i.chars().take(8).collect::<String>()))).unwrap_or("command".into());
     let store = Store::open(&dir, &cards, &who)?;
     // A card that was saved a moment ago counts too.
     store.settle()?;
@@ -43,7 +58,15 @@ pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
         let steps = store.steps(r)?;
         k.parse::<usize>().ok().and_then(|k| steps.get(k.checked_sub(1)?)).map(|s| s.0.clone()).ok_or_else(|| format!("{r} has {} steps, and {k} isn't one of them", steps.len()))
     };
+    // Whoever finishes something worked on it.
+    let mine = |r: &str| -> Result<(), String> { if let Some((agent, id)) = session() { store.link(r, &agent, &id, true)? } Ok(()) };
     let out = match a[..] {
+        ["on" | "off", what, ref who @ ..] if who.len() < 2 => {
+            let (agent, id) = named(who.first())?;
+            store.link(what, &agent, &id, a[0] == "on")?;
+            Ok(match store.title(&agent, &id)? { Some(t) if a[0] == "on" => format!("This session is found under {what} now. Its name: {t}"), _ => "noted".into() })
+        }
+        ["title", ref who @ ..] if who.len() < 2 => { let (agent, id) = named(who.first())?; Ok(store.title(&agent, &id)?.unwrap_or_default()) }
         ["show"] => Ok(store.keys()?.iter().map(|(k, s, n)| format!("{k:16} {s:8} {n}")).collect::<Vec<_>>().join("\n")),
         ["show", key] => store.show(key),
         ["add", key, ref text @ ..] if !text.is_empty() => {
@@ -53,8 +76,8 @@ pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
             if mins.is_some() { words.pop(); }
             after(Change::Added { project: key.into(), text: words.join(" "), mins, agent }, key.into())
         }
-        ["done", r] => after(Change::Closed(r.trim_start_matches('#').into(), None), owner(r)),
-        ["done", r, k] => after(Change::StepDone(r.into(), step(r, k)?, true), owner(r)),
+        ["done", r] => { let out = after(Change::Closed(r.trim_start_matches('#').into(), None), owner(r))?; mine(r)?; Ok(out) }
+        ["done", r, k] => { let out = after(Change::StepDone(r.into(), step(r, k)?, true), owner(r))?; mine(r)?; Ok(out) }
         ["reopen", r] => after(Change::Reopened(r.into(), vec![]), owner(r)),
         ["reopen", r, k] => after(Change::StepDone(r.into(), step(r, k)?, false), owner(r)),
         ["edit", r, ref text @ ..] if !text.is_empty() => after(Change::Reworded(r.into(), text.join(" ")), owner(r)),
