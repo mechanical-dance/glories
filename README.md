@@ -46,6 +46,7 @@ Press `g` when you can't decide:
 | `tab` | notes; on an open card, add a step |
 | `a` | add an item to the open card |
 | `s` | change the open card's status |
+| `r` / `p` | pick up the open card's last agent session, or open its repo, in a new tab |
 | `g` | gimme something small |
 | `f`, `1` to `9`, `0` | focus on one type of project, or all again |
 | `z` | only awake, only napping, or everything |
@@ -107,14 +108,14 @@ Weather and daily text are lines in `~/.local/share/glories/home/settings`. With
 | Weather | `weather: 52.5, 13.4` | those coordinates, rounded to about 10 km, to [Open-Meteo](https://open-meteo.com) |
 | Daily text | `words: http://127.0.0.1:8001 my-model`, any OpenAI-compatible server on this Mac | nothing; other addresses are refused |
 | People for `@` | run `contacts/build.sh`, open glories and allow it once | nothing; only names are read, and only glories can read them |
-| Calendar | a program at `~/.local/bin/agenda`, described in [FORMAT.md](FORMAT.md) | nothing |
+| Calendar | run `calendar/build.sh`, open glories and allow it once | nothing; only glories can read it |
+| Back to work | `repo:` and `sessions:` lines on a card, see [FORMAT.md](FORMAT.md); needs [Zellij](https://zellij.dev) | nothing |
 
 With daily text, a local model writes the hellos, one thing not to forget and a few ideas for the week. Lines that sound like a coach are thrown away.
 
 ## Not there yet
 
 - Only macOS for now.
-- Picking up your last agent session (`r`) and opening the repo (`p`) from a card only say what they'll do one day.
 - The `work` profile is a sample. The plan is to fill it from Jira.
 
 ## Leaving

@@ -4,6 +4,7 @@ mod canvas;
 mod card;
 mod command;
 mod data;
+mod jump;
 mod outside;
 mod source;
 mod store;
@@ -65,6 +66,8 @@ enum Undo { Hidden(usize, usize), Closed(Target), Finished { card: usize, slot: 
 
 struct App {
     profile: Profile,
+    /// Where the profile keeps its files. The samples have none.
+    dir: Option<std::path::PathBuf>,
     reminder: Option<(usize, String)>,
     hellos: [Option<String>; 4],
     ideas: Vec<(usize, usize, String)>,
@@ -248,7 +251,7 @@ impl App {
         let finished = day.projects.iter().enumerate().filter_map(|(p, o)| Some((p, o.closed?))).collect();
         let mut app = App {
             hellos: day.hellos, ideas: day.ideas, writer: None, ask_at: Instant::now(), answer: None,
-            profile, reminder: day.reminder, weather: day.weather, week: day.week, outside: None, notes: vec![], hues: 0, items: day.items, people: day.people,
+            profile, reminder: day.reminder, weather: day.weather, week: day.week, outside: None, dir: None, notes: vec![], hues: 0, items: day.items, people: day.people,
             notes_open: false, sheet: 0.0, only: None, side: None, chose: -9.0, row: 0.0, kept: None, guest: None, finished, help: None, hi: true,
             now: 0.0, deck, projects: day.projects, at: 0, pos: -0.6,
             open: false, grow: 0.0, win: None, follow: None, cursor: Now(0), edit: None, undo: vec![], flight: None, blooms: vec![],
@@ -627,6 +630,11 @@ impl App {
             || self.items.iter().any(|i| fresh(i.done) || i.steps.iter().any(|s| fresh(s.done)))
     }
 
+    /// Go to a project's work in a new tab, and say how that went.
+    fn jump(&mut self, p: usize, to: fn(&std::path::Path, &str) -> Result<String, String>) {
+        let said = match &self.dir { Some(dir) => to(dir, &self.projects[p].key).unwrap_or_else(|e| e), None => "This one's made up, so there's nowhere to go.".into() };
+        self.say(said);
+    }
     fn say(&mut self, s: impl Into<String>) { self.said = Some((s.into(), self.now)) }
 
     /// Send a change that others may have made impossible. Says whether they did.
@@ -1095,8 +1103,8 @@ impl App {
                         self.projects[p].status = (self.projects[p].status + 1) % DONE;
                         self.send(Change::Status(self.projects[p].key.clone(), STATUS[self.projects[p].status].into()));
                     }
-                    Char('r') => self.say("This is where your last session would pick up again."),
-                    Char('p') => self.say("This is where ph would open the repo."),
+                    Char('r') => self.jump(p, jump::resume),
+                    Char('p') => self.jump(p, jump::repo),
                     Esc => { self.open = false; self.let_go(); self.pick_front() }
                     _ => {}
                 }
@@ -1464,7 +1472,7 @@ impl App {
             ("This card", vec![
                 ("↑ ↓", "move"), ("← →", "other cards"), ("space", "done, along with its steps"), ("enter", "edit in place"),
                 ("a", "add an item; 15m or 2h sets its size"), ("tab", "add a step"), ("s", "status"),
-                ("c", "close the card once all is done"), ("r", "resume the last session"), ("p", "open in ph"),
+                ("c", "close the card once all is done"), ("r", "resume the last session"), ("p", "open the repo in your editor"),
                 ("u", "undo"), ("esc", "back"),
             ])
         } else {
@@ -1951,6 +1959,7 @@ fn main() -> std::io::Result<()> {
     if let Some((dir, _)) = source::places(name) {
         app.outside = Some(outside::watch(&dir.join("settings")));
         app.writer = words::writer(&dir.join("settings"));
+        app.dir = Some(dir);
     }
     let mut last = Instant::now();
     let result = (|| -> std::io::Result<()> {

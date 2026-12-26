@@ -56,10 +56,10 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
 }
 
 fn week(today: NaiveDate) -> Result<Week, String> {
-    let agenda = std::env::var("HOME").unwrap_or_default() + "/.local/bin/agenda";
-    // Without the calendar helper there is no calendar, and nothing to complain about.
-    if !Path::new(&agenda).exists() { return Ok(vec![vec![]; 7]) }
-    run(&agenda, &["week", &today.to_string()]).map(|s| read_week(&s, today))
+    // A program of your own goes first. Without any there is no calendar, and nothing to complain about.
+    let own = std::env::var("HOME").unwrap_or_default() + "/.local/bin/agenda";
+    let Some(program) = [own.as_str(), concat!(env!("CARGO_MANIFEST_DIR"), "/calendar/week")].into_iter().find(|p| Path::new(p).exists()) else { return Ok(vec![vec![]; 7]) };
+    run(program, &["week", &today.to_string()]).map(|s| read_week(&s, today))
 }
 /// Lines of date, time (or nothing), title, with tabs between.
 fn read_week(s: &str, today: NaiveDate) -> Week {

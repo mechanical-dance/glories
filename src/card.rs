@@ -52,11 +52,11 @@ pub struct Card {
 }
 
 /// The line that ends the frontmatter.
-fn front(lines: &[String]) -> Option<usize> {
+pub fn front(lines: &[String]) -> Option<usize> {
     if lines.first()?.trim_end() != "---" { return None }
     (1..lines.len()).find(|&i| lines[i].trim_end() == "---")
 }
-fn field<'a>(lines: &'a [String], name: &str) -> Option<&'a str> {
+pub fn field<'a>(lines: &'a [String], name: &str) -> Option<&'a str> {
     let end = front(lines)?;
     lines[1..end].iter().find_map(|l| l.strip_prefix(name)?.strip_prefix(':')).map(str::trim).filter(|v| !v.is_empty())
 }

@@ -71,8 +71,21 @@ Notes, people, what you put away for today, and how far each top line got. None 
 
 Read in the background and kept in memory only: never in the database, a card, or anything a command prints.
 
-- **Calendar:** every 5 minutes, glories runs `~/.local/bin/agenda week YYYY-MM-DD` and reads seven days of lines from it: date, time (empty for all day) and title, with tabs between. Any program that prints that will do. Without one, the week only shows ideas. Mine reads the Mac's calendar and answers only when glories itself started it, so agents can't read events through it; it isn't published yet.
+- **Calendar:** every 5 minutes, glories runs `calendar/week week YYYY-MM-DD` and reads seven days of lines from it: date, time (empty for all day) and title, with tabs between. It reads the Mac's calendar and answers only when glories itself started it, so agents can't read events through it. Build it with `calendar/build.sh`; macOS asks once, and again after a rebuild. A program of your own at `~/.local/bin/agenda` that prints the same goes first. Without either, the week only shows ideas.
 - **Weather:** Open-Meteo, every 20 minutes, with coordinates rounded to 0.1 degree. The place is the `weather:` line in the profile's `settings` file; without it there is no weather and no request.
+
+## Back to work
+
+On an open card, `r` picks up the project's last agent session and `p` opens its repo in `$VISUAL` or `$EDITOR`, each in a new Zellij tab. Two lines at the top of the card say where:
+
+```yaml
+repo: ~/code/radio
+sessions: [claude:SESSION-ID, omp:SESSION-ID]
+```
+
+- The last session is the newest of the listed ones and those you started yourself in the repo, from Claude Code or omp. Background workers only count when they're listed.
+- A session that's still open isn't opened twice.
+- If you keep these lines in another folder of notes, with the same file names as the cards, put `links: ~/that/folder` in the profile's `settings` file. The card's own lines go first.
 
 ## Backups
 
