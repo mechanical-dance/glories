@@ -1310,7 +1310,14 @@ impl App {
         let (a, text, soft, faint) = (accent(project), hex(TEXT), hex(SOFT), hex(FAINT));
         let (mut f, mut m) = (Face::new(w, h), Marks::default());
         let inner = (w - 6).max(8) as usize;
-        let moved = if big { [STATUS[project.status], &project.moved].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ") } else { project.moved.clone() };
+        let since = project.created.as_deref().and_then(|d| {
+            let date = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()?;
+            let s = format!("since {}", date.format("%-d %b"));
+            Some(if date.year() != Local::now().year() { format!("{s} {}", date.year()) } else { s })
+        });
+        let moved = if big {
+            [STATUS[project.status], &project.moved, since.as_deref().unwrap_or("")].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ")
+        } else { project.moved.clone() };
         f.put(3, 1, &cut(&project.types.join(" · "), inner.saturating_sub(moved.width() + 2)), a, false);
         f.right(1, &moved, faint);
         f.put(3, 3, &project.name, text, true);

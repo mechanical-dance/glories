@@ -34,7 +34,8 @@ CREATE TABLE projects (
   id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL, types TEXT NOT NULL, status TEXT NOT NULL,
   now TEXT NOT NULL, about TEXT NOT NULL, worked TEXT, last_item INTEGER NOT NULL DEFAULT 0, closed_at INTEGER,
   held REAL NOT NULL DEFAULT 0, held_day TEXT, changed_at INTEGER NOT NULL DEFAULT 0,
-  file TEXT NOT NULL, base TEXT, stamp TEXT, dirty INTEGER NOT NULL DEFAULT 0, missing INTEGER NOT NULL DEFAULT 0);
+  file TEXT NOT NULL, base TEXT, stamp TEXT, dirty INTEGER NOT NULL DEFAULT 0, missing INTEGER NOT NULL DEFAULT 0,
+  created TEXT);
 CREATE TABLE items (
   id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, n INTEGER NOT NULL, text TEXT NOT NULL,
   detail TEXT NOT NULL DEFAULT '', mins INTEGER, agent INTEGER NOT NULL DEFAULT 0, due TEXT, done_at INTEGER,
@@ -159,6 +160,16 @@ impl Store {
             store.db.execute_batch("CREATE TABLE IF NOT EXISTS words (day TEXT PRIMARY KEY, text TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS sessions (project INTEGER NOT NULL, n INTEGER NOT NULL, agent TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL,
                     PRIMARY KEY (project, n, agent, id))").map_err(say)?;
+            // The day a project was added. For one from before this was kept, the first day in its history.
+            if store.one::<i64>("SELECT count(*) FROM pragma_table_info('projects') WHERE name = 'created'", [])? == 0 {
+                store.db.execute_batch("ALTER TABLE projects ADD COLUMN created TEXT").map_err(say)?;
+                let mut q = store.db.prepare("SELECT p.id, min(h.at) FROM projects p LEFT JOIN history h ON h.project = p.id GROUP BY p.id").map_err(say)?;
+                let first: Vec<(i64, Option<i64>)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).and_then(Iterator::collect).map_err(say)?;
+                for (id, at) in first {
+                    let day = day_of(at.and_then(|a| Local.timestamp_opt(a, 0).single()).unwrap_or_else(Local::now));
+                    store.run("UPDATE projects SET created = ? WHERE id = ?", params![day.to_string(), id])?;
+                }
+            }
             // How big an item was when it was finished, and whose: changing the item later doesn't change what was done.
             if store.one::<i64>("SELECT count(*) FROM pragma_table_info('history') WHERE name = 'mins'", [])? == 0 {
                 store.db.execute_batch("ALTER TABLE history ADD COLUMN mins INTEGER; ALTER TABLE history ADD COLUMN agent INTEGER;").map_err(say)?;
@@ -374,8 +385,8 @@ impl Store {
             Some(r) => r,
             None => {
                 let h = &card.head;
-                self.run("INSERT INTO projects (key, name, types, status, now, about, file) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    params![key, h.name, h.types.join(","), h.status, h.now, h.about, file])?;
+                self.run("INSERT INTO projects (key, name, types, status, now, about, file, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![key, h.name, h.types.join(","), h.status, h.now, h.about, file, day_of(Local::now()).to_string()])?;
                 self.project(&key)?
             }
         };
@@ -709,7 +720,7 @@ impl Store {
         let today = day_of(now);
         let ago = |at: i64| (at - now.timestamp()) as f32;
         let mut q = self.db.prepare("SELECT id, key, name, types, status, now, about, worked, closed_at, held, held_day,
-            (SELECT max(at) FROM history h WHERE h.project = p.id AND who <> 'import'), EXISTS (SELECT 1 FROM hidden WHERE project = p.id AND day = ?)
+            (SELECT max(at) FROM history h WHERE h.project = p.id AND who <> 'import'), EXISTS (SELECT 1 FROM hidden WHERE project = p.id AND day = ?), created
             FROM projects p WHERE NOT missing").map_err(say)?;
         let mut rows = q.query_map([today.to_string()], |r| {
             let word: String = r.get(4)?;
@@ -729,6 +740,7 @@ impl Store {
                 key: r.get(1)?, name: r.get(2)?, types: r.get::<_, String>(3)?.split(',').filter(|t| !t.is_empty()).map(String::from).collect(),
                 status, moved, now: r.get(5)?, about: r.get(6)?, hidden: r.get(12)?, closed: r.get::<_, Option<i64>>(8)?.map(ago),
                 held: if r.get::<_, Option<String>>(10)? == Some(today.to_string()) { r.get::<_, f64>(9)? as f32 } else { 0.0 },
+                created: r.get(13)?,
             }))
         }).and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>).map_err(say)?;
         // What's moving first, then what moved last.
@@ -1127,5 +1139,45 @@ mod tests {
         assert!(s.load().projects[0].hidden);
         s.change(&Change::Hidden("radio".into(), false)).unwrap();
         assert!(!s.load().projects[0].hidden);
+    }
+
+    #[test]
+    fn a_new_project_gets_todays_date() {
+        let p = Place::new();
+        let s = p.open("you");
+        let today = day_of(Local::now()).to_string();
+        assert_eq!(s.load().projects[0].created.as_deref(), Some(today.as_str()));
+        s.change(&done("radio-2")).unwrap();
+        assert_eq!(s.load().projects[0].created.as_deref(), Some(today.as_str()));
+        drop(s);
+        assert_eq!(p.open("you").load().projects[0].created.as_deref(), Some(today.as_str()));
+    }
+
+    #[test]
+    fn an_older_database_gets_the_earliest_history_day() {
+        let p = Place::new();
+        let s = p.open("you");
+        let today = day_of(Local::now());
+        let old = today - chrono::Days::new(5);
+        s.run("INSERT INTO history (at, who, project, n, what) VALUES (?, 'you', 1, 1, 'added')",
+            [old.and_hms_opt(12, 0, 0).unwrap().and_local_timezone(Local).single().unwrap().timestamp()]).unwrap();
+        drop(s);
+        Connection::open(p.0.join("glories.db")).unwrap().execute_batch("ALTER TABLE projects DROP COLUMN created").unwrap();
+        let s = p.open("you");
+        let d = s.load();
+        assert_eq!(d.projects.len(), 1);
+        assert_eq!(d.projects[0].created.as_deref(), Some(old.to_string().as_str()));
+        assert!(s.history("").unwrap().iter().any(|l| l.contains("added")));
+    }
+
+    #[test]
+    fn an_older_database_without_history_gets_today() {
+        let p = Place::new();
+        let s = p.open("you");
+        s.run("DELETE FROM history", []).unwrap();
+        drop(s);
+        Connection::open(p.0.join("glories.db")).unwrap().execute_batch("ALTER TABLE projects DROP COLUMN created").unwrap();
+        let today = day_of(Local::now()).to_string();
+        assert_eq!(p.open("you").load().projects[0].created.as_deref(), Some(today.as_str()));
     }
 }

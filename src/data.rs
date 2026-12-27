@@ -14,6 +14,8 @@ pub struct Project {
     pub hidden: bool,
     pub closed: Option<f32>,
     pub held: f32,
+    /// YYYY-MM-DD; the day the project was added, never changed.
+    pub created: Option<String>,
 }
 
 /// Someone you can mention, as in `@noor`.
@@ -74,6 +76,7 @@ fn p(key: &str, name: &str, types: &[&str], status: usize, now: &str, moved: &st
     Project {
         key: key.into(), name: name.into(), types: types.iter().map(|t| t.to_string()).collect(), status,
         now: now.into(), about: about.into(), moved: moved.into(), hidden: false, closed: None, held: 0.0,
+        created: Some("2026-09-14".into()),
     }
 }
 
