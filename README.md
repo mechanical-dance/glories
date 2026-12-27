@@ -93,7 +93,10 @@ A SQLite database next to the cards remembers everything, with a history of ever
 ```bash
 glories show                          # every project
 glories show radio                    # one project's work
-glories add radio "Order a knob" 5m   # --agent marks work an agent can do
+glories new mission "Radio repairs" --key radio --type dev --status idea --about "Fixing the old set."
+glories new glory radio "Order a knob" 5m   # the same as add; --agent marks work an agent can do
+glories new step radio-2 "Check the spring"
+glories add radio "Order a knob" 5m
 glories done radio-2
 glories now radio "The dial is sketched; the knob is on its way."
 glories history radio                 # what changed, when and by whom
