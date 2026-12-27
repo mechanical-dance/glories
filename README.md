@@ -1,11 +1,11 @@
 # glories
 
 **A daily planner for the terminal that never feels like a job.**
-Your projects are a deck of cards, small things are easy to pick off, and nothing
+Your missions are a deck of cards, small things are easy to pick off, and nothing
 keeps score. Something that hasn't moved in weeks is just napping.
 
 <p align="center">
-  <img src="docs/tour.webp" alt="glories: turning the deck of project cards and finishing something small" width="900">
+  <img src="docs/tour.webp" alt="glories: turning the deck of mission cards and finishing something small" width="900">
 </p>
 
 ## Quick start
@@ -13,7 +13,7 @@ keeps score. Something that hasn't moved in weeks is just napping.
 ```bash
 git clone https://github.com/mechanical-dance/glories.git && cd glories
 cargo build --release
-./target/release/glories demo    # look around with made-up projects
+./target/release/glories demo    # look around with made-up missions
 ./target/release/glories         # your own
 ```
 
@@ -23,10 +23,10 @@ It needs macOS, a recent Rust and a terminal with true color. The small eye that
 
 ## What's on screen
 
-- **Cards** are projects, the most active first. The line along the top of a card fills in as you finish things. Adding work never shortens it.
-- **Little glories** are things that take 15 minutes or less, or that an agent could do for you. Awake and napping projects take turns here.
-- **Notes** are for everything else. `@` mentions a project or a person, `#` an item.
-- **Links** work wherever you write: `https://…`, or `[a name](https://…)`. Command+click opens one, or `o` on an open card. `t` goes to the `@project` or `#item` a line mentions, and an open item says where else it's mentioned.
+- **Cards** are missions, the most active first. The line along the top of a card fills in as you finish things. Adding work never shortens it.
+- **Little glories** are things that take 15 minutes or less, or that an agent could do for you. Awake and napping missions take turns here.
+- **Notes** are for everything else. `@` mentions a mission or a person, `#` a glory.
+- **Links** work wherever you write: `https://…`, or `[a name](https://…)`. Command+click opens one, or `o` on an open card. `t` goes to the `@mission` or `#glory` a line mentions, and an open glory says where else it's mentioned.
 - **Exaltations** are what you finished today. The day rolls over at 4:30 in the morning, unless the profile's `settings` file says `day starts: H:MM` (24-hour clock).
 - **The week** shows your calendar and a few ideas.
 
@@ -43,18 +43,18 @@ Press `g` when you can't decide:
 | `←` `→` | turn the deck |
 | `↑` `↓` | pick a little glory; the deck follows |
 | `space` | done |
-| `d` | declined: on an open card's item, say you've decided not to do it; `d` again takes it back |
+| `d` | declined: on an open card's glory, say you've decided not to do it; `d` again takes it back |
 | `enter` | open the card, then edit what's under the cursor |
 | `tab` | notes; on an open card, add a step |
-| `a` | add an item to the open card |
+| `a` | add a glory to the open card |
 | `s` | change the open card's status |
-| `n` | on an item of an open card: start an agent session with that item as its goal |
-| `r` / `p` | pick up the item's last agent session, or open the repo, in a new tab |
-| `o` | on an open card: open the first (hyper)link under the cursor |
-| `t` | on an open card: go to the first `@project` or `#item` under the cursor |
-| `/` | search every card, item and step |
+| `n` | on a glory of an open card: start an agent session with that glory as its goal |
+| `r` / `p` | pick up the glory's last agent session, or open the repo, in a new tab |
+| `o` | on an open card: open the first link under the cursor |
+| `t` | on an open card: go to the first `@mission` or `#glory` under the cursor |
+| `/` | search every card, glory and step |
 | `g` | gimme something small |
-| `f`, `1` to `9`, `0` | focus on one type of project, or all again |
+| `f`, `1` to `9`, `0` | focus on one type of mission, or all again |
 | `z` | only awake, only napping, or everything |
 | `x` | not today; the card comes back tomorrow |
 | `c` | close a card once everything on it is done |
@@ -65,13 +65,13 @@ Press `g` when you can't decide:
 Where you type (a card, a note, the search, a tagline): `alt` `←` `→` moves by word and `alt` `⌫` deletes a word; `ctrl` `a` `e` `b` `f` `d` `h` `k` `u` `w` work as in a shell (start, end, back, forward, delete forward, backspace, cut to end, clear to start, delete word); `↑` `↓` move through wrapped lines and keep the column; pasted text goes in as text. Clearing a tagline (`now`) or the `## What` text removes its line from the card, and adding one again puts it back.
 
 <p align="center">
-  <img src="docs/card.png" alt="An open card with its items and steps" width="440">
+  <img src="docs/card.png" alt="An open card with its glories and steps" width="440">
   <img src="docs/notes.png" alt="The notes card" width="440">
 </p>
 
-## Your projects are text files
+## Your missions are text files
 
-Each project is a Markdown file in `~/.local/share/glories/home/cards/`. Add a file and it shows up within a second:
+Each mission is a Markdown file in `~/.local/share/glories/home/missions/`. Add a file and it shows up within a second:
 
 ```markdown
 ---
@@ -90,15 +90,15 @@ An old radio with a new inside.
 - [ ] Check the station list for dead links (agent)
 ```
 
-`status` is `active`, `blocked`, `stalled`, `parked`, `idea` or `done`. Items get their number (`#radio-1`) by themselves.
+`status` is `active`, `blocked`, `stalled`, `parked`, `idea` or `done`. Glories get their number (`#radio-1`) by themselves.
 
-A SQLite database next to the cards remembers everything, with a history of every change. You, your editor and your agents can all change things at once: glories merges both ways, and [FORMAT.md](FORMAT.md) says exactly what happens when two changes meet.
+A SQLite database next to the mission files remembers everything, with a history of every change. You, your editor and your agents can all change things at once: glories merges both ways, and [FORMAT.md](FORMAT.md) says exactly what happens when two changes meet.
 
 ## For agents and scripts
 
 ```bash
-glories show                          # every project
-glories show radio                    # one project's work
+glories show                          # every mission
+glories show radio                    # one mission's work
 glories new mission "Radio repairs" --key radio --type dev --status idea --about "Fixing the old set."
 glories new glory radio "Order a knob" 5m   # the same as add; --agent marks work an agent can do
 glories new step radio-2 "Check the spring"
@@ -132,10 +132,10 @@ With daily text, a local model writes the hellos, one thing not to forget and a 
 
 `glories metrics on` serves numbers for Prometheus or VictoriaMetrics at `http://127.0.0.1:9104/metrics`, all the time and after a restart, whether glories is open or not. `glories metrics` prints them once.
 
-- **Work:** what got finished per project, how big it was, and whether you or an agent did it. What's open, and when a project last moved.
+- **Work:** what got finished per mission, how big it was, and whether you or an agent did it. What's open, and when a mission last moved.
 - **Health:** whether the database is readable and sound, its size, the last backup, and errors by kind.
 
-Item texts and notes are never in there; project names are. Errors are also in `errors.jsonl` next to the database, one JSON object per line, for a log collector. [FORMAT.md](FORMAT.md) lists every metric.
+Glory texts and notes are never in there; mission names are. Errors are also in `errors.jsonl` next to the database, one JSON object per line, for a log collector. [FORMAT.md](FORMAT.md) lists every metric.
 
 ## Not there yet
 
