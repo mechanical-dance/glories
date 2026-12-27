@@ -13,6 +13,8 @@ pub struct Work {
     pub agent: bool,
     pub due: Option<NaiveDate>,
     pub done: Option<NaiveDate>,
+    /// Set when the user decided not to do it. Neither done nor removed.
+    pub declined: Option<NaiveDate>,
     pub steps: Vec<(String, bool)>,
 }
 
@@ -97,30 +99,33 @@ fn size(m: u32) -> String {
     if m >= 60 && m % 60 == 0 { format!("{}h", m / 60) } else { format!("{m}m") }
 }
 
-/// Take the bracket off the end of an item, if everything in it is something we know.
-fn bracket(w: &mut Work, line: &str) -> Option<NaiveDate> {
+/// Take the bracket off the end of an item, if everything in it is something we know. Gives the `done` and
+/// `declined` dates it names, whichever marks the item used.
+fn bracket(w: &mut Work, line: &str) -> Option<(Option<NaiveDate>, Option<NaiveDate>)> {
     let line = line.trim();
     w.text = line.into();
     let (text, inner) = line.strip_suffix(')').and_then(|l| l.rsplit_once('('))?;
     let mut to = w.clone();
-    let mut done = None;
+    let (mut done, mut declined) = (None, None);
     for part in inner.split(',').map(str::trim) {
         if part == "agent" { to.agent = true }
         else if let Some(m) = minutes(part) { to.mins = Some(m) }
         else if let Some(Ok(d)) = part.strip_prefix("due ").map(|d| d.trim().parse()) { to.due = Some(d) }
         else if let Some(Ok(d)) = part.strip_prefix("done ").map(|d| d.trim().parse()) { done = Some(d) }
+        else if let Some(Ok(d)) = part.strip_prefix("declined ").map(|d| d.trim().parse()) { declined = Some(d) }
         else { return None }
     }
     if text.trim().is_empty() { return None }
     to.text = text.trim().into();
     *w = to;
-    done
+    Some((done, declined))
 }
 
-fn checkbox(l: &str) -> Option<(bool, &str)> {
+/// A checkbox's mark, as written: ` ` open, `x` done, `-` declined.
+fn checkbox(l: &str) -> Option<(char, &str)> {
     let rest = l.strip_prefix("- [").or_else(|| l.strip_prefix("* ["))?;
     let (mark, rest) = rest.split_once(']')?;
-    match mark { " " | "" => Some((false, rest.trim())), "x" | "X" => Some((true, rest.trim())), _ => None }
+    match mark { " " | "" => Some((' ', rest.trim())), "x" | "X" => Some(('x', rest.trim())), "-" => Some(('-', rest.trim())), _ => None }
 }
 
 impl Card {
@@ -158,12 +163,13 @@ impl Card {
         while i < work.len() {
             let from = i;
             i += 1;
-            let Some((done, mut rest)) = checkbox(&work[from]) else {
+            let Some((mark, mut rest)) = checkbox(&work[from]) else {
                 // A checkbox we can't read, as opposed to ordinary text.
                 if work[from].starts_with("- [") || work[from].starts_with("* [") { card.problems.push(work[from].clone()) }
                 card.parts.push(Part::Other(work[from].clone()));
                 continue;
             };
+            let (done, declined) = (mark == 'x', mark == '-');
             let mut w = Work::default();
             let tag = rest.split(' ').next().unwrap_or("");
             let mut ours = true;
@@ -182,15 +188,19 @@ impl Card {
                 let l = work[k].trim();
                 match checkbox(l) {
                     Some((_, "")) => {}
-                    Some((d, t)) => w.steps.push((one_line(t), d)),
+                    Some(('-', t)) => w.detail.push(one_line(t)),
+                    Some((m, t)) => w.steps.push((one_line(t), m == 'x')),
                     None => w.detail.push(one_line(l)),
                 }
                 i = k + 1;
             }
-            let mut tidy = w.n > 0 && done == when.is_some();
+            let (when_done, when_declined) = when.unwrap_or_default();
+            let mut tidy = w.n > 0 && done == when_done.is_some() && declined == when_declined.is_some();
             if done {
-                w.done = when.or(Some(today));
+                w.done = when_done.or(Some(today));
                 for s in &mut w.steps { if !s.1 { s.1 = true; tidy = false } }
+            } else if declined {
+                w.declined = when_declined.or(Some(today));
             }
             card.parts.push(Part::Item(w, work[from..i].to_vec(), tidy));
         }
@@ -270,11 +280,12 @@ impl Work {
         if self.agent { tail.push("agent".into()) }
         if let Some(d) = self.due { tail.push(format!("due {d}")) }
         if let Some(d) = self.done { tail.push(format!("done {d}")) }
+        if let Some(d) = self.declined { tail.push(format!("declined {d}")) }
         let tail = if tail.is_empty() { String::new() } else { format!(" ({})", tail.join(", ")) };
-        let mark = |d: bool| if d { 'x' } else { ' ' };
-        let mut out = vec![format!("- [{}] #{key}-{} {}{tail}", mark(self.done.is_some()), self.n, one_line(&self.text))];
+        let mark = if self.done.is_some() { 'x' } else if self.declined.is_some() { '-' } else { ' ' };
+        let mut out = vec![format!("- [{mark}] #{key}-{} {}{tail}", self.n, one_line(&self.text))];
         out.extend(self.detail.iter().map(|d| format!("  {}", one_line(d))));
-        out.extend(self.steps.iter().map(|(t, d)| format!("  - [{}] {}", mark(*d), one_line(t))));
+        out.extend(self.steps.iter().map(|(t, d)| format!("  - [{}] {}", if *d { 'x' } else { ' ' }, one_line(t))));
         out
     }
 }
@@ -327,6 +338,7 @@ pub fn merge(base: Option<&Work>, file: Option<&Work>, db: Option<&Work>, file_n
         agent: pick("agent", base.map(|b| &b.agent), &f.agent, &d.agent, file_newer, lost),
         due: pick("due", base.map(|b| &b.due), &f.due, &d.due, file_newer, lost),
         done: pick("done", base.map(|b| &b.done), &f.done, &d.done, file_newer, lost),
+        declined: pick("declined", base.map(|b| &b.declined), &f.declined, &d.declined, file_newer, lost),
         steps: steps(base.map_or(&[], |b| &b.steps), &f.steps, &d.steps),
     };
     if out.done.is_some() {
@@ -409,6 +421,29 @@ mod tests {
         assert_eq!((c.problems.len(), c.items().count()), (1, 2));
         assert!(c.render(&c.head, &items(&c)).contains("- [?] #radio-2 Index errors"));
         assert_eq!(parse(&CARD.replace("#radio-2", "#synth-2")).problems.len(), 1);
+    }
+
+    #[test]
+    fn declined_work_parses_and_writes_and_merges() {
+        let declined = CARD.replace("- [ ] #radio-2 Index errors (agent, due 2026-12-30)", "- [-] #radio-2 Index errors (agent, due 2026-12-30, declined 2026-12-25)");
+        let c = parse(&declined);
+        let w = items(&c);
+        assert_eq!(w[1].declined.unwrap().to_string(), "2026-12-25");
+        assert!(w[1].done.is_none());
+        // Writing it back changes nothing: it's already tidy.
+        assert_eq!(c.render(&c.head, &w), declined.replace("next: Sign in\n", "next: Sign in\nlast_item: 3\n"));
+        // Marking it `[-]` without a date adds today's, and `[ ]` drops it again.
+        let fresh = parse(&CARD.replace("- [ ] #radio-2 Index errors", "- [-] #radio-2 Index errors"));
+        let w2 = items(&fresh);
+        assert_eq!(w2[1].declined, Some(day()));
+        let back = parse(&declined.replace("- [-] #radio-2", "- [ ] #radio-2").replace(", declined 2026-12-25", ""));
+        assert!(items(&back)[1].declined.is_none());
+        // It merges both ways, like done does.
+        let (base, mut f, d) = (w[1].clone(), w[1].clone(), w[1].clone());
+        f.mins = Some(5);
+        let mut lost = vec![];
+        let m = merge(Some(&base), Some(&f), Some(&d), true, &mut lost).unwrap();
+        assert!(m.mins == Some(5) && m.declined.is_some() && lost.is_empty());
     }
 
     fn w(text: &str) -> Work { Work { n: 1, text: text.into(), ..Work::default() } }

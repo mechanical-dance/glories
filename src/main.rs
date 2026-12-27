@@ -284,9 +284,10 @@ impl App {
     fn part(hour: u32) -> usize { match hour { 5..=11 => 0, 12..=17 => 1, 18..=22 => 2, _ => 3 } }
 
     fn closed(&self) -> usize { self.items.iter().filter(|i| i.done.is_some_and(|d| self.today(d))).count() }
-    /// How much of a project's work is done, 0 to 1. Finished steps count toward their item.
+    /// How much of a project's work is done, 0 to 1. Finished steps count toward their item. Declined work
+    /// doesn't count either way.
     fn share(&self, p: usize) -> f32 {
-        let items = self.project_items(p);
+        let items: Vec<usize> = self.project_items(p).into_iter().filter(|&i| !self.items[i].declined).collect();
         let done: f32 = items.iter().map(|&i| {
             let steps = &self.items[i].steps;
             let finished = steps.iter().filter(|s| s.done.is_some()).count() as f32;
@@ -309,14 +310,15 @@ impl App {
         let mut seen: Vec<(usize, usize, usize)> = vec![];
         // One per project is enough: its first item with the fewest days left.
         let mut first: Vec<(usize, i64, usize)> = vec![];
-        for (i, it) in self.items.iter().enumerate().filter(|(_, it)| it.done.is_none()) {
+        for (i, it) in self.items.iter().enumerate().filter(|(_, it)| it.done.is_none() && !it.declined) {
             let Some(d) = it.left.filter(|d| *d <= SOON) else { continue };
             match first.iter_mut().find(|f| f.0 == it.project) { Some(f) => if d < f.1 { *f = (it.project, d, i) }, None => first.push((it.project, d, i)) }
         }
         let runs_out = |i: usize| first.iter().find(|f| f.2 == i).map(|f| f.1);
         let mut out: Vec<_> = (0..self.items.len()).filter(|&i| {
             let it = &self.items[i];
-            (it.quick || runs_out(i).is_some()) && self.fits(it.project) && it.done.is_none_or(|d| self.now - d < LINGER || self.today(d))
+            // Declined work is never a little glory to pick off.
+            !it.declined && (it.quick || runs_out(i).is_some()) && self.fits(it.project) && it.done.is_none_or(|d| self.now - d < LINGER || self.today(d))
         }).map(|i| {
             let p = self.items[i].project;
             let at = seen.iter().position(|s| s.0 == p).unwrap_or_else(|| {
@@ -338,7 +340,7 @@ impl App {
     fn open_wins(&self) -> Vec<usize> { self.wins().into_iter().filter(|&i| self.items[i].done.is_none()).collect() }
     fn picked_win(&self) -> Option<usize> { self.win.filter(|i| self.open_wins().contains(i)) }
 
-    fn left_on(&self, p: usize) -> Vec<usize> { self.project_items(p).into_iter().filter(|&i| self.items[i].done.is_none()).collect() }
+    fn left_on(&self, p: usize) -> Vec<usize> { self.project_items(p).into_iter().filter(|&i| self.items[i].done.is_none() && !self.items[i].declined).collect() }
     /// What space finishes on the main screen: the picked glory, or the only thing left on the front card.
     fn within_reach(&self) -> Option<usize> {
         self.picked_win().or_else(|| match self.left_on(*self.shown().get(self.at)?)[..] { [only] => Some(only), _ => None })
@@ -388,10 +390,12 @@ impl App {
         // The front card belongs where it's heading, also with only two cards.
         if i == self.at { d } else { d - (d / n).round() * n }
     }
-    /// A project's items as its card lists them: what's finished sinks below the open ones after its moment.
+    /// Finished a while ago, or declined: sunk below the open items, with no moment of its own for the latter.
+    fn sunk(&self, i: usize) -> bool { self.items[i].declined || self.items[i].done.is_some_and(|d| self.now - d > LINGER) }
+    /// A project's items as its card lists them: what's finished or declined sinks below the open ones, finished work after its moment.
     fn project_items(&self, p: usize) -> Vec<usize> {
         let mut items: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].project == p).collect();
-        items.sort_by_key(|&i| self.items[i].done.is_some_and(|d| self.now - d > LINGER));
+        items.sort_by_key(|&i| self.sunk(i));
         items
     }
     fn id(&self, i: usize) -> String { format!("{}-{}", self.projects[self.items[i].project].key, self.items[i].n) }
@@ -717,6 +721,7 @@ impl App {
                 let seen = self.items[i].steps.iter().map(|s| s.text.clone()).collect();
                 if self.stopped(Change::Closed(self.id(i), Some(seen))) { return }
                 self.items[i].done = Some(now);
+                self.items[i].declined = false;
                 for s in &mut self.items[i].steps { s.done.get_or_insert(now); }
             }
             Step(i, k) if self.items[i].steps[k].done.is_none() => {
@@ -741,10 +746,10 @@ impl App {
         let name = it.done_name.clone().unwrap_or_else(|| format!("“{}”", cut(&self.bare(&it.text), 40)));
         let (p, yours) = (it.project, it.yours);
         let project = self.projects[p].name.clone();
-        let left = || self.items.iter().filter(|o| o.project == p && o.done.is_none());
+        let left = || self.items.iter().filter(|o| o.project == p && o.done.is_none() && !o.declined);
         // Only say something when there is something true worth saying.
-        if self.items.iter().all(|o| !o.quick || o.done.is_some()) {
-            let big = self.items.iter().filter(|o| o.done.is_none()).count();
+        if self.items.iter().all(|o| !o.quick || o.done.is_some() || o.declined) {
+            let big = self.items.iter().filter(|o| o.done.is_none() && !o.declined).count();
             if self.profile.enough || big == 0 { self.say("That's all the small things. Go make some music.") }
             else { self.say(format!("That's all the small things. There's still {} bigger to pick from.", if big == 1 { "one thing".into() } else { format!("{} things", count(big)) })) }
         } else if left().count() == 0 {
@@ -754,8 +759,26 @@ impl App {
         }
     }
 
+    /// Say you've decided not to do it. Unlike finishing, its steps are left as they are.
+    fn decline(&mut self, t: Target) {
+        let Item(i) = t else { return };
+        if self.items[i].declined {
+            // Taken back by hand, so there's nothing left to undo.
+            if matches!(self.undo.last(), Some(Undo::Closed(u)) if *u == t) { self.undo.pop(); }
+            return self.reopen(t);
+        }
+        if self.items[i].done.is_some() { return }
+        if self.stopped(Change::Declined(self.id(i))) { return }
+        self.items[i].declined = true;
+        self.undo.push(Undo::Closed(t));
+    }
+
     fn reopen(&mut self, t: Target) {
         match t {
+            Item(i) if self.items[i].declined => {
+                self.items[i].declined = false;
+                self.send(Change::Reopened(self.id(i), vec![]));
+            }
             Item(i) => {
                 let was = self.items[i].done.take();
                 let mut open = vec![];
@@ -779,7 +802,8 @@ impl App {
     /// Close a whole card. Everything on it has to be finished first.
     fn finish(&mut self, p: usize) {
         let name = self.projects[p].name.clone();
-        let left = self.items.iter().filter(|i| i.project == p && (i.done.is_none() || i.steps.iter().any(|s| s.done.is_none()))).count();
+        // Declined items don't block a close: their steps are left as they are, not finished.
+        let left = self.items.iter().filter(|i| i.project == p && !i.declined && (i.done.is_none() || i.steps.iter().any(|s| s.done.is_none()))).count();
         if left > 0 {
             let mut n = count(left);
             n[..1].make_ascii_uppercase();
@@ -880,7 +904,7 @@ impl App {
                 let n = self.project_items(p).iter().map(|&i| self.items[i].n).max().unwrap_or(0) + 1;
                 self.items.push(data::Item {
                     project: p, n, text, detail: vec![], done_name: None, mins: mins.unwrap_or(0), yours: true,
-                    quick: mins.is_some_and(|m| m <= QUICK), done: None, steps: vec![], left: None,
+                    quick: mins.is_some_and(|m| m <= QUICK), done: None, declined: false, steps: vec![], left: None,
                 });
                 let i = self.items.len() - 1;
                 self.cursor = Item(i);
@@ -1154,6 +1178,7 @@ impl App {
                     Down | Char('j') => self.cursor = rows[(here + 1).min(rows.len() - 1)],
                     Up | Char('k') => self.cursor = rows[here.saturating_sub(1)],
                     Char(' ') => self.close(self.cursor),
+                    Char('d') => self.decline(self.cursor),
                     Enter | Char('e') => self.start(self.cursor),
                     Char('a') => self.start(NewItem(p)),
                     Tab | Char('+') => if let Item(i) | Step(i, _) = self.cursor { self.start(NewStep(i)) },
@@ -1326,7 +1351,7 @@ impl App {
         out
     }
 
-    /// The colour of a reference, faint once its item is closed.
+    /// The colour of a reference, faint once its item is closed or declined.
     fn refers(&self, name: &str) -> Option<C> {
         if let Some(k) = name.strip_prefix('@') {
             let person = || self.people.iter().any(|p| p.key == k).then(|| hex(PERSON));
@@ -1334,7 +1359,7 @@ impl App {
         }
         let k = name.strip_prefix('#')?;
         let i = (0..self.items.len()).find(|&i| self.id(i) == k)?;
-        Some(if self.items[i].done.is_some() { hex(FAINT) } else { accent(&self.projects[self.items[i].project]) })
+        Some(if self.items[i].done.is_some() || self.items[i].declined { hex(FAINT) } else { accent(&self.projects[self.items[i].project]) })
     }
 
     /// Light runs through a closed item's words and leaves them faint and struck through.
@@ -1350,6 +1375,8 @@ impl App {
         }
         ink
     }
+    /// A declined item never had its moment of light: it's faint and struck through from the start.
+    fn declined_ink(&self, ink: Ink) -> Ink { ink.into_iter().map(|(c, _, s)| (c, hex(FAINT), s | STRIKE)).collect() }
 
     fn mark(&self, done: Option<f32>, small: bool, on: bool) -> &'static str {
         match done {
@@ -1425,7 +1452,8 @@ impl App {
         // Whatever doesn't fit is counted on the last row. The picked item always gets a place.
         let room = (h - 2 - y).max(0);
         let picked = if big { items.iter().position(|&i| self.unfolded(i)) } else { items.iter().position(|&i| reach == Some(i)) };
-        let tall = |i: usize| if big && self.unfolded(i) {
+        // An item's own height, not counting the gap that follows it.
+        let own = |i: usize| if big && self.unfolded(i) {
             let it = &self.items[i];
             let words: usize = it.detail.iter().map(|d| flow(&self.rich(d, faint), inner.saturating_sub(4).clamp(10, 72)).len()).sum();
             let steps: usize = it.steps.iter().enumerate().map(|(k, s)| if self.editing(Step(i, k)) {
@@ -1435,15 +1463,23 @@ impl App {
             }).sum();
             let new_step = if self.editing(NewStep(i)) { chunks(&self.typed(), inner - 6).len() } else { 0 };
             let said = !self.mentioned(&self.id(i), i).is_empty() as usize;
-            gap + (words + steps + new_step + said) as i32
-        } else { gap };
+            1 + (words + steps + new_step + said) as i32
+        } else { 1 };
+        // Done and declined sit flush against each other: no blank row between two of them, the usual gap everywhere else.
+        let rows = |l: &[usize]| -> i32 {
+            l.iter().enumerate().map(|(k, &i)| own(i) + match l.get(k + 1) {
+                Some(&n) if self.sunk(i) && self.sunk(n) => 0,
+                _ => gap - 1,
+            }).sum()
+        };
         let adding = if big && self.editing(NewItem(p)) { 2 } else { 0 };
-        let whole = items.iter().map(|&i| tall(i)).sum::<i32>() - (gap - 1) + adding <= room;
+        // The gap under the last one isn't needed when everything fits.
+        let whole = rows(&items) - (gap - 1) + adding <= room;
         let mut rest = vec![];
         if !whole {
             // On an open card the list moves along with the cursor; on a closed one the picked item takes the last place.
             // The count goes on the row under the list, which is otherwise left empty.
-            let fits = |l: &[usize]| l.iter().map(|&i| tall(i)).sum::<i32>() <= room - adding;
+            let fits = |l: &[usize]| rows(l) <= room - adding;
             let at = if adding > 0 { items.len().saturating_sub(1) } else { picked.unwrap_or(0) };
             let mut from = 0;
             if big { while from < at && !fits(&items[from..=at]) { from += 1 } }
@@ -1454,15 +1490,15 @@ impl App {
             rest = items.iter().copied().filter(|i| !on.contains(i)).collect();
             items = on;
         }
-        for i in items {
+        for (k, &i) in items.iter().enumerate() {
             if y >= h - 2 { break }
             let it = &self.items[i];
             let on = if big { self.cursor == Item(i) } else { !self.open && reach == Some(i) };
-            f.put(3, y, self.mark(it.done, false, on), a, false);
+            f.put(3, y, if it.declined { "✕" } else { self.mark(it.done, false, on) }, a, false);
             m.spots.push((Item(i), 3, y));
-            let mut tail = if it.done.is_some() { "done".into() } else if it.yours { length(it.mins) } else { "agent".to_string() };
+            let mut tail = if it.declined { "declined".into() } else if it.done.is_some() { "done".into() } else if it.yours { length(it.mins) } else { "agent".to_string() };
             if let Some(d) = it.left.filter(|d| *d <= SOON && it.done.is_none()) { tail = if big && !tail.is_empty() { format!("{}   {tail}", days(d)) } else { days(d) } }
-            if big && !it.steps.is_empty() && it.done.is_none() {
+            if big && !it.steps.is_empty() && it.done.is_none() && !it.declined {
                 tail = format!("{}/{}   {tail}", it.steps.iter().filter(|s| s.done.is_some()).count(), it.steps.len());
             }
             if big { tail = format!("{tail}   {}", self.id(i)) }
@@ -1471,7 +1507,8 @@ impl App {
                 y = self.typed_into(&mut f, &mut m, 5, y, room) - 1;
             } else {
                 let ink = clip(self.rich(&it.text, if on { text } else { soft }), room);
-                f.ink(5, y, &self.swept(ink, it.done), on);
+                let ink = if it.declined { self.declined_ink(ink) } else { self.swept(ink, it.done) };
+                f.ink(5, y, &ink, on);
             }
             f.right(y, &tail, faint);
             y += 1;
@@ -1511,13 +1548,17 @@ impl App {
                     y += 1;
                 }
             }
-            y += gap - 1;
+            y += match items.get(k + 1) {
+                Some(&n) if self.sunk(i) && self.sunk(n) => 0,
+                _ => gap - 1,
+            };
         }
         if !rest.is_empty() && y < h - 1 {
-            let open = rest.iter().filter(|&&i| self.items[i].done.is_none()).count();
-            let more = if open > 0 { format!("and {open} more") } else { format!("and {} done", rest.len()) };
-            f.put(5, y.min(h - 2), &more, faint, false);
-            y += 1;
+            let open = rest.iter().filter(|&&i| self.items[i].done.is_none() && !self.items[i].declined).count();
+            if open > 0 {
+                f.put(5, y.min(h - 2), &format!("and {open} more"), faint, false);
+                y += 1;
+            }
         }
         if big && self.editing(NewItem(p)) {
             f.put(3, y, "◯", a, false);
@@ -1598,7 +1639,7 @@ impl App {
                         let it = &self.items[i];
                         let mut more = vec![self.projects[it.project].name.clone(), if it.yours { length(it.mins) } else { "agent".into() }];
                         if !it.steps.is_empty() { more.push(format!("{} steps", it.steps.len())) }
-                        if it.done.is_some() { more.push("done".into()) }
+                        if it.declined { more.push("declined".into()) } else if it.done.is_some() { more.push("done".into()) }
                         f.put(x, y, &cut(&more.join(" · "), room), faint, false);
                         y += 1;
                     }
@@ -1649,6 +1690,7 @@ impl App {
             ("This card", vec![
                 ("↑ ↓", "move"), ("← →", "other cards"), ("space", "done, along with its steps"), ("enter", "edit in place"),
                 ("a", "add an item; 15m or 2h sets its size"), ("tab", "add a step"), ("s", "status"),
+                ("d", "declined: you've decided not to do it; d again takes it back"),
                 ("c", "close the card once all is done"), ("n", "new agent session, with this item as its goal"),
                 ("r", "resume the item's last session"), ("p", "open the repo in your editor"),
                 ("o", "open its first link"), ("t", "go to what it mentions"),
@@ -2348,6 +2390,36 @@ mod tests {
     }
 
     #[test]
+    fn declined_items_sink_at_once_without_a_gap_and_can_be_taken_back() {
+        let mut app = app("demo");
+        play(&mut app, "\n");
+        let Item(first) = app.cursor else { panic!("not on an item") };
+        let p = app.items[first].project;
+        assert!(app.left_on(p).len() > 1);
+        play(&mut app, "d");
+        assert!(app.items[first].declined && app.items[first].done.is_none(), "declining doesn't finish it");
+        // Declining doesn't wait out LINGER: it sinks at once.
+        let after = app.project_items(p);
+        assert!(after.iter().rev().take_while(|&&i| app.sunk(i)).any(|&i| i == first));
+        // "d" a second time takes it back, same as undo would.
+        play(&mut app, "d");
+        assert!(!app.items[first].declined);
+        play(&mut app, "d u");
+        assert!(!app.items[first].declined, "undo also reopens it");
+        // Two declined items next to each other leave no blank row between them, screen row for screen row.
+        let second = app.left_on(p)[1];
+        app.decline(Item(first));
+        app.decline(Item(second));
+        app.cursor = Now(p);
+        let items = app.project_items(p);
+        let (last, before) = (items[items.len() - 1], items[items.len() - 2]);
+        assert!(app.items[last].declined && app.items[before].declined);
+        let (_, m) = app.face(p, 60, 40, true);
+        let y = |t: usize| m.spots.iter().find(|s| s.0 == Item(t)).map(|s| s.2).unwrap();
+        assert_eq!(y(last), y(before) + 1, "no gap between two sunk items");
+    }
+
+    #[test]
     fn cards_are_edited_in_place() {
         let mut app = app("demo");
         play(&mut app, "\n\n now\n");
@@ -2414,7 +2486,7 @@ mod tests {
         let closed = app.line(0);
         assert!(closed.0 > stepped.0 && closed.1 == 0.0);
         // More work on the card leaves the line where it was.
-        app.items.push(data::Item { project: 0, n: 99, text: "More".into(), detail: vec![], done_name: None, mins: 5, yours: true, quick: false, done: None, steps: vec![], left: None });
+        app.items.push(data::Item { project: 0, n: 99, text: "More".into(), detail: vec![], done_name: None, mins: 5, yours: true, quick: false, done: None, declined: false, steps: vec![], left: None });
         app.tick(0.03);
         assert_eq!(app.line(0), closed);
         app.reopen(Item(0));
@@ -2780,7 +2852,7 @@ mod tests {
         };
         assert!(!text(&app.face(0, 50, 12, false).0).contains("more"));
         for n in 10..22 {
-            app.items.push(data::Item { project: 0, n, text: format!("Extra {n}"), detail: vec![], done_name: None, mins: 5, yours: true, quick: true, done: None, steps: vec![], left: None });
+            app.items.push(data::Item { project: 0, n, text: format!("Extra {n}"), detail: vec![], done_name: None, mins: 5, yours: true, quick: true, done: None, declined: false, steps: vec![], left: None });
         }
         let all = app.project_items(0);
         // The picked item is on the card wherever it is in the list, and what's shown plus what's counted is everything.
@@ -2807,7 +2879,7 @@ mod tests {
         let mut app = app("demo");
         app.hi = false;
         for n in 10..50 {
-            app.items.push(data::Item { project: 1, n, text: format!("Extra {n}"), detail: vec![], done_name: None, mins: 5, yours: true, quick: true, done: None, steps: vec![], left: None });
+            app.items.push(data::Item { project: 1, n, text: format!("Extra {n}"), detail: vec![], done_name: None, mins: 5, yours: true, quick: true, done: None, declined: false, steps: vec![], left: None });
         }
         for h in [24, 30, 42, 60] {
             for _ in 0..50 {

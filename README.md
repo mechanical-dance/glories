@@ -43,6 +43,7 @@ Press `g` when you can't decide:
 | `←` `→` | turn the deck |
 | `↑` `↓` | pick a little glory; the deck follows |
 | `space` | done |
+| `d` | declined: on an open card's item, say you've decided not to do it; `d` again takes it back |
 | `enter` | open the card, then edit what's under the cursor |
 | `tab` | notes; on an open card, add a step |
 | `a` | add an item to the open card |
@@ -103,6 +104,7 @@ glories new glory radio "Order a knob" 5m   # the same as add; --agent marks wor
 glories new step radio-2 "Check the spring"
 glories add radio "Order a knob" 5m
 glories done radio-2
+glories decline radio-3               # you've decided against it; glories reopen takes it back
 glories now radio "The dial is sketched; the knob is on its way."
 glories since radio 2026-09-14        # the day it really began, if that was before it had a card
 glories history radio                 # what changed, when and by whom

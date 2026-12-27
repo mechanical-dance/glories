@@ -13,6 +13,7 @@ const HELP: &str = "glories [PROFILE] COMMAND
   new glory MISSION TEXT…   a new glory under a mission; the same as add
   new step ITEM TEXT…       a new step under a glory; the same as step
   done ITEM [STEP]          finish an item and its steps, or only one step by its place (1, 2, …)
+  decline ITEM              say you've decided not to do it, without finishing it
   reopen ITEM [STEP]        take that back
   edit ITEM TEXT…           reword an item
   size ITEM 10m             change its size
@@ -48,7 +49,7 @@ fn named(s: Option<&&str>) -> Result<(String, String), String> {
 pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     if matches!(a[0], "help" | "--help" | "-h") { return Ok(HELP.into()) }
-    let known = ["show", "add", "new", "done", "reopen", "edit", "size", "step", "remove", "restore", "now", "status", "since", "history", "sync", "on", "off", "title", "links", "metrics"];
+    let known = ["show", "add", "new", "done", "decline", "reopen", "edit", "size", "step", "remove", "restore", "now", "status", "since", "history", "sync", "on", "off", "title", "links", "metrics"];
     if !known.contains(&a[0]) { return Err(format!("no command or profile called {}. Try glories help.", a[0])) }
     let (dir, cards) = places(profile).ok_or_else(|| format!("{profile} is only a sample, with nothing to change. Try glories {}.", a[0]))?;
     let who = std::env::var("GLORIES_WHO").ok().filter(|w| !w.is_empty()).or_else(|| session().map(|(a, i)| format!("{a}:{}", i.chars().take(8).collect::<String>()))).unwrap_or("command".into());
@@ -117,6 +118,7 @@ pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
         ["new", ..] => Err("new what? Try glories new mission, glory or step".into()),
         ["done", r] => { let out = after(Change::Closed(r.trim_start_matches('#').into(), None), owner(r))?; mine(r)?; Ok(out) }
         ["done", r, k] => { let out = after(Change::StepDone(r.into(), step(r, k)?, true), owner(r))?; mine(r)?; Ok(out) }
+        ["decline", r] => after(Change::Declined(r.trim_start_matches('#').into()), owner(r)),
         ["reopen", r] => after(Change::Reopened(r.into(), vec![]), owner(r)),
         ["reopen", r, k] => after(Change::StepDone(r.into(), step(r, k)?, false), owner(r)),
         ["edit", r, ref text @ ..] if !text.is_empty() => after(Change::Reworded(r.into(), text.join(" ")), owner(r)),

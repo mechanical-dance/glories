@@ -27,7 +27,7 @@ pub fn question(day: &Day, today: NaiveDate, lately: &[String]) -> Option<String
     let mut out = format!("Today is {}. The days ahead: {}.\n\nProjects and their open items:\n", today.format("%A %-d %B"), ahead(today).join(", "));
     let mut any = false;
     for (p, o) in day.projects.iter().enumerate().filter(|(_, o)| o.status != DONE && !o.hidden) {
-        let open: Vec<String> = day.items.iter().filter(|i| i.project == p && i.done.is_none()).map(|i| (format!("{}-{}", o.key, i.n), &i.text))
+        let open: Vec<String> = day.items.iter().filter(|i| i.project == p && i.done.is_none() && !i.declined).map(|i| (format!("{}-{}", o.key, i.n), &i.text))
             .filter(|(id, _)| !lately.contains(id)).take(4).map(|(id, text)| format!("  {id}: {text}\n")).collect();
         if open.is_empty() { continue }
         any = true;
@@ -76,7 +76,7 @@ pub fn apply(answer: &str, day: &mut Day, today: NaiveDate) {
     let find = |o: &Value| {
         let id = o["item"].as_str()?.trim_start_matches('#');
         let i = day.items.iter().position(|i| format!("{}-{}", day.projects[i.project].key, i.n) == id)?;
-        (day.items[i].done.is_none() && !day.projects[day.items[i].project].hidden).then_some(i)
+        (day.items[i].done.is_none() && !day.items[i].declined && !day.projects[day.items[i].project].hidden).then_some(i)
     };
     let reminder = find(&v["reminder"]).and_then(|i| Some((i, tidy(&v["reminder"]["text"], 110)?)));
     let names = ahead(today);

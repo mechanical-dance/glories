@@ -75,7 +75,7 @@ pub struct Store {
 }
 
 struct Row { id: i64, key: String, name: String, status: String, now: String, about: String, types: String, worked: Option<String>, last_item: u32, changed: i64, file: String, base: Option<String> }
-struct Kept { id: i64, work: Work, at: Option<i64>, gone: bool, changed: i64 }
+struct Kept { id: i64, work: Work, at: Option<i64>, declined_at: Option<i64>, gone: bool, changed: i64 }
 
 /// The planner's day starts at 4:30, unless the settings file says otherwise.
 static DAY_START: AtomicI64 = AtomicI64::new(270);
@@ -153,6 +153,8 @@ fn card_text(name: &str, key: &str, types: &[String], status: &str, repo: Option
     s + "## Work\n"
 }
 fn share(items: &[&Work]) -> f64 {
+    // Declined work doesn't count either way: it's neither progress nor something still owed.
+    let items: Vec<&&Work> = items.iter().filter(|w| w.declined.is_none()).collect();
     let done: f64 = items.iter().map(|w| if w.done.is_some() { 1.0 } else {
         0.9 * w.steps.iter().filter(|s| s.1).count() as f64 / w.steps.len().max(1) as f64
     }).sum();
@@ -235,6 +237,10 @@ impl Store {
             if store.one::<i64>("SELECT count(*) FROM pragma_table_info('history') WHERE name = 'mins'", [])? == 0 {
                 store.db.execute_batch("ALTER TABLE history ADD COLUMN mins INTEGER; ALTER TABLE history ADD COLUMN agent INTEGER;").map_err(say)?;
             }
+            // Whether an item was declined instead of finished, and when.
+            if store.one::<i64>("SELECT count(*) FROM pragma_table_info('items') WHERE name = 'declined_at'", [])? == 0 {
+                store.db.execute_batch("ALTER TABLE items ADD COLUMN declined_at INTEGER;").map_err(say)?;
+            }
             store.weigh()
         })?;
         store.back_up(dir)?;
@@ -293,14 +299,15 @@ impl Store {
 
     /// Every item a project ever had, in card order.
     fn kept(&self, project: i64) -> Res<Vec<Kept>> {
-        let mut q = self.db.prepare_cached("SELECT id, n, text, detail, mins, agent, due, done_at, gone, changed_at FROM items WHERE project = ? ORDER BY rank, n").map_err(say)?;
+        let mut q = self.db.prepare_cached("SELECT id, n, text, detail, mins, agent, due, done_at, gone, changed_at, declined_at FROM items WHERE project = ? ORDER BY rank, n").map_err(say)?;
         let mut out = q.query_map([project], |r| {
             let at: Option<i64> = r.get(7)?;
+            let dat: Option<i64> = r.get(10)?;
             Ok(Kept {
-                id: r.get(0)?, at, gone: r.get::<_, Option<String>>(8)?.is_some(), changed: r.get(9)?,
+                id: r.get(0)?, at, declined_at: dat, gone: r.get::<_, Option<String>>(8)?.is_some(), changed: r.get(9)?,
                 work: Work {
                     n: r.get(1)?, text: r.get(2)?, detail: r.get::<_, String>(3)?.lines().map(String::from).collect(), mins: r.get(4)?,
-                    agent: r.get(5)?, due: r.get::<_, Option<String>>(6)?.and_then(|d| d.parse().ok()), done: at.map(date), steps: vec![],
+                    agent: r.get(5)?, due: r.get::<_, Option<String>>(6)?.and_then(|d| d.parse().ok()), done: at.map(date), declined: dat.map(date), steps: vec![],
                 },
             })
         }).and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>).map_err(say)?;
@@ -313,19 +320,21 @@ impl Store {
 
     /// Write one item, keeping the times of what was already done. Says whether anything was different.
     fn put(&self, who: &str, project: i64, was: Option<&Kept>, w: &Work, at: i64, rank: usize) -> Res<bool> {
-        let done_at = match (w.done, was.and_then(|k| k.at)) {
+        let keep = |d: Option<NaiveDate>, t: Option<i64>| match (d, t) {
             (None, _) => None,
             (Some(d), Some(t)) if date(t) == d => Some(t),
             (Some(d), _) if date(at) == d => Some(at),
             // All we know is the day.
             (Some(d), _) => d.and_hms_opt(12, 0, 0).and_then(|t| Local.from_local_datetime(&t).earliest()).map(|t| t.timestamp()),
         };
+        let done_at = keep(w.done, was.and_then(|k| k.at));
+        let declined_at = keep(w.declined, was.and_then(|k| k.declined_at));
         let same = was.is_some_and(|k| !k.gone && k.work == *w);
         let detail = w.detail.join("\n");
-        self.run("INSERT INTO items (project, n, text, detail, mins, agent, due, done_at, rank, changed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-            ON CONFLICT (project, n) DO UPDATE SET text = ?3, detail = ?4, mins = ?5, agent = ?6, due = ?7, done_at = ?8, rank = ?9, gone = NULL,
+        self.run("INSERT INTO items (project, n, text, detail, mins, agent, due, done_at, rank, changed_at, declined_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?12)
+            ON CONFLICT (project, n) DO UPDATE SET text = ?3, detail = ?4, mins = ?5, agent = ?6, due = ?7, done_at = ?8, rank = ?9, gone = NULL, declined_at = ?12,
             changed_at = CASE WHEN ?11 THEN changed_at ELSE ?10 END",
-            params![project, w.n, w.text, detail, w.mins, w.agent, w.due.map(|d| d.to_string()), done_at, rank as i64, at * 1000, same])?;
+            params![project, w.n, w.text, detail, w.mins, w.agent, w.due.map(|d| d.to_string()), done_at, rank as i64, at * 1000, same, declined_at])?;
         if same { return Ok(false) }
         let id: i64 = self.one("SELECT id FROM items WHERE project = ? AND n = ?", params![project, w.n])?;
         if was.is_none_or(|k| k.work.steps != w.steps) {
@@ -345,7 +354,14 @@ impl Store {
                 if o.text != w.text { self.log(who, project, Some(w.n), "reworded", Some(&o.text), Some(&w.text))? }
                 match (o.done, w.done) {
                     (None, Some(_)) => { self.log(who, project, Some(w.n), "finished", None, Some(&w.text))?; self.weigh()? }
-                    (Some(_), None) => self.log(who, project, Some(w.n), "reopened", None, Some(&w.text))?,
+                    // Declining a finished item already logged "declined"; don't also say "reopened".
+                    (Some(_), None) if w.declined.is_none() => self.log(who, project, Some(w.n), "reopened", None, Some(&w.text))?,
+                    _ => {}
+                }
+                match (o.declined, w.declined) {
+                    (None, Some(_)) => self.log(who, project, Some(w.n), "declined", None, Some(&w.text))?,
+                    // Finishing a declined item already logged "finished"; don't also say "reopened".
+                    (Some(_), None) if w.done.is_none() => self.log(who, project, Some(w.n), "reopened", None, Some(&w.text))?,
                     _ => {}
                 }
                 let has = |l: &[(String, bool)], t: &str| l.iter().find(|s| s.0 == t).map(|s| s.1);
@@ -492,7 +508,8 @@ impl Store {
         let mut changed = fresh;
 
         // Items finished a while ago leave the card. The database keeps them.
-        self.run("UPDATE items SET gone = 'old' WHERE project = ? AND gone IS NULL AND done_at < ?", params![row.id, Local::now().timestamp() - KEEP_DAYS * 86400])?;
+        self.run("UPDATE items SET gone = 'old' WHERE project = ? AND gone IS NULL AND (done_at < ?2 OR declined_at < ?2)",
+            params![row.id, Local::now().timestamp() - KEEP_DAYS * 86400])?;
         let kept = self.kept(row.id)?;
         let in_base = |n: u32| base.as_ref().and_then(|b| b.items().find(|w| w.n == n));
 
@@ -555,13 +572,13 @@ impl Store {
             last_item: last, ..f.clone()
         };
         for (what, text) in lost { self.log("both", row.id, None, &format!("{what} set aside"), Some(&text), None)? }
-        // A card with open work isn't done, whichever of the two came first.
-        if head.status == "done" && let Some(w) = items.iter().find(|w| w.done.is_none()) {
+        // A card with open work isn't done, whichever of the two came first. Declined work doesn't hold it back.
+        if head.status == "done" && let Some(w) = items.iter().find(|w| w.done.is_none() && w.declined.is_none()) {
             head.status = b.map(|b| b.status.clone()).filter(|s| s != "done").unwrap_or("active".into());
             said.push(format!("{} stays open: “{}” isn't done", f.name, w.text));
         }
         // `next` follows the top item, unless whoever wrote the card set it themselves.
-        let top = |i: &[Work]| i.iter().find(|w| w.done.is_none()).map(|w| w.text.clone());
+        let top = |i: &[Work]| i.iter().find(|w| w.done.is_none() && w.declined.is_none()).map(|w| w.text.clone());
         if let Some(b) = &base && !f.next.is_empty() && f.next == b.head.next {
             let (was, now) = (top(&b.items().cloned().collect::<Vec<_>>()), top(&items));
             if let Some(now) = now && Some(&now) != was.as_ref() {
@@ -640,8 +657,9 @@ impl Store {
         let (rank, was) = kept.iter().enumerate().find(|(_, k)| k.work.n == n).ok_or_else(|| format!("there's no #{key}-{n}"))?;
         let mut w = was.work.clone();
         f(&mut w)?;
-        let back = (was.work.done.is_some() && w.done.is_none()) || was.work.steps.iter().any(|s| s.1 && w.steps.contains(&(s.0.clone(), false)));
-        if self.put(&self.who, p.id, Some(was), &w, Local::now().timestamp(), rank)? { self.touch(&p, w.done.is_none(), back)? }
+        let back = (was.work.done.is_some() && w.done.is_none()) || (was.work.declined.is_some() && w.declined.is_none())
+            || was.work.steps.iter().any(|s| s.1 && w.steps.contains(&(s.0.clone(), false)));
+        if self.put(&self.who, p.id, Some(was), &w, Local::now().timestamp(), rank)? { self.touch(&p, w.done.is_none() && w.declined.is_none(), back)? }
         Ok(())
     }
     /// A project changed. Open work on a closed card opens it again.
@@ -675,14 +693,18 @@ impl Store {
                     return Err(format!("#{r} just got a new step: “{}”.", s.0));
                 }
                 w.done.get_or_insert(today);
+                w.declined = None;
                 w.steps.iter_mut().for_each(|s| s.1 = true);
                 Ok(())
             })?,
             Change::Reopened(r, open) => self.item(r, |w| {
                 w.done = None;
+                w.declined = None;
                 w.steps.iter_mut().filter(|s| open.contains(&s.0)).for_each(|s| s.1 = false);
                 Ok(())
             })?,
+            // Declining leaves the steps as they are: it isn't finishing.
+            Change::Declined(r) => self.item(r, |w| { w.declined.get_or_insert(today); w.done = None; Ok(()) })?,
             Change::Reworded(r, text) => self.item(r, |w| { w.text = one_line(text); Ok(()) })?,
             Change::Sized(r, mins) => self.item(r, |w| { w.mins = Some(*mins); Ok(()) })?,
             Change::StepAdded(r, text) => self.item(r, |w| {
@@ -734,7 +756,7 @@ impl Store {
                 let to = word(to);
                 if !["active", "blocked", "parked", "stalled", "idea", "done"].contains(&to) { return Err(format!("“{to}” isn't a status")) }
                 if to == "done" {
-                    let open: Vec<Work> = self.kept(p.id)?.into_iter().filter(|k| !k.gone && k.work.done.is_none()).map(|k| k.work).collect();
+                    let open: Vec<Work> = self.kept(p.id)?.into_iter().filter(|k| !k.gone && k.work.done.is_none() && k.work.declined.is_none()).map(|k| k.work).collect();
                     if let Some(w) = open.first() {
                         let rest = match open.len() { 1 => " is open".into(), n => format!(" and {} more are open", n - 1) };
                         return Err(format!("{} can't close yet: “{}”{rest}.", p.name, w.text));
@@ -848,12 +870,13 @@ impl Store {
             for k in self.kept(*id)?.into_iter().filter(|k| !k.gone) {
                 let done = k.at.map(ago);
                 let w = k.work;
+                let declined = w.declined.is_some();
                 // The last session on it is worth picking up before it's gone, so that counts as a date too.
                 let fades = ending.iter().find(|e| e.0 == about.key && e.1 == w.n).map(|e| e.2);
-                let left = if done.is_some() { None } else { w.due.map(|d| (d - today).num_days()).into_iter().chain(fades).min() };
+                let left = if done.is_some() || declined { None } else { w.due.map(|d| (d - today).num_days()).into_iter().chain(fades).min() };
                 items.push(data::Item {
                     project, n: w.n, text: w.text, detail: w.detail, done_name: None, mins: w.mins.unwrap_or(0), yours: !w.agent,
-                    quick: w.agent || w.mins.is_some_and(|m| m <= crate::QUICK), done,
+                    quick: w.agent || w.mins.is_some_and(|m| m <= crate::QUICK), done, declined,
                     steps: w.steps.into_iter().map(|(text, d)| data::Step { text, done: d.then_some(done.unwrap_or(-60.0)) }).collect(), left,
                 });
             }
@@ -1057,6 +1080,27 @@ mod tests {
         p.edit("\n\n## Links", "\n- [ ] Even later\n\n## Links");
         you.sync().unwrap();
         assert!(p.read().contains("status: active") && p.read().contains("#radio-5 Even later"));
+    }
+
+    #[test]
+    fn declined_work_does_not_count_as_finished_but_still_lets_a_card_close() {
+        let p = Place::new();
+        let s = p.open("you");
+        s.change(&Change::Declined("radio-1".into())).unwrap();
+        assert!(p.read().contains("- [-] #radio-1 Sign in (3h, declined "), "{}", p.read());
+        assert!(s.history("radio-1").unwrap().last().unwrap().contains("declined"));
+        // It's neither open nor finished: the step underneath is left exactly as it was.
+        assert!(p.read().contains("  - [ ] Warn first"));
+        // A card can close once what's left is done or declined.
+        let close = Change::Status("radio".into(), "done".into());
+        assert!(s.change(&close).unwrap_err().contains("Index errors"));
+        s.change(&done("radio-2")).unwrap();
+        s.change(&close).unwrap();
+        assert!(p.read().contains("status: done"));
+        // Reopening takes it back, mutually exclusive with done.
+        s.change(&Change::Reopened("radio-1".into(), vec![])).unwrap();
+        assert!(p.read().contains("- [ ] #radio-1 Sign in (3h)"));
+        assert!(s.history("radio-1").unwrap().last().unwrap().contains("reopened"));
     }
 
     #[test]
