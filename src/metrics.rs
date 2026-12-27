@@ -70,6 +70,7 @@ fn work(page: &mut Page, db: &Connection) -> rusqlite::Result<()> {
 
 /// The whole page. Trouble with the database shows as `glories_up 0`; everything else is still there.
 pub fn read(dir: &Path) -> String {
+    crate::store::set_day_start(crate::store::day_start_from(dir));
     trouble::keep_in(dir);
     let file = dir.join("glories.db");
     let mut page = Page(String::new());

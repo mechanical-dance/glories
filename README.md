@@ -26,7 +26,7 @@ It needs macOS, a recent Rust and a terminal with true color. The small eye that
 - **Cards** are projects, the most active first. The line along the top of a card fills in as you finish things. Adding work never shortens it.
 - **Little glories** are things that take 15 minutes or less, or that an agent could do for you. Awake and napping projects take turns here.
 - **Notes** are for everything else. `@` mentions a project or a person, `#` an item.
-- **Exaltations** are what you finished today. The day rolls over at 4:30 in the morning.
+- **Exaltations** are what you finished today. The day rolls over at 4:30 in the morning, unless the profile's `settings` file says `day starts: H:MM` (24-hour clock).
 - **The week** shows your calendar and a few ideas.
 
 Press `g` when you can't decide:
@@ -112,6 +112,7 @@ Weather and daily text are lines in `~/.local/share/glories/home/settings`. With
 | People for `@` | run `contacts/build.sh`, open glories and allow it once | nothing; only names are read, and only glories can read them |
 | Calendar | run `calendar/build.sh`, open glories and allow it once | nothing; only glories can read it |
 | Metrics | `glories metrics on`, off again with `glories metrics off` | nothing; it only answers this Mac |
+| Day start | `day starts: 6:00` in the `settings` file (H:MM or HH:MM, 0:00 to 23:59; default 4:30) | nothing |
 | Back to work | a `repo:` line on a card, see [FORMAT.md](FORMAT.md); needs [Zellij](https://zellij.dev) | nothing |
 
 With daily text, a local model writes the hellos, one thing not to forget and a few ideas for the week. Lines that sound like a coach are thrown away.

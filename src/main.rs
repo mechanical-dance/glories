@@ -579,7 +579,7 @@ impl App {
     }
     /// How long ago the planner's day began, in seconds.
     fn since_dawn() -> f32 {
-        let t = Local::now() - Days::minutes(270);
+        let t = Local::now() - Days::minutes(crate::store::day_start());
         t.num_seconds_from_midnight() as f32
     }
     fn today(&self, at: f32) -> bool { at >= self.now - Self::since_dawn() }
@@ -1639,7 +1639,7 @@ impl App {
             let y = h - week_h - 1;
             let col = (left - 6) / 7;
             for (d, (events, idea)) in self.week.iter().enumerate() {
-                let day = clock - Days::minutes(270) + Days::days(d as i64);
+                let day = clock - Days::minutes(crate::store::day_start()) + Days::days(d as i64);
                 let x = 3 + d as i32 * col;
                 let room = (col - 1).max(1) as usize;
                 cv.put(x, y, &format!("{} {}", day.format("%a"), day.day()), if d == 0 { text } else { faint }, d == 0, false);
@@ -2014,6 +2014,7 @@ fn main() -> std::io::Result<()> {
     let rest = &args[named.is_some() as usize..];
     let fail = |e: String| -> ! { eprintln!("glories: {e}"); std::process::exit(2) };
     if let Err(e) = source::welcome(name) { fail(format!("couldn't make a place for your cards: {e}")) }
+    if let Some((dir, _)) = source::places(name) { crate::store::set_day_start(crate::store::day_start_from(&dir)) }
     if !rest.is_empty() {
         match command::run(name, rest) { Ok(out) => { println!("{out}"); return Ok(()) } Err(e) => fail(e) }
     }

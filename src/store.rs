@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Res<T> = Result<T, String>;
@@ -75,8 +76,26 @@ pub struct Store {
 struct Row { id: i64, key: String, name: String, status: String, now: String, about: String, types: String, worked: Option<String>, last_item: u32, changed: i64, file: String, base: Option<String> }
 struct Kept { id: i64, work: Work, at: Option<i64>, gone: bool, changed: i64 }
 
-/// The planner's day starts at 4:30.
-pub fn day_of(t: DateTime<Local>) -> NaiveDate { (t - TimeDelta::minutes(270)).date_naive() }
+/// The planner's day starts at 4:30, unless the settings file says otherwise.
+static DAY_START: AtomicI64 = AtomicI64::new(270);
+pub fn day_start() -> i64 { DAY_START.load(Ordering::Relaxed) }
+pub fn set_day_start(min: i64) { DAY_START.store(min, Ordering::Relaxed) }
+/// `H:MM` or `HH:MM` on a 24-hour clock, 0:00 to 23:59.
+pub fn parse_day_start(s: &str) -> Option<i64> {
+    let (h, m) = s.trim().split_once(':')?;
+    if h.is_empty() || h.len() > 2 || !h.chars().all(|c| c.is_ascii_digit()) || m.len() != 2 || !m.chars().all(|c| c.is_ascii_digit()) { return None }
+    let (h, m) = (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?);
+    (h < 24 && m < 60).then(|| h * 60 + m)
+}
+/// The `day starts:` line of the profile's settings, or 4:30.
+pub fn day_start_from(dir: &Path) -> i64 {
+    std::fs::read_to_string(dir.join("settings")).ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("day starts:")).map(|l| l.trim().to_string()))
+        .and_then(|l| parse_day_start(&l))
+        .unwrap_or(270)
+}
+pub fn day_of_at(t: DateTime<Local>, start: i64) -> NaiveDate { (t - TimeDelta::minutes(start)).date_naive() }
+pub fn day_of(t: DateTime<Local>) -> NaiveDate { day_of_at(t, day_start()) }
 fn ms(t: SystemTime) -> i64 { t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) }
 fn date(at: i64) -> NaiveDate { Local.timestamp_opt(at, 0).single().map_or(NaiveDate::MIN, |t| t.date_naive()) }
 fn stamp(path: &Path) -> Option<(String, SystemTime)> {
@@ -1117,6 +1136,42 @@ mod tests {
         assert_eq!(copy.query_row("SELECT count(*) FROM items WHERE done_at IS NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
         assert_eq!(fs::read_dir(&backups).unwrap().count(), 14);
         assert!(backups.join("glories-2026-01-20.db").exists() && !backups.join("glories-2026-01-02.db").exists());
+    }
+
+    #[test]
+    fn day_start_parsing() {
+        assert_eq!(parse_day_start("4:30"), Some(270));
+        assert_eq!(parse_day_start("6:00"), Some(360));
+        assert_eq!(parse_day_start("0:00"), Some(0));
+        assert_eq!(parse_day_start("23:59"), Some(1439));
+        assert_eq!(parse_day_start("25:00"), None);
+        assert_eq!(parse_day_start("4:75"), None);
+        assert_eq!(parse_day_start("soon"), None);
+        assert_eq!(parse_day_start(""), None);
+        assert_eq!(parse_day_start("4:3"), None);
+    }
+
+    #[test]
+    fn day_start_from_settings() {
+        let p = std::env::temp_dir().join(format!("glories-daystart-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&p).unwrap();
+        assert_eq!(day_start_from(&p), 270);
+        fs::write(p.join("settings"), "links: /tmp\nday starts: 6:00\n").unwrap();
+        assert_eq!(day_start_from(&p), 360);
+        fs::write(p.join("settings"), "day starts: 25:00\n").unwrap();
+        assert_eq!(day_start_from(&p), 270);
+        fs::remove_dir_all(&p).ok();
+    }
+
+    #[test]
+    fn day_arithmetic_around_custom_start() {
+        let at = |h: u32, m: u32| Local.with_ymd_and_hms(2026, 3, 10, h, m, 0).unwrap();
+        let day = |s: &str| s.parse::<NaiveDate>().unwrap();
+        // Just before and just after a 6:00 start.
+        assert_eq!(day_of_at(at(5, 59), 360), day("2026-03-09"));
+        assert_eq!(day_of_at(at(6, 0), 360), day("2026-03-10"));
+        assert_eq!(day_of_at(at(0, 0), 0), day("2026-03-10"));
+        assert_eq!(day_of_at(at(23, 59), 0), day("2026-03-10"));
     }
 
     #[test]

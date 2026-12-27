@@ -72,6 +72,7 @@ Notes, people, what you put away for today, and how far each top line got. None 
 Read in the background and kept in memory only: never in the database, a card, or anything a command prints.
 
 - **Calendar:** every 5 minutes, glories runs `calendar/week week YYYY-MM-DD` and reads seven days of lines from it: date, time (empty for all day) and title, with tabs between. It reads the Mac's calendar and answers only when glories itself started it, so agents can't read events through it. Build it with `calendar/build.sh`; macOS asks once, and again after a rebuild. A program of your own at `~/.local/bin/agenda` that prints the same goes first. Without either, the week only shows ideas.
+- **Day start:** the `day starts:` line in the profile's `settings` file sets when the day rolls over, `H:MM` or `HH:MM` on a 24-hour clock, 0:00 to 23:59. Without it, 4:30.
 - **Weather:** Open-Meteo, every 20 minutes, with coordinates rounded to 0.1 degree. The place is the `weather:` line in the profile's `settings` file; without it there is no weather and no request.
 
 ## Agent sessions
