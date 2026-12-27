@@ -396,6 +396,18 @@ impl Store {
         Ok(())
     }
 
+    /// Say when a mission really began. It isn't in the history, because that would count as work on it today.
+    pub fn since(&self, key: &str, day: &str) -> Res<String> {
+        let day = NaiveDate::parse_from_str(day, "%Y-%m-%d").map_err(|_| format!("“{day}” isn't a date like 2026-09-14"))?;
+        if day > day_of(Local::now()) { return Err(format!("{day} is still to come")) }
+        self.whole(|| {
+            let id = self.project(key)?.id;
+            let old = self.one::<Option<String>>("SELECT created FROM projects WHERE id = ?", [id])?;
+            self.run("UPDATE projects SET created = ? WHERE id = ?", params![day.to_string(), id])?;
+            Ok(format!("{key} is from {day}{}", old.map_or(String::new(), |o| format!(", it was {o}"))))
+        })
+    }
+
     // ── Cards ──────────────────────────────────────────────────────────────
 
     /// Bring every card and the database in step. Says whether anything here changed.
@@ -1300,6 +1312,20 @@ mod tests {
         Connection::open(p.0.join("glories.db")).unwrap().execute_batch("ALTER TABLE projects DROP COLUMN created").unwrap();
         let today = day_of(Local::now()).to_string();
         assert_eq!(p.open("you").load().projects[0].created.as_deref(), Some(today.as_str()));
+    }
+
+    #[test]
+    fn a_mission_can_be_older_than_its_card() {
+        let p = Place::new();
+        let s = p.open("you");
+        let moved = s.load().projects[0].moved.clone();
+        assert!(s.since("radio", "2026-01-05").unwrap().starts_with("radio is from 2026-01-05, it was "));
+        let now = s.load();
+        assert_eq!((now.projects[0].created.as_deref(), &now.projects[0].moved), (Some("2026-01-05"), &moved));
+        for bad in ["soon", "2026-13-01", "9999-01-01"] { assert!(s.since("radio", bad).is_err(), "{bad}") }
+        assert!(s.since("nope", "2026-01-05").is_err());
+        drop(s);
+        assert_eq!(p.open("you").load().projects[0].created.as_deref(), Some("2026-01-05"));
     }
 
     fn keys(name: &str) -> String { key_for(name).unwrap_or_default() }

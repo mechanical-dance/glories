@@ -20,6 +20,7 @@ const HELP: &str = "glories [PROFILE] COMMAND
   remove ITEM               take it off the card; restore ITEM brings it back
   now PROJECT TEXT…         the sentence on the card
   status PROJECT WORD       active, blocked, parked, idea or done
+  since MISSION 2026-09-14  the day it really began, if that was before it had a card
   on ITEM                   this agent session works on it now; off ITEM takes that back. on PROJECT is for
                             work that isn't an item
   title                     what this session should be called
@@ -47,7 +48,7 @@ fn named(s: Option<&&str>) -> Result<(String, String), String> {
 pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     if matches!(a[0], "help" | "--help" | "-h") { return Ok(HELP.into()) }
-    let known = ["show", "add", "new", "done", "reopen", "edit", "size", "step", "remove", "restore", "now", "status", "history", "sync", "on", "off", "title", "links", "metrics"];
+    let known = ["show", "add", "new", "done", "reopen", "edit", "size", "step", "remove", "restore", "now", "status", "since", "history", "sync", "on", "off", "title", "links", "metrics"];
     if !known.contains(&a[0]) { return Err(format!("no command or profile called {}. Try glories help.", a[0])) }
     let (dir, cards) = places(profile).ok_or_else(|| format!("{profile} is only a sample, with nothing to change. Try glories {}.", a[0]))?;
     let who = std::env::var("GLORIES_WHO").ok().filter(|w| !w.is_empty()).or_else(|| session().map(|(a, i)| format!("{a}:{}", i.chars().take(8).collect::<String>()))).unwrap_or("command".into());
@@ -125,6 +126,7 @@ pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
         ["restore", r] => after(Change::Restored(r.into()), owner(r)),
         ["now", key, ref text @ ..] if !text.is_empty() => after(Change::Now(key.into(), text.join(" ")), key.into()),
         ["status", key, to] => after(Change::Status(key.into(), to.into()), key.into()),
+        ["since", key, day] => store.since(key, day),
         ["history"] => Ok(store.history("")?.join("\n")),
         ["history", what] => Ok(store.history(what)?.join("\n")),
         ["sync"] => Ok("in step".into()),

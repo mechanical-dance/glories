@@ -99,6 +99,7 @@ glories new step radio-2 "Check the spring"
 glories add radio "Order a knob" 5m
 glories done radio-2
 glories now radio "The dial is sketched; the knob is on its way."
+glories since radio 2026-09-14        # the day it really began, if that was before it had a card
 glories history radio                 # what changed, when and by whom
 ```
 
