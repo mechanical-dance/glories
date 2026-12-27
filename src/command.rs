@@ -1,36 +1,36 @@
 //! `glories [PROFILE] show|add|done|…`: the same changes as in the app, for agents and scripts.
 
-use crate::card::minutes;
+use crate::mission::minutes;
 use crate::source::{places, Change};
 use crate::store::Store;
 
 const HELP: &str = "glories [PROFILE] COMMAND
 
-  show [PROJECT]            projects, or one project's work
-  add PROJECT TEXT…         new item; a last word like 10m or 2h is its size, and --agent marks it for an agent
-  new mission NAME          a new mission, with its own card. --key sets its key (else from the name), --type (repeatable),
+  show [MISSION]            missions, or one mission's glories
+  add MISSION TEXT…         a new glory; a last word like 10m or 2h is its size, and --agent marks it for an agent
+  new mission NAME          a new mission, with its own file. --key sets its key (else from the name), --type (repeatable),
                             --status, --repo and --about are optional
   new glory MISSION TEXT…   a new glory under a mission; the same as add
-  new step ITEM TEXT…       a new step under a glory; the same as step
-  done ITEM [STEP]          finish an item and its steps, or only one step by its place (1, 2, …)
-  reopen ITEM [STEP]        take that back
-  edit ITEM TEXT…           reword an item
-  size ITEM 10m             change its size
-  step ITEM TEXT…           add a step
-  remove ITEM               take it off the card; restore ITEM brings it back
-  now PROJECT TEXT…         the sentence on the card
-  status PROJECT WORD       active, blocked, parked, idea or done
-  since MISSION 2026-09-14  the day it really began, if that was before it had a card
-  on ITEM                   this agent session works on it now; off ITEM takes that back. on PROJECT is for
-                            work that isn't an item
+  new step GLORY TEXT…       a new step under a glory; the same as step
+  done GLORY [STEP]          finish a glory and its steps, or only one step by its place (1, 2, …)
+  reopen GLORY [STEP]        take that back
+  edit GLORY TEXT…           reword a glory
+  size GLORY 10m             change its size
+  step GLORY TEXT…           add a step
+  remove GLORY               take it off the mission; restore GLORY brings it back
+  now MISSION TEXT…         the sentence on the mission
+  status MISSION WORD       active, blocked, parked, idea or done
+  since MISSION 2026-09-14  the day it really began, if that was before it had a file
+  on GLORY                   this agent session works on it now; off GLORY takes that back. on MISSION is for
+                            work that isn't a glory
   title                     what this session should be called
-  links                     what this session is on, the latest first, and whether each item is open or done
-  history [PROJECT|ITEM]    what changed, when and by whom
-  sync                      bring cards and database in step
+  links                     what this session is on, the latest first, and whether each glory is open or done
+  history [MISSION|GLORY]    what changed, when and by whom
+  sync                      bring mission files and database in step
   metrics                   numbers for Prometheus or VictoriaMetrics. metrics on serves them at 127.0.0.1:9104 from
                             now on, also after a restart; on PORT somewhere else; off stops it
 
-Items look like radio-1. Set GLORIES_WHO to sign your changes. Claude Code and omp sessions are recognized;
+Glories look like radio-1. Set GLORIES_WHO to sign your changes. Claude Code and omp sessions are recognized;
 on, off, title and links also take one as claude:ID or omp:ID.";
 
 /// The agent session this runs in, if any.
@@ -53,9 +53,9 @@ pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
     let (dir, cards) = places(profile).ok_or_else(|| format!("{profile} is only a sample, with nothing to change. Try glories {}.", a[0]))?;
     let who = std::env::var("GLORIES_WHO").ok().filter(|w| !w.is_empty()).or_else(|| session().map(|(a, i)| format!("{a}:{}", i.chars().take(8).collect::<String>()))).unwrap_or("command".into());
     let store = Store::open(&dir, &cards, &who)?;
-    // A card that was saved a moment ago counts too.
+    // A mission file that was saved a moment ago counts too.
     store.settle()?;
-    // The project of an item, to show how it stands afterwards.
+    // The mission of a glory, to show how it stands afterwards.
     let owner = |r: &str| r.trim_start_matches('#').rsplit_once('-').map_or(String::new(), |r| r.0.to_string());
     let after = |c: Change, key: String| -> Result<String, String> {
         let n = store.change(&c)?;
@@ -69,13 +69,13 @@ pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
     };
     // Whoever finishes something worked on it.
     let mine = |r: &str| -> Result<(), String> { if let Some((agent, id)) = session() { store.link(r, &agent, &id, true)? } Ok(()) };
-    // Adding an item, shared by add and new glory.
+    // Adding a glory, shared by add and new glory.
     let added = |key: &str, text: &[&str]| -> Result<String, String> {
         let agent = text.contains(&"--agent");
         let mut words: Vec<&str> = text.iter().copied().filter(|w| *w != "--agent").flat_map(str::split_whitespace).collect();
         let mins = words.last().and_then(|w| minutes(w)).filter(|_| words.len() > 1);
         if mins.is_some() { words.pop(); }
-        after(Change::Added { project: key.into(), text: words.join(" "), mins, agent }, key.into())
+        after(Change::Added { mission: key.into(), text: words.join(" "), mins, agent }, key.into())
     };
     let out = match a[..] {
         ["on" | "off", what, ref who @ ..] if who.len() < 2 => {

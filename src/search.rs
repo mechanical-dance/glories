@@ -1,4 +1,4 @@
-//! `/`: find any card, item or step by a few letters, and go there.
+//! `/`: find any mission, glory or step by a few letters, and go there.
 
 use super::*;
 
@@ -27,25 +27,25 @@ fn fit(q: &str, text: &str) -> Option<usize> {
 fn fits(words: &[&str], text: &str) -> Option<usize> { words.iter().map(|q| fit(q, text)).sum() }
 
 impl App {
-    /// What the typed words find, nearest first: cards, then open work, then what's finished. With nothing typed, the cards.
+    /// What the typed words find, nearest first: missions, then open work, then what's finished. With nothing typed, the missions.
     pub fn hits(&self, typed: &str) -> Vec<Target> {
         let typed = typed.to_lowercase();
         // `@` and `#` are how you'd write it in a note; they're not needed here.
         let words: Vec<&str> = typed.split_whitespace().map(|w| w.trim_start_matches(['@', '#'])).filter(|w| !w.is_empty()).collect();
-        let live = |p: usize| self.projects[p].status != DONE;
+        let live = |p: usize| self.missions[p].status != DONE;
         let away = |p: usize| !self.deck.contains(&p);
         let mut hits: Vec<((usize, bool, usize), Target)> = vec![];
-        for (n, p) in self.projects.iter().enumerate().filter(|p| live(p.0)) {
+        for (n, p) in self.missions.iter().enumerate().filter(|p| live(p.0)) {
             if let Some(far) = fits(&words, &format!("{} {}", p.key, p.name).to_lowercase()) { hits.push(((0, away(n), far), Now(n))) }
         }
-        for (i, it) in self.items.iter().enumerate().filter(|i| !words.is_empty() && live(i.1.project)) {
+        for (i, it) in self.glories.iter().enumerate().filter(|i| !words.is_empty() && live(i.1.mission)) {
             let id = self.id(i);
-            let around = format!("{id} {}", self.projects[it.project].name).to_lowercase();
+            let around = format!("{id} {}", self.missions[it.mission].name).to_lowercase();
             let own = format!("{around} {}", self.bare(&it.text).to_lowercase());
             let group = |done: bool| 1 + done as usize;
             if let Some(far) = fits(&words, &own) {
                 let exact = words == [id.as_str()];
-                hits.push(((if exact { 0 } else { group(it.done.is_some()) }, false, far), Item(i)));
+                hits.push(((if exact { 0 } else { group(it.done.is_some()) }, false, far), Glory(i)));
                 continue;
             }
             for (k, s) in it.steps.iter().enumerate() {
@@ -77,14 +77,14 @@ impl App {
         }
     }
 
-    /// Open the card something is on, with the cursor there, whatever was filtered out or put away.
+    /// Open the mission something is on, with the cursor there, whatever was filtered out or put away.
     fn go(&mut self, to: Target) {
-        let p = match to { Item(i) | Step(i, _) => self.items[i].project, Now(p) => p, _ => return };
+        let p = match to { Glory(i) | Step(i, _) => self.glories[i].mission, Now(p) => p, _ => return };
         self.let_go();
         if !self.deck.contains(&p) {
-            self.send(Change::Hidden(self.projects[p].key.clone(), false));
+            self.send(Change::Hidden(self.missions[p].key.clone(), false));
             self.undo.retain(|u| !matches!(u, Undo::Hidden(_, o) if *o == p));
-            self.return_card(p, self.at);
+            self.return_mission(p, self.at);
         }
         self.reveal(p);
         if let Some(at) = self.shown().iter().position(|&d| d == p) {
@@ -120,20 +120,20 @@ impl App {
         if !typed.trim().is_empty() { f.right(1, &hits.len().to_string(), faint) }
         let pick = s.pick.min(hits.len().saturating_sub(1));
         let from = (pick + 1).saturating_sub(rows);
-        let name = |t: &Target| match *t { Item(i) | Step(i, _) => self.id(i), Now(p) => self.projects[p].key.clone(), _ => String::new() };
+        let name = |t: &Target| match *t { Glory(i) | Step(i, _) => self.id(i), Now(p) => self.missions[p].key.clone(), _ => String::new() };
         // Names line up, as wide as the widest on show.
         let col = hits.iter().skip(from).take(rows).map(|t| name(t).width()).max().unwrap_or(0).min(inner / 2);
         for (n, hit) in hits.iter().enumerate().skip(from).take(rows) {
             let y = 3 + (n - from) as i32;
             let on = n == pick;
             let (p, what, done) = match *hit {
-                Now(p) => (p, self.projects[p].name.clone(), false),
-                Item(i) => (self.items[i].project, self.bare(&self.items[i].text), self.items[i].done.is_some()),
-                Step(i, k) => (self.items[i].project, self.bare(&self.items[i].steps[k].text), self.items[i].done.is_some() || self.items[i].steps[k].done.is_some()),
+                Now(p) => (p, self.missions[p].name.clone(), false),
+                Glory(i) => (self.glories[i].mission, self.bare(&self.glories[i].text), self.glories[i].done.is_some()),
+                Step(i, k) => (self.glories[i].mission, self.bare(&self.glories[i].steps[k].text), self.glories[i].done.is_some() || self.glories[i].steps[k].done.is_some()),
                 _ => continue,
             };
-            let mark = match *hit { Item(_) => self.mark(done.then_some(-9.0), false, on), Step(..) => self.mark(done.then_some(-9.0), true, on), _ => " " };
-            let a = accent(&self.projects[p]);
+            let mark = match *hit { Glory(_) => self.mark(done.then_some(-9.0), false, on), Step(..) => self.mark(done.then_some(-9.0), true, on), _ => " " };
+            let a = accent(&self.missions[p]);
             f.put(3, y, mark, if done { faint } else { a }, false);
             f.put(5, y, &cut(&name(hit), col), if done { faint } else { a }, false);
             let tail = if done { "done" } else { "" };

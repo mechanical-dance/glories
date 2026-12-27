@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const KINDS: [&str; 8] = ["database", "files", "card", "backup", "calendar", "words", "metrics", "crash"];
+pub const KINDS: [&str; 8] = ["database", "files", "mission", "backup", "calendar", "words", "metrics", "crash"];
 /// The file starts over at this size, and the one before it is kept.
 const FULL: u64 = 1 << 20;
 

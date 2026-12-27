@@ -1,10 +1,10 @@
-//! Reading and writing project cards, and merging two versions of one. No files and no database here.
+//! Reading and writing missions, and merging two versions of one. No files and no database here.
 
 use chrono::NaiveDate;
 
-/// A work item as it stands on a card.
+/// A glory as it stands on a mission.
 #[derive(Clone, Debug, PartialEq, Default)]
-pub struct Work {
+pub struct Glory {
     /// Its number, as in `#radio-1`. 0 until it has one.
     pub n: u32,
     pub text: String,
@@ -16,9 +16,9 @@ pub struct Work {
     pub steps: Vec<(String, bool)>,
 }
 
-/// What a card says about its project.
+/// What a mission says about its mission.
 #[derive(Clone, Debug, PartialEq, Default)]
-pub struct Head {
+pub struct MissionHead {
     pub key: String,
     pub name: String,
     pub types: Vec<String>,
@@ -27,26 +27,26 @@ pub struct Head {
     pub about: String,
     pub next: String,
     pub worked: Option<NaiveDate>,
-    pub last_item: u32,
+    pub last_glory: u32,
 }
 
 #[derive(Clone, Debug)]
 pub enum Part {
-    /// An item, its lines as written, and whether they need no tidying.
-    Item(Work, Vec<String>, bool),
+    /// An glory, its lines as written, and whether they need no tidying.
+    Glory(Glory, Vec<String>, bool),
     /// Anything else, kept exactly as it is.
     Other(String),
 }
 
 #[derive(Clone, Debug)]
-pub struct Card {
-    pub head: Head,
+pub struct Mission {
+    pub head: MissionHead,
     /// Everything up to and including `## Work`; the work; everything after it.
     before: Vec<String>,
     pub parts: Vec<Part>,
     after: Vec<String>,
     pub has_work: bool,
-    /// Lines that look like items but can't be read.
+    /// Lines that look like glories but can't be read.
     pub problems: Vec<String>,
     crlf: bool,
 }
@@ -97,8 +97,8 @@ fn size(m: u32) -> String {
     if m >= 60 && m % 60 == 0 { format!("{}h", m / 60) } else { format!("{m}m") }
 }
 
-/// Take the bracket off the end of an item, if everything in it is something we know.
-fn bracket(w: &mut Work, line: &str) -> Option<NaiveDate> {
+/// Take the bracket off the end of an glory, if everything in it is something we know.
+fn bracket(w: &mut Glory, line: &str) -> Option<NaiveDate> {
     let line = line.trim();
     w.text = line.into();
     let (text, inner) = line.strip_suffix(')').and_then(|l| l.rsplit_once('('))?;
@@ -123,9 +123,9 @@ fn checkbox(l: &str) -> Option<(bool, &str)> {
     match mark { " " | "" => Some((false, rest.trim())), "x" | "X" => Some((true, rest.trim())), _ => None }
 }
 
-impl Card {
-    /// `slug` stands in for a missing key; `today` is when an item without a date was finished.
-    pub fn parse(text: &str, slug: &str, today: NaiveDate) -> Result<Card, String> {
+impl Mission {
+    /// `slug` stands in for a missing key; `today` is when an glory without a date was finished.
+    pub fn parse(text: &str, slug: &str, today: NaiveDate) -> Result<Mission, String> {
         let crlf = text.contains("\r\n");
         let text = text.replace("\r\n", "\n");
         let lines: Vec<String> = text.split('\n').map(String::from).collect();
@@ -134,25 +134,25 @@ impl Card {
         let list = |s: String| s.trim_matches(['[', ']']).split(',').map(|t| t.trim().trim_matches('"').to_string()).filter(|t| !t.is_empty()).collect::<Vec<_>>();
         let first = |names: &[&str], last: &str| names.iter().map(|n| get(n)).find(|v| !v.is_empty()).unwrap_or(last.into());
         let key = first(&["key", "slug"], slug);
-        let mut head = Head {
+        let mut head = MissionHead {
             name: first(&["name", "title"], &key),
             types: list(first(&["types", "area"], "")),
             status: first(&["status"], "active"),
             // Only its own line: a cleared tagline must not come back as the next step.
             now: first(&["now"], ""),
             about: what(&lines).map(|(a, b)| one_line(&lines[a..b].join(" "))).unwrap_or_default(),
-            next: get("next"), worked: get("last_worked").parse().ok(), last_item: get("last_item").parse().unwrap_or(0), key,
+            next: get("next"), worked: get("last_worked").parse().ok(), last_glory: get("last_item").parse().unwrap_or(0), key,
         };
-        let mut card = Card { head: Head::default(), before: vec![], parts: vec![], after: vec![], has_work: false, problems: vec![], crlf };
+        let mut mission = Mission { head: MissionHead::default(), before: vec![], parts: vec![], after: vec![], has_work: false, problems: vec![], crlf };
         let Some(at) = lines.iter().position(|l| l.trim_end() == "## Work") else {
-            card.head = head;
-            card.before = lines;
-            return Ok(card);
+            mission.head = head;
+            mission.before = lines;
+            return Ok(mission);
         };
         let end = (at + 1..lines.len()).find(|&i| lines[i].starts_with("## ") || lines[i].starts_with("# ")).unwrap_or(lines.len());
-        card.has_work = true;
-        card.before = lines[..=at].to_vec();
-        card.after = lines[end..].to_vec();
+        mission.has_work = true;
+        mission.before = lines[..=at].to_vec();
+        mission.after = lines[end..].to_vec();
         let work = &lines[at + 1..end];
         let mut i = 0;
         while i < work.len() {
@@ -160,11 +160,11 @@ impl Card {
             i += 1;
             let Some((done, mut rest)) = checkbox(&work[from]) else {
                 // A checkbox we can't read, as opposed to ordinary text.
-                if work[from].starts_with("- [") || work[from].starts_with("* [") { card.problems.push(work[from].clone()) }
-                card.parts.push(Part::Other(work[from].clone()));
+                if work[from].starts_with("- [") || work[from].starts_with("* [") { mission.problems.push(work[from].clone()) }
+                mission.parts.push(Part::Other(work[from].clone()));
                 continue;
             };
-            let mut w = Work::default();
+            let mut w = Glory::default();
             let tag = rest.split(' ').next().unwrap_or("");
             let mut ours = true;
             if let Some((k, n)) = tag.strip_prefix('#').and_then(|t| t.rsplit_once('-')) && let Ok(n) = n.parse::<u32>() {
@@ -173,8 +173,8 @@ impl Card {
             }
             let when = bracket(&mut w, rest);
             if w.text.is_empty() || !ours {
-                card.problems.push(work[from].clone());
-                card.parts.push(Part::Other(work[from].clone()));
+                mission.problems.push(work[from].clone());
+                mission.parts.push(Part::Other(work[from].clone()));
                 continue;
             }
             // Its indented lines. A blank line only belongs to it if more of it follows.
@@ -192,20 +192,20 @@ impl Card {
                 w.done = when.or(Some(today));
                 for s in &mut w.steps { if !s.1 { s.1 = true; tidy = false } }
             }
-            card.parts.push(Part::Item(w, work[from..i].to_vec(), tidy));
+            mission.parts.push(Part::Glory(w, work[from..i].to_vec(), tidy));
         }
-        head.last_item = head.last_item.max(card.items().map(|w| w.n).max().unwrap_or(0));
-        card.head = head;
-        Ok(card)
+        head.last_glory = head.last_glory.max(mission.glories().map(|w| w.n).max().unwrap_or(0));
+        mission.head = head;
+        Ok(mission)
     }
 
-    pub fn items(&self) -> impl Iterator<Item = &Work> {
-        self.parts.iter().filter_map(|p| if let Part::Item(w, ..) = p { Some(w) } else { None })
+    pub fn glories(&self) -> impl Iterator<Item = &Glory> {
+        self.parts.iter().filter_map(|p| if let Part::Glory(w, ..) = p { Some(w) } else { None })
     }
 
-    /// The card with these items and texts. Lines that say the same as before stay exactly as they were.
-    /// Items must have their numbers, also the ones in `parts`.
-    pub fn render(&self, head: &Head, items: &[Work]) -> String {
+    /// The mission with these glories and texts. Lines that say the same as before stay exactly as they were.
+    /// Glories must have their numbers, also the ones in `parts`.
+    pub fn render(&self, head: &MissionHead, glories: &[Glory]) -> String {
         let mut before = self.before.clone();
         let mut after = self.after.clone();
         let was = &self.head;
@@ -227,17 +227,17 @@ impl Card {
         if head.status != was.status { set_field(&mut before, "status", &head.status) }
         if head.now != was.now { set_field(&mut before, "now", &head.now) }
         if head.next != was.next { set_field(&mut before, "next", &head.next) }
-        if head.last_item != field(&before, "last_item").and_then(|n| n.parse().ok()).unwrap_or(0) && (self.has_work || !items.is_empty()) {
-            set_field(&mut before, "last_item", &head.last_item.to_string());
+        if head.last_glory != field(&before, "last_item").and_then(|n| n.parse().ok()).unwrap_or(0) && (self.has_work || !glories.is_empty()) {
+            set_field(&mut before, "last_item", &head.last_glory.to_string());
         }
         let mut work: Vec<String> = vec![];
-        let mut left: Vec<&Work> = items.iter().collect();
-        // Where a new item goes: right after the last one.
+        let mut left: Vec<&Glory> = glories.iter().collect();
+        // Where a new glory goes: right after the last one.
         let mut end = 0;
         for p in &self.parts {
             match p {
                 Part::Other(l) => work.push(l.clone()),
-                Part::Item(w, raw, tidy) => {
+                Part::Glory(w, raw, tidy) => {
                     if let Some(k) = left.iter().position(|o| o.n == w.n) {
                         let now = left.remove(k);
                         if now == w && *tidy { work.extend(raw.iter().cloned()) } else { work.extend(now.lines(&head.key)) }
@@ -263,7 +263,7 @@ impl Card {
     }
 }
 
-impl Work {
+impl Glory {
     pub fn lines(&self, key: &str) -> Vec<String> {
         let mut tail: Vec<String> = vec![];
         if let Some(m) = self.mins { tail.push(size(m)) }
@@ -311,15 +311,15 @@ fn steps(base: &[(String, bool)], file: &[(String, bool)], db: &[(String, bool)]
     out
 }
 
-/// One item, from the version both sides last agreed on and what each has now. `None` is an item that's gone.
+/// One glory, from the version both sides last agreed on and what each has now. `None` is an glory that's gone.
 /// A change beats a removal, so finished work is never lost.
-pub fn merge(base: Option<&Work>, file: Option<&Work>, db: Option<&Work>, file_newer: bool, lost: &mut Vec<Lost>) -> Option<Work> {
+pub fn merge(base: Option<&Glory>, file: Option<&Glory>, db: Option<&Glory>, file_newer: bool, lost: &mut Vec<Lost>) -> Option<Glory> {
     let (f, d) = match (file, db) {
         (Some(f), Some(d)) => (f, d),
         (Some(one), None) | (None, Some(one)) => return if base == Some(one) { None } else { Some(one.clone()) },
         (None, None) => return None,
     };
-    let mut out = Work {
+    let mut out = Glory {
         n: f.n,
         text: pick("text", base.map(|b| &b.text), &f.text, &d.text, file_newer, lost),
         detail: pick("detail", base.map(|b| &b.detail), &f.detail, &d.detail, file_newer, lost),
@@ -330,8 +330,8 @@ pub fn merge(base: Option<&Work>, file: Option<&Work>, db: Option<&Work>, file_n
         steps: steps(base.map_or(&[], |b| &b.steps), &f.steps, &d.steps),
     };
     if out.done.is_some() {
-        // Work that arrived while the other side was finishing the item keeps it open.
-        let open = |w: &Work| w.done.is_none() && w.steps.iter().any(|(t, s)| !s && !base.is_some_and(|b| b.steps.iter().any(|o| o.0 == *t)));
+        // Glory that arrived while the other side was finishing the glory keeps it open.
+        let open = |w: &Glory| w.done.is_none() && w.steps.iter().any(|(t, s)| !s && !base.is_some_and(|b| b.steps.iter().any(|o| o.0 == *t)));
         if base.is_some_and(|b| b.done.is_none()) && (open(f) || open(d)) {
             out.done = None;
             lost.push(("done", "it got a new step while it was being finished".into()));
@@ -347,50 +347,50 @@ mod tests {
     use super::*;
 
     fn day() -> NaiveDate { "2026-12-25".parse().unwrap() }
-    const CARD: &str = "---\ntitle: Kitchen radio, the long name\nname: Radio\nslug: radio\nstatus: active\ntypes: [dev, music]\nnext: Sign in\n---\n## What\nA player.\nTwo lines.\n\nMore.\n\n## Work\nSome words first.\n- [ ] #radio-1 Sign in (3h)\n  What exists.\n  - [x] Save logins\n  - [ ]   Warn first\n- [ ] #radio-2 Index errors (agent, due 2026-12-30)\n\n- [x] #radio-3 Count (artists) (10m, done 2026-12-24)\n\n## Links\n- here\n";
+    const MISSION_TEXT: &str = "---\ntitle: Kitchen radio, the long name\nname: Radio\nslug: radio\nstatus: active\ntypes: [dev, music]\nnext: Sign in\n---\n## What\nA player.\nTwo lines.\n\nMore.\n\n## Work\nSome words first.\n- [ ] #radio-1 Sign in (3h)\n  What exists.\n  - [x] Save logins\n  - [ ]   Warn first\n- [ ] #radio-2 Index errors (agent, due 2026-12-30)\n\n- [x] #radio-3 Count (artists) (10m, done 2026-12-24)\n\n## Links\n- here\n";
 
-    fn parse(s: &str) -> Card { Card::parse(s, "radio", day()).unwrap() }
-    fn items(c: &Card) -> Vec<Work> { c.items().cloned().collect() }
+    fn parse(s: &str) -> Mission { Mission::parse(s, "radio", day()).unwrap() }
+    fn glories(c: &Mission) -> Vec<Glory> { c.glories().cloned().collect() }
 
     #[test]
-    fn reads_a_card_and_writes_it_back_untouched() {
-        let c = parse(CARD);
+    fn reads_a_mission_and_writes_it_back_untouched() {
+        let c = parse(MISSION_TEXT);
         assert_eq!((c.head.name.as_str(), c.head.now.as_str(), c.head.about.as_str()), ("Radio", "", "A player. Two lines."));
-        let mut w = items(&c);
+        let mut w = glories(&c);
         assert_eq!((w[0].mins, w[0].steps.len(), w[0].detail.len()), (Some(180), 2, 1));
         assert!(w[1].agent && w[1].due.is_some());
         assert_eq!((w[2].text.as_str(), w[2].done.unwrap().to_string().as_str()), ("Count (artists)", "2026-12-24"));
         let mut head = c.head.clone();
-        assert_eq!(c.head.last_item, 3);
+        assert_eq!(c.head.last_glory, 3);
         // Only the number to continue from is new.
-        assert_eq!(c.render(&head, &w), CARD.replace("next: Sign in\n", "next: Sign in\nlast_item: 3\n"));
+        assert_eq!(c.render(&head, &w), MISSION_TEXT.replace("next: Sign in\n", "next: Sign in\nlast_item: 3\n"));
         head.status = "parked".into();
         head.about = "A music player.".into();
         w[1].done = Some(day());
-        w.push(Work { n: 4, text: "New".into(), ..Work::default() });
+        w.push(Glory { n: 4, text: "New".into(), ..Glory::default() });
         let out = c.render(&head, &w);
         assert!(out.contains("status: parked\n") && out.contains("## What\nA music player.\n\nMore."));
         assert!(out.contains("- [x] #radio-2 Index errors (agent, due 2026-12-30, done 2026-12-25)\n"));
-        assert!(out.contains("  - [ ]   Warn first\n"), "untouched items keep their exact lines");
+        assert!(out.contains("  - [ ]   Warn first\n"), "untouched glories keep their exact lines");
         assert!(out.contains("done 2026-12-24)\n- [ ] #radio-4 New\n\n## Links"));
-        assert_eq!(items(&parse(&out)), w);
+        assert_eq!(glories(&parse(&out)), w);
     }
 
     #[test]
     fn windows_line_ends_survive() {
-        let s = CARD.replace("status: active\n", "status: active\nlast_item: 3\n").replace('\n', "\r\n");
+        let s = MISSION_TEXT.replace("status: active\n", "status: active\nlast_item: 3\n").replace('\n', "\r\n");
         let c = parse(&s);
-        assert_eq!(c.render(&c.head, &items(&c)), s);
+        assert_eq!(c.render(&c.head, &glories(&c)), s);
     }
 
     #[test]
     fn clearing_the_tagline_and_about_takes_their_lines_away() {
-        let c = parse(&CARD.replace("More.\n\n", "").replace("next: Sign in", "now: Sign in\nnext: Sign in"));
+        let c = parse(&MISSION_TEXT.replace("More.\n\n", "").replace("next: Sign in", "now: Sign in\nnext: Sign in"));
         assert_eq!(c.head.now, "Sign in");
         let mut head = c.head.clone();
         head.now = String::new();
         head.about = String::new();
-        let out = c.render(&head, &items(&c));
+        let out = c.render(&head, &glories(&c));
         assert!(out.contains("next: Sign in\nlast_item: 3\n---\n## Work\n") && !out.contains("now:") && !out.contains("## What"), "{out}");
         let p = parse(&out);
         assert_eq!((p.head.now.as_str(), p.head.about.as_str()), ("", ""));
@@ -398,23 +398,23 @@ mod tests {
         let mut h = p.head.clone();
         h.now = "Testing".into();
         h.about = "A player.".into();
-        let again = p.render(&h, &items(&p));
+        let again = p.render(&h, &glories(&p));
         assert!(again.contains("last_item: 3\nnow: Testing\n---\n## What\nA player.\n\n## Work\n"), "{again}");
         assert_eq!((parse(&again).head.now.as_str(), parse(&again).head.about.as_str()), ("Testing", "A player."));
     }
 
     #[test]
     fn unreadable_lines_are_kept_and_reported() {
-        let c = parse(&CARD.replace("- [ ] #radio-2 Index", "- [?] #radio-2 Index"));
-        assert_eq!((c.problems.len(), c.items().count()), (1, 2));
-        assert!(c.render(&c.head, &items(&c)).contains("- [?] #radio-2 Index errors"));
-        assert_eq!(parse(&CARD.replace("#radio-2", "#synth-2")).problems.len(), 1);
+        let c = parse(&MISSION_TEXT.replace("- [ ] #radio-2 Index", "- [?] #radio-2 Index"));
+        assert_eq!((c.problems.len(), c.glories().count()), (1, 2));
+        assert!(c.render(&c.head, &glories(&c)).contains("- [?] #radio-2 Index errors"));
+        assert_eq!(parse(&MISSION_TEXT.replace("#radio-2", "#synth-2")).problems.len(), 1);
     }
 
-    fn w(text: &str) -> Work { Work { n: 1, text: text.into(), ..Work::default() } }
+    fn w(text: &str) -> Glory { Glory { n: 1, text: text.into(), ..Glory::default() } }
 
     #[test]
-    fn different_changes_to_one_item_are_both_kept() {
+    fn different_changes_to_one_glory_are_both_kept() {
         let (b, mut f, mut d, mut lost) = (w("a"), w("a"), w("a"), vec![]);
         f.mins = Some(10);
         d.done = Some(day());
@@ -437,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_step_keeps_an_item_open() {
+    fn a_new_step_keeps_a_glory_open() {
         let mut b = w("a");
         b.steps = vec![("one".into(), false)];
         let (mut f, mut d) = (b.clone(), b.clone());

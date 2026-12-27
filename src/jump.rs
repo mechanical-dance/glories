@@ -1,15 +1,15 @@
-//! From a card to the work itself: an agent session, new or old, or the repo, in a new Zellij tab.
+//! From a mission to the work itself: an agent session, new or old, or the repo, in a new Zellij tab.
 //!
-//! glories remembers which session worked on which item (`glories on`). The card says the rest: `repo: ~/code/radio`
+//! glories remembers which session worked on which glory (`glories on`). The mission says the rest: `repo: ~/code/radio`
 //! and `agent: omp`. If those lines live in another folder of
 //! notes with the same file names, a `links: FOLDER` line in the settings says which.
 
-use crate::card::{field, front};
+use crate::mission::{field, front};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
-/// Where a project's work is, and which agent starts on it.
+/// Where a mission's work is, and which agent starts on it.
 #[derive(Default, Debug, PartialEq)]
 struct Links { repo: Option<PathBuf>, agent: Option<String>, notes: Option<PathBuf> }
 
@@ -17,15 +17,15 @@ struct Links { repo: Option<PathBuf>, agent: Option<String>, notes: Option<PathB
 #[derive(Clone, Debug, PartialEq)]
 struct Session { agent: &'static str, id: String, at: SystemTime, file: PathBuf }
 
-/// A session of a project as glories remembers it: the item (0 for the project as a whole), the agent and the id.
+/// A session of a mission as glories remembers it: the glory (0 for the mission as a whole), the agent and the id.
 pub type Known = (u32, String, String);
 
 fn home() -> PathBuf { std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default() }
 fn full(home: &Path, s: &str) -> PathBuf { s.strip_prefix("~/").map_or_else(|| PathBuf::from(s), |rest| home.join(rest)) }
 
-/// Open the project's repo in your editor.
+/// Open the mission's repo in your editor.
 pub fn repo(dir: &Path, key: &str) -> Result<String, String> {
-    let repo = links(&home(), dir, key).repo.ok_or("This card doesn't say where its repo is. A `repo: ~/path` line at its top will do.")?;
+    let repo = links(&home(), dir, key).repo.ok_or("This mission doesn't say where its repo is. A `repo: ~/path` line at its top will do.")?;
     if !repo.is_dir() { return Err(format!("There's no folder at {}.", repo.display())) }
     let editor = ["VISUAL", "EDITOR"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.trim().is_empty())).ok_or("Set EDITOR first, so glories knows what to open it with.")?;
     let mut words: Vec<&str> = editor.split_whitespace().collect();
@@ -48,10 +48,10 @@ fn last(all: Vec<Session>, known: &[Known]) -> Option<Session> {
     all.into_iter().filter(|s| known.iter().any(|(_, a, id)| a == s.agent && *id == s.id)).max_by_key(|s| s.at)
 }
 
-/// What a new session is for: `name` like `radio-1 Design a dial`, the goal, and the project's card as it is now.
-pub struct Job { pub key: String, pub item: String, pub name: String, pub goal: String }
+/// What a new session is for: `name` like `radio-1 Design a dial`, the goal, and the mission's file as it is now.
+pub struct Job { pub key: String, pub glory: String, pub name: String, pub goal: String }
 
-/// Which agent a project starts with, and a new id for its session. An `agent:` line on the card says so, or one in the settings.
+/// Which agent a mission starts with, and a new id for its session. An `agent:` line on the mission says so, or one in the settings.
 pub fn plan(dir: &Path, key: &str) -> Result<(String, String), String> {
     let agent = links(&home(), dir, key).agent.or_else(|| setting(dir, "agent:")).unwrap_or("claude".into());
     let name = agent.split_whitespace().next().unwrap_or("").to_string();
@@ -62,12 +62,12 @@ pub fn plan(dir: &Path, key: &str) -> Result<(String, String), String> {
     let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
     Ok((agent, [&hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]].join("-")))
 }
-/// Start it, with the item as its goal and the card to go by.
+/// Start it, with the glory as its goal and the mission file to go by.
 pub fn start(dir: &Path, job: &Job, agent: &str, id: &str) -> Result<String, String> {
     let home = home();
     let links = links(&home, dir, &job.key);
-    // Without a repo yet, the folder with the project's notes will do.
-    let at = links.repo.clone().or_else(|| links.notes.as_ref()?.parent().map(PathBuf::from)).filter(|d| d.is_dir()).ok_or("This card doesn't say where its repo is. A `repo: ~/path` line at its top will do.")?;
+    // Without a repo yet, the folder with the mission's notes will do.
+    let at = links.repo.clone().or_else(|| links.notes.as_ref()?.parent().map(PathBuf::from)).filter(|d| d.is_dir()).ok_or("This mission doesn't say where its repo is. A `repo: ~/path` line at its top will do.")?;
     let words = command(agent, id, job, &brief(dir, &links, job));
     tab(&at, &words.iter().map(String::as_str).collect::<Vec<_>>())?;
     Ok("It's started in a new tab.".into())
@@ -81,14 +81,14 @@ fn command(agent: &str, id: &str, job: &Job, brief: &str) -> Vec<String> {
     words
 }
 fn brief(dir: &Path, links: &Links, job: &Job) -> String {
-    let card = card(dir, &job.key).map(|c| c.1).unwrap_or_default();
-    let notes = links.notes.as_ref().and_then(|f| Some(format!("\nMore about the project, from {}:\n\n{}\n", f.display(), std::fs::read_to_string(f).ok()?))).unwrap_or_default();
-    format!("The user started this session from glories, their planner, to work on #{item}. The project's card:\n\n{card}\n{notes}\n\
-        Stay with #{item}. If you move on to another item, run `glories on ITEM`, so this session is found under it. When something is finished and checked, \
-        run `glories done ITEM`, or `glories done ITEM STEP` for one step. Leave an item open if the user still has to do or check something.\n", item = job.item)
+    let mission = mission_file(dir, &job.key).map(|c| c.1).unwrap_or_default();
+    let notes = links.notes.as_ref().and_then(|f| Some(format!("\nMore about the mission, from {}:\n\n{}\n", f.display(), std::fs::read_to_string(f).ok()?))).unwrap_or_default();
+    format!("The user started this session from glories, their planner, to work on #{glory}. The mission's file:\n\n{mission}\n{notes}\n\
+        Stay with #{glory}. If you move on to another glory, run `glories on GLORY`, so this session is found under it. When something is finished and checked, \
+        run `glories done GLORY`, or `glories done GLORY STEP` for one step. Leave a glory open if the user still has to do or check something.\n", glory = job.glory)
 }
 
-/// Days until each item's newest session is deleted. Claude Code does that after a while; omp keeps its sessions.
+/// Days until each glory's newest session is deleted. Claude Code does that after a while; omp keeps its sessions.
 pub fn ending(known: &[(String, Known)]) -> Vec<(String, u32, i64)> {
     if known.is_empty() { return vec![] }
     let home = home();
@@ -114,8 +114,8 @@ impl Session {
     }
 }
 
-/// A project's card: its file name and text.
-fn card(dir: &Path, key: &str) -> Option<(String, String)> {
+/// A mission's file: its name and text.
+fn mission_file(dir: &Path, key: &str) -> Option<(String, String)> {
     std::fs::read_dir(dir.join("cards")).ok()?.flatten().find_map(|e| {
         let name = e.file_name().into_string().ok().filter(|n| n.ends_with(".md"))?;
         let text = std::fs::read_to_string(e.path()).ok()?;
@@ -126,10 +126,10 @@ fn card(dir: &Path, key: &str) -> Option<(String, String)> {
 fn setting(dir: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(dir.join("settings")).ok()?.lines().find_map(|l| l.strip_prefix(name)).map(|l| l.trim().to_string()).filter(|l| !l.is_empty())
 }
-/// What the project's card says, and then what the notes with the same file name add.
+/// What the mission's file says, and then what the notes with the same file name add.
 fn links(home: &Path, dir: &Path, key: &str) -> Links {
     let mut out = Links::default();
-    let Some((name, text)) = card(dir, key) else { return out };
+    let Some((name, text)) = mission_file(dir, key) else { return out };
     out.notes = setting(dir, "links:").map(|l| full(home, &l).join(&name)).filter(|f| f.is_file());
     let more = out.notes.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
     for text in [Some(text), more].into_iter().flatten() {
@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn a_card_leads_back_to_its_last_session() {
+    fn a_mission_leads_back_to_its_last_session() {
         let h = std::env::temp_dir().join(format!("glories-jump-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&h);
         let dir = h.join("planner");
@@ -240,8 +240,8 @@ mod tests {
         s.at = SystemTime::now() - Duration::from_secs(5 * 86400 + 60);
         assert_eq!(s.days(keep(&h)), Some(2));
 
-        // Starting: the item is the goal, and the card and the notes come along.
-        let job = Job { key: "radio".into(), item: "radio-1".into(), name: "radio-1 Turn".into(), goal: "Turn \"it\"".into() };
+        // Starting: the glory is the goal, and the mission file and the notes come along.
+        let job = Job { key: "radio".into(), glory: "radio-1".into(), name: "radio-1 Turn".into(), goal: "Turn \"it\"".into() };
         let text = brief(&dir, &l, &job);
         assert!(text.contains("key: radio") && text.contains("(the new one)") && text.contains("#radio-1"));
         assert_eq!(command("omp --model x", "id", &job, "B"), ["omp", "--model", "x", "--session-id=id", "--append-system-prompt=B", "--goal=Turn \"it\""]);
