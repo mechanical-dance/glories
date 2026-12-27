@@ -232,8 +232,12 @@ impl Canvas {
         // Ordered dither, so slow gradients do not band.
         const BAYER: [f32; 4] = [-0.375, 0.125, 0.375, -0.125];
         for y in 0..self.h {
+            // Zellij looks for addresses in the text by itself, and only a real space ends one. Without it, the
+            // half blocks and the words behind them would end up in the address.
+            let mut link = false;
             for x in 0..self.w {
                 let p = &self.px[(y * self.w + x) as usize];
+                link |= link_id(p.style) != 0;
                 let rgb = |c: C, k: i32| {
                     let n = BAYER[((x & 1) + 2 * (k & 1)) as usize] + 0.5;
                     Color::Rgb((c[0] + n) as u8, (c[1] + n) as u8, (c[2] + n) as u8)
@@ -241,7 +245,9 @@ impl Canvas {
                 let Some(cell) = buf.cell_mut((x as u16, y as u16)) else { continue };
                 // A wide letter whose second half was covered shows as blank.
                 let torn = wide(p.ch) == 2 && (x + 1 >= self.w || self.px[(y * self.w + x + 1) as usize].ch != REST);
-                if p.ch == ' ' || p.ch == REST || torn {
+                if p.ch == ' ' && std::mem::take(&mut link) {
+                    cell.set_char(' ').set_style(Style::new().bg(rgb(mix(p.half[0], p.half[1], 0.5), 0)));
+                } else if p.ch == ' ' || p.ch == REST || torn {
                     cell.set_char('▀').set_style(Style::new().fg(rgb(p.half[0], 0)).bg(rgb(p.half[1], 1)));
                 } else {
                     let mut m = Modifier::empty();

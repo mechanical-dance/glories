@@ -2211,7 +2211,8 @@ fn shot(a: &[String]) -> std::io::Result<()> {
 fn emit_links(cv: &Canvas, buf: &ratatui::buffer::Buffer, out: &mut impl std::io::Write) -> std::io::Result<()> {
     use ratatui::style::{Color, Modifier};
     if cv.hrefs.is_empty() { return Ok(()) }
-    let id_at = |x: i32, y: i32| link_id(cv.px[(y * cv.w + x) as usize].style);
+    // The sign that something is cut off isn't part of the address, or Zellij puts its own guess over the link.
+    let id_at = |x: i32, y: i32| { let p = &cv.px[(y * cv.w + x) as usize]; if p.ch == '…' { 0 } else { link_id(p.style) } };
     for (row, c0, c1, id) in links::runs(cv.w, cv.h, id_at) {
         let Some(href) = cv.hrefs.get(id as usize - 1) else { continue };
         write!(out, "\x1b[{};{}H{}", row + 1, c0 + 1, links::open(id, href))?;
@@ -3010,6 +3011,8 @@ mod tests {
         emit_links(&f, &buf, &mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with("\x1b[1;3H\x1b]8;id=1;https://example.com/a\x1b\\") && out.ends_with("\x1b]8;;\x1b\\"), "{out:?}");
+        // One real space ends the address; the rest stays half blocks.
+        assert_eq!((buf[(5, 0)].symbol(), buf[(6, 0)].symbol(), buf[(1, 0)].symbol()), (" ", "▀", "▀"));
         assert!(!out.contains('\0') && out.contains('日') && out.matches("\x1b[1m").count() == 2 && out.matches("\x1b[9m").count() == 2, "{out:?}");
     }
 
