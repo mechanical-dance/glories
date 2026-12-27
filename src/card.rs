@@ -64,9 +64,13 @@ fn set_field(lines: &mut Vec<String>, name: &str, value: &str) {
     let Some(end) = front(lines) else { return };
     let line = format!("{name}: {}", one_line(value));
     let head = format!("{name}:");
-    match (1..end).find(|&i| lines[i].starts_with(&head)) {
-        Some(i) => lines[i] = line,
-        None => lines.insert(end, line),
+    let at = (1..end).find(|&i| lines[i].starts_with(&head));
+    // An empty value takes the line away, so no blank `now:` is left behind.
+    match (at, value.trim().is_empty()) {
+        (Some(i), true) => { lines.remove(i); }
+        (None, true) => {}
+        (Some(i), false) => lines[i] = line,
+        (None, false) => lines.insert(end, line),
     }
 }
 /// The first paragraph under `## What`, as a range of lines.
@@ -134,7 +138,8 @@ impl Card {
             name: first(&["name", "title"], &key),
             types: list(first(&["types", "area"], "")),
             status: first(&["status"], "active"),
-            now: first(&["now", "next"], ""),
+            // Only its own line: a cleared tagline must not come back as the next step.
+            now: first(&["now"], ""),
             about: what(&lines).map(|(a, b)| one_line(&lines[a..b].join(" "))).unwrap_or_default(),
             next: get("next"), worked: get("last_worked").parse().ok(), last_item: get("last_item").parse().unwrap_or(0), key,
         };
@@ -205,9 +210,18 @@ impl Card {
         let mut after = self.after.clone();
         let was = &self.head;
         if head.about != was.about {
-            match what(&before) {
-                Some((a, b)) => { before.splice(a..b, [one_line(&head.about)]); }
-                None => if let Some(end) = front(&before) { before.splice(end + 1..end + 1, ["## What".into(), one_line(&head.about), String::new()]); }
+            if head.about.trim().is_empty() {
+                // Clearing takes the paragraph away, and the heading too once nothing else is under it.
+                if let Some((a, b)) = what(&before) { before.drain(a..b); }
+                if let Some(h) = before.iter().position(|l| l.trim_end() == "## What") {
+                    let e = (h + 1..before.len()).find(|&i| before[i].starts_with('#')).unwrap_or(before.len());
+                    if before[h + 1..e].iter().all(|l| l.trim().is_empty()) { before.drain(h..e); }
+                }
+            } else {
+                match what(&before) {
+                    Some((a, b)) => { before.splice(a..b, [one_line(&head.about)]); }
+                    None => if let Some(end) = front(&before) { before.splice(end + 1..end + 1, ["## What".into(), one_line(&head.about), String::new()]); }
+                }
             }
         }
         if head.status != was.status { set_field(&mut before, "status", &head.status) }
@@ -341,7 +355,7 @@ mod tests {
     #[test]
     fn reads_a_card_and_writes_it_back_untouched() {
         let c = parse(CARD);
-        assert_eq!((c.head.name.as_str(), c.head.now.as_str(), c.head.about.as_str()), ("Radio", "Sign in", "A player. Two lines."));
+        assert_eq!((c.head.name.as_str(), c.head.now.as_str(), c.head.about.as_str()), ("Radio", "", "A player. Two lines."));
         let mut w = items(&c);
         assert_eq!((w[0].mins, w[0].steps.len(), w[0].detail.len()), (Some(180), 2, 1));
         assert!(w[1].agent && w[1].due.is_some());
@@ -367,6 +381,26 @@ mod tests {
         let s = CARD.replace("status: active\n", "status: active\nlast_item: 3\n").replace('\n', "\r\n");
         let c = parse(&s);
         assert_eq!(c.render(&c.head, &items(&c)), s);
+    }
+
+    #[test]
+    fn clearing_the_tagline_and_about_takes_their_lines_away() {
+        let c = parse(&CARD.replace("More.\n\n", "").replace("next: Sign in", "now: Sign in\nnext: Sign in"));
+        assert_eq!(c.head.now, "Sign in");
+        let mut head = c.head.clone();
+        head.now = String::new();
+        head.about = String::new();
+        let out = c.render(&head, &items(&c));
+        assert!(out.contains("next: Sign in\nlast_item: 3\n---\n## Work\n") && !out.contains("now:") && !out.contains("## What"), "{out}");
+        let p = parse(&out);
+        assert_eq!((p.head.now.as_str(), p.head.about.as_str()), ("", ""));
+        // Adding them again puts both back in place.
+        let mut h = p.head.clone();
+        h.now = "Testing".into();
+        h.about = "A player.".into();
+        let again = p.render(&h, &items(&p));
+        assert!(again.contains("last_item: 3\nnow: Testing\n---\n## What\nA player.\n\n## Work\n"), "{again}");
+        assert_eq!((parse(&again).head.now.as_str(), parse(&again).head.about.as_str()), ("Testing", "A player."));
     }
 
     #[test]

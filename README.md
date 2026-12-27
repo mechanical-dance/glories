@@ -58,6 +58,8 @@ Press `g` when you can't decide:
 | `?` | help, everywhere |
 | `q` | bye |
 
+Where you type (a card, a note, the search, a tagline): `alt` `←` `→` moves by word and `alt` `⌫` deletes a word; `ctrl` `a` `e` `b` `f` `d` `h` `k` `u` `w` work as in a shell (start, end, back, forward, delete forward, backspace, cut to end, clear to start, delete word); `↑` `↓` move through wrapped lines and keep the column; pasted text goes in as text. Clearing a tagline (`now`) or the `## What` text removes its line from the card, and adding one again puts it back.
+
 <p align="center">
   <img src="docs/card.png" alt="An open card with its items and steps" width="440">
   <img src="docs/notes.png" alt="The notes card" width="440">
