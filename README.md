@@ -1,8 +1,9 @@
 # glories
 
-** a gentle task tracker, for when you don't want work to _feel_ like work**
-Your projects are a deck of cards, small things are easy to pick off, and nothing
-keeps score. Something that hasn't moved in weeks is just napping.
+**a gentle task tracker, for when you don't want work to _feel_ like work**
+
+browse projects through a stack of cards, pick off easy wins, and make progress with nothing
+keeping score. Nothing falls through the cracks, it's waiting behind a gentle reminder
 
 <p align="center">
   <img src="docs/tour.webp" alt="glories: turning the deck of project cards and finishing something small" width="900">
