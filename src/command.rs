@@ -8,6 +8,10 @@ const HELP: &str = "glories [PROFILE] COMMAND
 
   show [PROJECT]            projects, or one project's work
   add PROJECT TEXT…         new item; a last word like 10m or 2h is its size, and --agent marks it for an agent
+  new mission NAME          a new mission, with its own card. --key sets its key (else from the name), --type (repeatable),
+                            --status, --repo and --about are optional
+  new glory MISSION TEXT…   a new glory under a mission; the same as add
+  new step ITEM TEXT…       a new step under a glory; the same as step
   done ITEM [STEP]          finish an item and its steps, or only one step by its place (1, 2, …)
   reopen ITEM [STEP]        take that back
   edit ITEM TEXT…           reword an item
@@ -43,7 +47,7 @@ fn named(s: Option<&&str>) -> Result<(String, String), String> {
 pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     if matches!(a[0], "help" | "--help" | "-h") { return Ok(HELP.into()) }
-    let known = ["show", "add", "done", "reopen", "edit", "size", "step", "remove", "restore", "now", "status", "history", "sync", "on", "off", "title", "links", "metrics"];
+    let known = ["show", "add", "new", "done", "reopen", "edit", "size", "step", "remove", "restore", "now", "status", "history", "sync", "on", "off", "title", "links", "metrics"];
     if !known.contains(&a[0]) { return Err(format!("no command or profile called {}. Try glories help.", a[0])) }
     let (dir, cards) = places(profile).ok_or_else(|| format!("{profile} is only a sample, with nothing to change. Try glories {}.", a[0]))?;
     let who = std::env::var("GLORIES_WHO").ok().filter(|w| !w.is_empty()).or_else(|| session().map(|(a, i)| format!("{a}:{}", i.chars().take(8).collect::<String>()))).unwrap_or("command".into());
@@ -64,6 +68,14 @@ pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
     };
     // Whoever finishes something worked on it.
     let mine = |r: &str| -> Result<(), String> { if let Some((agent, id)) = session() { store.link(r, &agent, &id, true)? } Ok(()) };
+    // Adding an item, shared by add and new glory.
+    let added = |key: &str, text: &[&str]| -> Result<String, String> {
+        let agent = text.contains(&"--agent");
+        let mut words: Vec<&str> = text.iter().copied().filter(|w| *w != "--agent").flat_map(str::split_whitespace).collect();
+        let mins = words.last().and_then(|w| minutes(w)).filter(|_| words.len() > 1);
+        if mins.is_some() { words.pop(); }
+        after(Change::Added { project: key.into(), text: words.join(" "), mins, agent }, key.into())
+    };
     let out = match a[..] {
         ["on" | "off", what, ref who @ ..] if who.len() < 2 => {
             let (agent, id) = named(who.first())?;
@@ -77,13 +89,31 @@ pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
         }
         ["show"] => Ok(store.keys()?.iter().map(|(k, s, n)| format!("{k:16} {s:8} {n}")).collect::<Vec<_>>().join("\n")),
         ["show", key] => store.show(key),
-        ["add", key, ref text @ ..] if !text.is_empty() => {
-            let agent = text.contains(&"--agent");
-            let mut words: Vec<&str> = text.iter().copied().filter(|w| *w != "--agent").flat_map(str::split_whitespace).collect();
-            let mins = words.last().and_then(|w| minutes(w)).filter(|_| words.len() > 1);
-            if mins.is_some() { words.pop(); }
-            after(Change::Added { project: key.into(), text: words.join(" "), mins, agent }, key.into())
+        ["add", key, ref text @ ..] if !text.is_empty() => added(key, text),
+        ["new", "mission", ref rest @ ..] => {
+            let (mut name, mut key, mut types, mut status, mut repo, mut about) = (vec![], None, vec![], "active", None, None);
+            let mut it = rest.iter().copied();
+            while let Some(w) = it.next() {
+                if !matches!(w, "--key" | "--type" | "--status" | "--repo" | "--about") { name.push(w); continue }
+                let v = it.next().ok_or(format!("{w} needs a value"))?;
+                match w {
+                    "--key" => key = Some(v),
+                    "--type" => types.push(v.to_string()),
+                    "--status" => status = v,
+                    "--repo" => repo = Some(v),
+                    _ => about = Some(v),
+                }
+            }
+            let name = name.join(" ");
+            if name.trim().is_empty() { return Err("a mission needs a name, like glories new mission \"Radio repairs\"".into()) }
+            let key = match key { Some(k) => k.to_string(), None => crate::store::key_for(&name)? };
+            store.new_mission(&name, &key, &types, status, repo, about)?;
+            store.settle()?;
+            Ok(format!("made mission {key}\n\n{}", store.show(&key)?))
         }
+        ["new", "glory", key, ref text @ ..] if !text.is_empty() => added(key, text),
+        ["new", "step", r, ref text @ ..] if !text.is_empty() => after(Change::StepAdded(r.into(), text.join(" ")), owner(r)),
+        ["new", ..] => Err("new what? Try glories new mission, glory or step".into()),
         ["done", r] => { let out = after(Change::Closed(r.trim_start_matches('#').into(), None), owner(r))?; mine(r)?; Ok(out) }
         ["done", r, k] => { let out = after(Change::StepDone(r.into(), step(r, k)?, true), owner(r))?; mine(r)?; Ok(out) }
         ["reopen", r] => after(Change::Reopened(r.into(), vec![]), owner(r)),

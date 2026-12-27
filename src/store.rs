@@ -110,6 +110,48 @@ fn reference(r: &str) -> Res<(String, u32)> {
     let (k, n) = r.trim_start_matches('#').rsplit_once('-').ok_or_else(bad)?;
     Ok((k.into(), n.parse().map_err(|_| bad())?))
 }
+/// A key from a mission's name: lowercase, words joined with `-`, accents folded. `Radio 2` gives `radio2`, which
+/// can't be read as item 2 of `radio`. A name with nothing usable (only Japanese, say) needs a key of its own.
+pub fn key_for(name: &str) -> Res<String> {
+    let mut key = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() { key.push(c) }
+        else if c.is_ascii_whitespace() || c.is_ascii_punctuation() { if !key.is_empty() && !key.ends_with('-') { key.push('-') } }
+        else if let Some(plain) = plain(c) { key.push_str(plain) }
+    }
+    while key.ends_with('-') { key.pop(); }
+    while let Some((head, tail)) = key.rsplit_once('-') && tail.bytes().all(|b| b.is_ascii_digit()) { key = format!("{head}{tail}") }
+    if key.is_empty() { return Err(format!("“{name}” has no letters or numbers to make a key from. Give one with --key.")) }
+    Ok(key)
+}
+/// The plain letter for an accented one, so `Café` is `cafe`. Other characters give nothing.
+fn plain(c: char) -> Option<&'static str> {
+    Some(match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ą' => "a", 'ç' | 'ć' | 'č' => "c", 'ď' => "d", 'è' | 'é' | 'ê' | 'ë' | 'ę' | 'ě' => "e",
+        'ğ' => "g", 'ì' | 'í' | 'î' | 'ï' | 'ı' => "i", 'ł' => "l", 'ñ' | 'ń' | 'ň' => "n", 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ő' => "o",
+        'ř' => "r", 'ś' | 'š' | 'ş' => "s", 'ß' => "ss", 'ť' => "t", 'ù' | 'ú' | 'û' | 'ü' | 'ů' | 'ű' => "u", 'ý' | 'ÿ' => "y",
+        'ź' | 'ż' | 'ž' => "z", 'æ' => "ae", 'œ' => "oe", _ => return None,
+    })
+}
+/// Keys are lowercase letters, digits and single hyphens. One that ends in `-<number>` is refused, because
+/// `radio-2` would be read as item 2 of `radio`.
+pub fn check_key(key: &str) -> Res<()> {
+    let plain = !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !key.starts_with('-') && !key.ends_with('-') && !key.contains("--");
+    if !plain { return Err(format!("“{key}” isn't a key. Keys are lowercase letters, digits and hyphens, like radio or hi-fi.")) }
+    if let Some((head, tail)) = key.rsplit_once('-') && tail.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("“{key}” looks like item {tail} of {head}. Try {head}{tail}, or another key."))
+    }
+    Ok(())
+}
+/// A new card: the frontmatter and a Work section, and only what was given. No tagline is made up.
+fn card_text(name: &str, key: &str, types: &[String], status: &str, repo: Option<&str>, about: Option<&str>) -> String {
+    let mut s = format!("---\nname: {}\nkey: {key}\nstatus: {status}\n", one_line(name));
+    if !types.is_empty() { s += &format!("types: [{}]\n", types.join(", ")) }
+    if let Some(r) = repo { s += &format!("repo: {}\n", one_line(r)) }
+    s += "---\n";
+    if let Some(a) = about { s += &format!("## What\n{}\n\n", one_line(a)) }
+    s + "## Work\n"
+}
 fn share(items: &[&Work]) -> f64 {
     let done: f64 = items.iter().map(|w| if w.done.is_some() { 1.0 } else {
         0.9 * w.steps.iter().filter(|s| s.1).count() as f64 / w.steps.len().max(1) as f64
@@ -247,7 +289,7 @@ impl Store {
             worked: r.get(7)?, last_item: r.get(8)?, changed: r.get(9)?, file: r.get(10)?, base: r.get(11)?,
         })).optional().map_err(say)
     }
-    fn project(&self, key: &str) -> Res<Row> { self.row(key)?.ok_or_else(|| format!("there's no project called {key}")) }
+    fn project(&self, key: &str) -> Res<Row> { self.row(key)?.ok_or_else(|| format!("there's no mission called {key}. Make one with glories new mission \"{key}\".")) }
 
     /// Every item a project ever had, in card order.
     fn kept(&self, project: i64) -> Res<Vec<Kept>> {
@@ -328,6 +370,30 @@ impl Store {
         let now = share(&kept.iter().filter(|k| !k.gone).map(|k| &k.work).collect::<Vec<_>>());
         let today = day_of(Local::now()).to_string();
         self.run("UPDATE projects SET held = CASE WHEN held_day = ?2 AND NOT ?4 THEN max(held, ?3) ELSE ?3 END, held_day = ?2 WHERE id = ?1", params![project, today, now, back]).map(|_| ())
+    }
+
+    /// A new mission from nothing. Its card is written as a new file and read in like any other card, so the
+    /// database row comes from the same place. Nothing is overwritten: a key or a file name already in use is refused.
+    pub fn new_mission(&self, name: &str, key: &str, types: &[String], status: &str, repo: Option<&str>, about: Option<&str>) -> Res<()> {
+        let name = one_line(name);
+        if name.is_empty() { return Err("a mission needs a name".into()) }
+        check_key(key)?;
+        if !["active", "blocked", "parked", "stalled", "idea"].contains(&status) { return Err(format!("a new mission can't be “{status}”")) }
+        if types.iter().any(|t| t.is_empty() || t.contains([',', '[', ']'])) { return Err("types are single words, like dev or music".into()) }
+        if self.row(key)?.is_some() { return Err(format!("there's already a mission called {key} (open, closed or missing); nothing was changed")) }
+        let file = format!("{key}.md");
+        let path = self.cards.join(&file);
+        // Creating the file is the claim: of two at once, only one gets it.
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => format!("there's already a card called {file}; nothing was changed"),
+            _ => disk(e),
+        })?;
+        if let Err(e) = f.write_all(card_text(&name, key, types, status, repo, about).as_bytes()) {
+            drop(f);
+            let _ = fs::remove_file(&path);
+            return Err(disk(e));
+        }
+        Ok(())
     }
 
     // ── Cards ──────────────────────────────────────────────────────────────
@@ -1234,5 +1300,91 @@ mod tests {
         Connection::open(p.0.join("glories.db")).unwrap().execute_batch("ALTER TABLE projects DROP COLUMN created").unwrap();
         let today = day_of(Local::now()).to_string();
         assert_eq!(p.open("you").load().projects[0].created.as_deref(), Some(today.as_str()));
+    }
+
+    fn keys(name: &str) -> String { key_for(name).unwrap_or_default() }
+    #[test]
+    fn keys_come_from_names() {
+        assert_eq!(keys("Radio repairs"), "radio-repairs");
+        assert_eq!(keys("  Café Música!  "), "cafe-musica");
+        assert_eq!(keys("Año nuevo"), "ano-nuevo");
+        assert_eq!(keys("Straße & Æther"), "strasse-aether");
+        assert_eq!(keys("Hi-Fi"), "hi-fi");
+        assert_eq!(keys("Radio 2"), "radio2");
+        assert_eq!(keys("Radio 2 3"), "radio23");
+        assert_eq!(keys("Radio 東京"), "radio");
+        assert!(key_for("東京").unwrap_err().contains("--key"));
+        assert!(key_for("!!!").is_err());
+    }
+    #[test]
+    fn given_keys_are_checked() {
+        for k in ["radio", "radio2", "hi-fi", "hi-fi-x", "2024"] { assert!(check_key(k).is_ok(), "{k}") }
+        for k in ["", "Radio", "radio 2", "-radio", "radio-", "radio--x", "radio-2", "hi-fi-10"] { assert!(check_key(k).is_err(), "{k}") }
+        assert!(check_key("radio-2").unwrap_err().contains("radio2"));
+    }
+    #[test]
+    fn a_mission_comes_from_nothing() {
+        let p = Place::new();
+        fs::remove_file(p.path()).unwrap();
+        let s = p.open("you");
+        assert!(s.keys().unwrap().is_empty());
+        s.new_mission("Radio repairs", "radio", &["dev".into(), "music".into()], "idea", Some("~/code/radio"), Some("Fixing the old set.")).unwrap();
+        assert_eq!(p.read(), "---\nname: Radio repairs\nkey: radio\nstatus: idea\ntypes: [dev, music]\nrepo: ~/code/radio\n---\n## What\nFixing the old set.\n\n## Work\n");
+        s.settle().unwrap();
+        assert_eq!(s.keys().unwrap(), vec![("radio".into(), "idea".into(), "Radio repairs".into())]);
+        assert!(s.show("radio").unwrap().starts_with("Radio repairs (idea)"));
+        let n = s.change(&add("First bit")).unwrap();
+        assert_eq!(n, Some(1));
+        s.change(&Change::StepAdded("radio-1".into(), "Test it".into())).unwrap();
+        assert!(p.read().contains("  - [ ] Test it"));
+    }
+    #[test]
+    fn a_bare_mission_invents_nothing() {
+        let p = Place::new();
+        fs::remove_file(p.path()).unwrap();
+        let s = p.open("you");
+        s.new_mission("Radio", "radio", &[], "active", None, None).unwrap();
+        assert_eq!(p.read(), "---\nname: Radio\nkey: radio\nstatus: active\n---\n## Work\n");
+    }
+    #[test]
+    fn a_mission_is_never_overwritten() {
+        let p = Place::new();
+        let s = p.open("you");
+        // The key is taken, open.
+        assert!(s.new_mission("Radio again", "radio", &[], "active", None, None).unwrap_err().contains("already a mission called radio"));
+        // Closed, and the card still says so.
+        p.edit("status: active", "status: done");
+        s.settle().unwrap();
+        assert!(s.new_mission("Radio again", "radio", &[], "active", None, None).unwrap_err().contains("already a mission called radio"));
+        // Missing: the card is gone but the database still has it.
+        fs::remove_file(p.path()).unwrap();
+        s.settle().unwrap();
+        assert!(s.new_mission("Radio again", "radio", &[], "active", None, None).unwrap_err().contains("already a mission called radio"));
+        // A file of that name, under another key.
+        fs::write(p.0.join("cards/spare.md"), "---\nkey: other\n---\n## Work\n").unwrap();
+        assert!(s.new_mission("Spare", "spare", &[], "active", None, None).unwrap_err().contains("already a card called spare.md"));
+        assert_eq!(fs::read_to_string(p.0.join("cards/spare.md")).unwrap(), "---\nkey: other\n---\n## Work\n");
+    }
+    #[test]
+    fn two_creating_the_same_mission_at_once() {
+        let p = Place::new();
+        fs::remove_file(p.path()).unwrap();
+        drop(p.open("you"));
+        let results: Vec<Res<()>> = std::thread::scope(|t| {
+            let hs: Vec<_> = (0..2).map(|a| {
+                let p = &p;
+                t.spawn(move || p.open(&format!("me {a}")).new_mission("Radio", "radio", &[], "active", None, None))
+            }).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+        assert!(results.iter().any(|r| r.as_ref().is_err_and(|e| e.contains("already"))));
+    }
+    #[test]
+    fn an_unknown_mission_says_how_to_make_one() {
+        let p = Place::new();
+        let s = p.open("you");
+        let e = s.change(&Change::Added { project: "nope".into(), text: "Thing".into(), mins: None, agent: false }).unwrap_err();
+        assert!(e.contains("glories new mission"), "{e}");
     }
 }
