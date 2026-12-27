@@ -126,13 +126,6 @@ With daily text, a local model writes the hellos, one thing not to forget and a 
 
 Item texts and notes are never in there; project names are. Errors are also in `errors.jsonl` next to the database, one JSON object per line, for a log collector. [FORMAT.md](FORMAT.md) lists every metric.
 
-## Not there yet
-
-- Only macOS for now.
-- The `work` profile is a sample. The plan is to fill it from Jira.
-
-## Leaving
-
 <p align="center">
   <img src="docs/bye.png" alt="A goodbye in Japanese inside a ring of soft color" width="600">
 </p>
