@@ -46,8 +46,8 @@ Press `g` when you can't decide:
 | `tab` | notes; on an open card, add a step |
 | `a` | add an item to the open card |
 | `s` | change the open card's status |
-| `n` | on an item of an open card: start an agent session with that item as its goal |
-| `r` / `p` | pick up the item's last agent session, or open the repo, in a new tab |
+| `n` | on an open card: start an agent session on the picked glory, or the whole mission if none is picked |
+| `r` / `p` | pick up the glory's last agent session (or the mission's, if none is picked), or open the repo, in a new tab |
 | `/` | search every card, item and step |
 | `g` | gimme something small |
 | `f`, `1` to `9`, `0` | focus on one type of project, or all again |
