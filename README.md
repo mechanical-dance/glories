@@ -3,7 +3,7 @@
 **a gentle task tracker, for when you don't want work to _feel_ like work**
 
 browse projects through a stack of cards, pick off easy wins, and make progress with nothing
-keeping score. Nothing falls through the cracks, it's waiting behind a gentle reminder
+keeping score. nothing falls through the cracks, it's waiting behind a gentle reminder
 
 <p align="center">
   <img src="docs/tour.webp" alt="glories: turning the deck of project cards and finishing something small" width="900">
@@ -20,17 +20,17 @@ cargo build --release
 
 Your own planner starts with one card that shows you around. Leave the checkout where it is: glories looks there for its contacts helper.
 
-It needs macOS, a recent Rust and a terminal with true color. The small eye that shows when you've filtered the deck is a [Nerd Fonts](https://www.nerdfonts.com) icon.
+It needs macOS, a recent Rust and a terminal with true color.
 
 ## What's on screen
 
 - **Cards** are projects, the most active first. The line along the top of a card fills in as you finish things. Adding work never shortens it.
-- **Little glories** are things that take 15 minutes or less, or that an agent could do for you. Awake and napping projects take turns here.
+- **Little glories** are things that take 15 minutes or less, or that an agent could do for you.
 - **Notes** are for everything else. `@` mentions a project or a person, `#` an item.
-- **Exaltations** are what you finished today. The day rolls over at 4:30 in the morning.
-- **The week** shows your calendar and a few ideas.
+- **Exaltations** are today's earned glories or steps. The day rolls over at 4:30am
+- **The week** shows your calendar and a few task suggestions.
 
-Press `g` when you can't decide:
+Have a few spare minutes? Press `g` for a *gimme*:
 
 <p align="center">
   <img src="docs/gimme.png" alt="Gimme: one small thing to do, on a card of its own" width="700">
