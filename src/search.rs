@@ -78,7 +78,7 @@ impl App {
     }
 
     /// Open the card something is on, with the cursor there, whatever was filtered out or put away.
-    fn go(&mut self, to: Target) {
+    pub(crate) fn go(&mut self, to: Target) {
         let p = match to { Item(i) | Step(i, _) => self.items[i].project, Now(p) => p, _ => return };
         self.let_go();
         if !self.deck.contains(&p) {

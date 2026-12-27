@@ -26,6 +26,7 @@ It needs macOS, a recent Rust and a terminal with true color. The small eye that
 - **Cards** are projects, the most active first. The line along the top of a card fills in as you finish things. Adding work never shortens it.
 - **Little glories** are things that take 15 minutes or less, or that an agent could do for you. Awake and napping projects take turns here.
 - **Notes** are for everything else. `@` mentions a project or a person, `#` an item.
+- **Links** work wherever you write: `https://…`, or `[a name](https://…)`. Command+click opens one, or `o` on an open card. `t` goes to the `@project` or `#item` a line mentions, and an open item says where else it's mentioned.
 - **Exaltations** are what you finished today. The day rolls over at 4:30 in the morning, unless the profile's `settings` file says `day starts: H:MM` (24-hour clock).
 - **The week** shows your calendar and a few ideas.
 
@@ -48,6 +49,8 @@ Press `g` when you can't decide:
 | `s` | change the open card's status |
 | `n` | on an item of an open card: start an agent session with that item as its goal |
 | `r` / `p` | pick up the item's last agent session, or open the repo, in a new tab |
+| `o` | on an open card: open the first (hyper)link under the cursor |
+| `t` | on an open card: go to the first `@project` or `#item` under the cursor |
 | `/` | search every card, item and step |
 | `g` | gimme something small |
 | `f`, `1` to `9`, `0` | focus on one type of project, or all again |

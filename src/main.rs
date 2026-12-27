@@ -6,6 +6,7 @@ mod command;
 mod data;
 mod input;
 mod jump;
+mod links;
 mod metrics;
 mod outside;
 mod search;
@@ -19,6 +20,7 @@ use chrono::{Datelike, Duration as Days, Local, Timelike};
 use data::{Project, When, BYES, DONE, STATUS};
 use source::{profile, Change, Profile, NAMES};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
@@ -30,6 +32,7 @@ const NIGHT: u32 = 0x18222A;
 const GOLD: u32 = 0xE6CF8C;
 const DARK: u32 = 0x12191F;
 const PERSON: u32 = 0xE79DBB;
+const LINK_COLOR: u32 = 0x7FB8E0;
 /// With this many days left, something moves up and says so.
 const SOON: i64 = 7;
 const NOWHERE: &str = "This one's made up, so there's nowhere to go.";
@@ -146,6 +149,9 @@ struct App {
     size: (i32, i32),
     /// Where things were last drawn, so a ring starts from its checkbox.
     spots: Vec<(Target, f32, f32)>,
+    /// Every (hyper)link's address shown this frame, by id (so `rich` can tag it without a `&mut self`);
+    /// cleared and refilled each `draw`.
+    link_hrefs: RefCell<Vec<String>>,
     quit: bool,
 }
 
@@ -265,7 +271,8 @@ impl App {
             notes_open: false, sheet: 0.0, only: None, side: None, chose: -9.0, row: 0.0, kept: None, guest: None, finished, help: None, hi: true,
             now: 0.0, deck, projects: day.projects, at: 0, pos: -0.6,
             open: false, grow: 0.0, win: None, follow: None, cursor: Now(0), edit: None, undo: vec![], flight: None, blooms: vec![],
-            said: None, offer: None, search: None, bye: None, lines: vec![], held: vec![], notes_y: 0, stale: false, blind: false, morning: false, size: (0, 0), spots: vec![], quit: false,
+            said: None, offer: None, search: None, bye: None, lines: vec![], held: vec![], notes_y: 0, stale: false, blind: false, morning: false, size: (0, 0), spots: vec![],
+            link_hrefs: RefCell::new(vec![]), quit: false,
         };
         app.take_notes(&day.notes);
         app.held = (0..app.projects.len()).map(|p| app.share(p).max(app.projects[p].held)).collect();
@@ -1160,6 +1167,11 @@ impl App {
                     Char('r') => self.pick_up(p),
                     Char('n') => self.begin(),
                     Char('p') => { let to = self.dir.as_ref().map_or_else(|| Err(NOWHERE.into()), |dir| jump::repo(dir, &self.projects[p].key)); self.jumped(to) }
+                    // `open` (never a shell) hands the address to macOS; a dead `#`/`@` does nothing.
+                    Char('o') => if let Some(url) = self.target_text(self.cursor).and_then(|s| self.first_link(&s)) {
+                        let _ = std::process::Command::new("open").arg(url).spawn();
+                    }
+                    Char('t') => if let Some(to) = self.target_text(self.cursor).and_then(|s| self.first_reference(&s)) { self.go(to) }
                     Esc => { self.open = false; self.let_go(); self.pick_front() }
                     _ => {}
                 }
@@ -1242,7 +1254,76 @@ impl App {
             }
             at += w.len() + 1;
         }
+        // (Hyper)links: bare addresses and `[label](address)`, underlined and opened on command+click.
+        // Markdown's brackets and the address itself are hidden, the same way a `**`/`~~` marker is.
+        for f in links::find(&c) {
+            let id = self.link_id(&f.url);
+            for k in f.whole.clone() { if !f.show.contains(&k) { marker[k] = true } }
+            for k in f.show { style[k] = with_link(style[k], id); colour[k] = hex(LINK_COLOR) }
+        }
         (0..n).filter(|&i| raw || !marker[i]).map(|i| (c[i], if marker[i] { hex(FAINT) } else { colour[i] }, style[i])).collect()
+    }
+
+    /// Hands out an id for a (hyper)link found this frame (up to 31; past that it still shows, just
+    /// without an OSC 8 wrapper, since the style byte has no more room). Cleared each `draw`.
+    fn link_id(&self, url: &str) -> u8 {
+        let mut hrefs = self.link_hrefs.borrow_mut();
+        // Text is laid out more than once a frame, so an address keeps the id it got first.
+        if let Some(i) = hrefs.iter().position(|h| h == url) { return i as u8 + 1 }
+        if hrefs.len() >= 31 { return 0 }
+        hrefs.push(url.to_string());
+        hrefs.len() as u8
+    }
+
+    /// The text behind a row the cursor can rest on, for `o` and `t`.
+    fn target_text(&self, t: Target) -> Option<String> {
+        match t {
+            Now(p) => Some(self.projects[p].now.clone()),
+            About(p) => Some(self.projects[p].about.clone()),
+            Item(i) => Some(std::iter::once(&self.items[i].text).chain(&self.items[i].detail).cloned().collect::<Vec<_>>().join("\n")),
+            Step(i, k) => Some(self.items[i].steps[k].text.clone()),
+            Note(n) => Some(self.notes[n].text.clone()),
+            NewItem(_) | NewStep(_) => None,
+        }
+    }
+
+    /// The first (hyper)link in a line, if it has one.
+    fn first_link(&self, s: &str) -> Option<String> {
+        let c: Vec<char> = s.chars().collect();
+        links::find(&c).into_iter().next().map(|f| f.url)
+    }
+
+    /// What `@project` or `#item` names, if anything still answers to it.
+    fn resolve(&self, name: &str) -> Option<Target> {
+        if let Some(k) = name.strip_prefix('@') { return self.projects.iter().position(|p| p.key == k).map(Now) }
+        let k = name.strip_prefix('#')?;
+        (0..self.items.len()).find(|&i| self.id(i) == k).map(Item)
+    }
+
+    /// The first `@project` or `#item` in a line that still points at something.
+    fn first_reference(&self, s: &str) -> Option<Target> {
+        s.split_whitespace().find_map(|w| {
+            let w = w.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | '#'));
+            w.starts_with(['@', '#']).then(|| self.resolve(w)).flatten()
+        })
+    }
+
+    /// Where else `#id` turns up: other glories, their steps, and notes - one line, cut to fit,
+    /// absent when there's nowhere. A dead reference (to something since gone) just sits there,
+    /// plain, and does nothing: this only looks for ones that still resolve.
+    fn mentioned(&self, id: &str, here: usize) -> Vec<String> {
+        let tag = format!("#{id}");
+        // The whole reference: #radio-1 isn't in #radio-10.
+        let names = |s: &str| s.match_indices(&tag).any(|(at, _)| !s[at + tag.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '-'));
+        let mut out = vec![];
+        for (i, it) in self.items.iter().enumerate().filter(|(i, _)| *i != here) {
+            if names(&it.text) || it.detail.iter().any(|d| names(d)) { out.push(format!("#{}", self.id(i))) }
+            else if let Some(s) = it.steps.iter().find(|s| names(&s.text)) { out.push(format!("#{}: {}", self.id(i), self.bare(&s.text))) }
+        }
+        for n in &self.notes {
+            if names(&n.text) { out.push(format!("a note: {}", self.bare(&n.text))) }
+        }
+        out
     }
 
     /// The colour of a reference, faint once its item is closed.
@@ -1353,7 +1434,8 @@ impl App {
                 flow(&self.rich(&s.text, faint), inner - 6).len()
             }).sum();
             let new_step = if self.editing(NewStep(i)) { chunks(&self.typed(), inner - 6).len() } else { 0 };
-            gap + (words + steps + new_step) as i32
+            let said = !self.mentioned(&self.id(i), i).is_empty() as usize;
+            gap + (words + steps + new_step + said) as i32
         } else { gap };
         let adding = if big && self.editing(NewItem(p)) { 2 } else { 0 };
         let whole = items.iter().map(|&i| tall(i)).sum::<i32>() - (gap - 1) + adding <= room;
@@ -1422,6 +1504,11 @@ impl App {
                 if self.editing(NewStep(i)) {
                     f.put(5, y, "◦", a, false);
                     y = self.typed_into(&mut f, &mut m, 7, y, inner - 6);
+                }
+                let said = self.mentioned(&self.id(i), i);
+                if !said.is_empty() && y < h - 2 {
+                    f.ink(5, y, &clip(plain(&format!("also in {}", said.join(", ")), mix(soft, faint, 0.55)), inner - 4), false);
+                    y += 1;
                 }
             }
             y += gap - 1;
@@ -1564,6 +1651,7 @@ impl App {
                 ("a", "add an item; 15m or 2h sets its size"), ("tab", "add a step"), ("s", "status"),
                 ("c", "close the card once all is done"), ("n", "new agent session, with this item as its goal"),
                 ("r", "resume the item's last session"), ("p", "open the repo in your editor"),
+                ("o", "open its first link"), ("t", "go to what it mentions"),
                 ("/", "search"), ("u", "undo"), ("esc", "back"),
             ])
         } else {
@@ -1577,6 +1665,7 @@ impl App {
 
     fn draw(&mut self, w: i32, h: i32) -> Canvas {
         self.size = (w, h);
+        self.link_hrefs.borrow_mut().clear();
         let mut spots: Vec<(Target, f32, f32)> = vec![];
         let mut caret: Option<(i32, i32)> = None;
         let mut cv = Canvas::new(w, h);
@@ -1992,6 +2081,7 @@ impl App {
             Self::glory(&mut cv, ("", "", ""), 1.0 - out * out, 0.3 - self.now * 0.3, out);
         }
         self.spots = spots;
+        cv.hrefs = self.link_hrefs.borrow().clone();
         cv
     }
 }
@@ -2036,6 +2126,36 @@ fn shot(a: &[String]) -> std::io::Result<()> {
     std::fs::write(&a[2], out)
 }
 
+/// After a frame is drawn, lays OSC 8 over its (hyper)links by moving the cursor to each one and
+/// reprinting it inside the escape: a terminal can only start a hyperlink on text it is printing,
+/// not on cells already on screen. The cells come from the finished screen, so nothing looks
+/// different - except that command+click now opens it, which terminals do on their own once they
+/// see the OSC 8. Zellij passes these through (`osc8_hyperlinks`, on by default).
+fn emit_links(cv: &Canvas, buf: &ratatui::buffer::Buffer, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    use ratatui::style::{Color, Modifier};
+    if cv.hrefs.is_empty() { return Ok(()) }
+    let id_at = |x: i32, y: i32| link_id(cv.px[(y * cv.w + x) as usize].style);
+    for (row, c0, c1, id) in links::runs(cv.w, cv.h, id_at) {
+        let Some(href) = cv.hrefs.get(id as usize - 1) else { continue };
+        write!(out, "\x1b[{};{}H{}", row + 1, c0 + 1, links::open(id, href))?;
+        for x in c0..c1 {
+            // The second half of a wide letter is drawn by its first.
+            if cv.px[(row * cv.w + x) as usize].ch == canvas::REST { continue }
+            let Some(cell) = buf.cell((x as u16, row as u16)) else { continue };
+            write!(out, "\x1b[0m")?;
+            for (m, code) in [(Modifier::BOLD, 1), (Modifier::ITALIC, 3), (Modifier::UNDERLINED, 4), (Modifier::CROSSED_OUT, 9)] {
+                if cell.modifier.contains(m) { write!(out, "\x1b[{code}m")? }
+            }
+            for (c, code) in [(cell.fg, 38), (cell.bg, 48)] {
+                if let Color::Rgb(r, g, b) = c { write!(out, "\x1b[{code};2;{r};{g};{b}m")? }
+            }
+            write!(out, "{}", cell.symbol())?;
+        }
+        write!(out, "\x1b[0m{}", links::close())?;
+    }
+    out.flush()
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--shot") && args.len() >= 5 { return shot(&args[1..]) }
@@ -2068,11 +2188,17 @@ fn main() -> std::io::Result<()> {
     let mut last = Instant::now();
     let result = (|| -> std::io::Result<()> {
         let mut looked = Instant::now();
+        let mut stdout = std::io::stdout();
         while !app.quit {
-            term.draw(|f| {
+            let mut cv = Canvas::new(1, 1);
+            let done = term.draw(|f| {
                 let a = f.area();
-                app.draw(a.width as i32, a.height as i32).write(f.buffer_mut());
+                cv = app.draw(a.width as i32, a.height as i32);
+                cv.write(f.buffer_mut());
             })?;
+            // The frame is down; lay (hyper)links over it so command+click opens them (the terminal's
+            // own doing, not ours - see `emit_links`). Mouse capture stays off so it can still see the click.
+            emit_links(&cv, done.buffer, &mut stdout)?;
             // Look for changes from elsewhere once a second. Nothing is drawn unless there are any.
             if app.profile.source.live() {
                 let minute = Local::now().minute();
@@ -2729,6 +2855,88 @@ mod tests {
         let rows: Vec<String> = (0..42).map(|y| (0..140).map(|x| cv.px[(y * 140 + x) as usize].ch).collect()).collect();
         assert!(rows.iter().any(|r| r.matches("14:00").count() == 7) && rows.iter().any(|r| r.contains("and 4 more")));
         assert!(rows.last().unwrap().contains("cards"));
+    }
+
+    #[test]
+    fn links_keep_their_width_and_colour() {
+        let app = app("demo");
+        let ink = app.rich("see [docs](https://example.com/x) now", hex(TEXT));
+        assert_eq!(ink.iter().map(|l| l.0).collect::<String>(), "see docs now");
+        let d = ink[ink.iter().position(|l| l.0 == 'd').unwrap()];
+        assert!(link_id(d.2) != 0 && d.1 == hex(LINK_COLOR));
+        let bare = app.rich("call me at a party, not http://x.test/y!", hex(TEXT));
+        assert_eq!(bare.iter().map(|l| l.0).collect::<String>(), "call me at a party, not http://x.test/y!");
+        assert!(link_id(bare[bare.iter().position(|l| l.0 == 'h').unwrap()].2) != 0, "a bare link is tagged too");
+        // Trailing punctuation and a closing bracket stay outside it.
+        let dot = app.rich("(see http://x.test/y.)", hex(TEXT));
+        let last_h = dot.iter().rposition(|l| link_id(l.2) != 0).unwrap();
+        assert_eq!(dot[last_h].0, 'y');
+        // javascript: and other unsafe schemes are left as plain text, not opened.
+        let unsafe_ = app.rich("javascript:alert(1)", hex(TEXT));
+        assert!(unsafe_.iter().all(|l| link_id(l.2) == 0));
+        // A link long enough to wrap keeps one id across the rows it lands on.
+        let long = format!("look at http://example.test/{}", "a".repeat(80));
+        let wrapped = flow(&app.rich(&long, hex(TEXT)), 20);
+        let ids: Vec<u8> = wrapped.iter().flatten().map(|l| link_id(l.2)).filter(|&id| id != 0).collect();
+        assert!(!ids.is_empty() && ids.iter().all(|&id| id == ids[0]), "the same link keeps one id across wrapped rows");
+    }
+
+    #[test]
+    fn links_keep_their_place_and_style_on_a_full_card() {
+        let mut app = app("demo");
+        app.items[0].text = "~~old~~ **[日本](https://example.com/a)** #x".into();
+        app.items[0].detail = vec!["more at https://example.com/b".into()];
+        // Laying the text out again and again takes no more ids.
+        for _ in 0..100 { app.rich(&app.items[0].text, hex(TEXT)); app.rich(&app.items[0].detail[0], hex(TEXT)); }
+        assert_eq!(app.link_hrefs.borrow().len(), 2);
+        let text = app.target_text(Item(0)).unwrap();
+        assert_eq!(app.first_link(&text).as_deref(), Some("https://example.com/a"));
+        app.items[0].text = "plain".into();
+        assert_eq!(app.first_link(&app.target_text(Item(0)).unwrap()).as_deref(), Some("https://example.com/b"));
+
+        let mut f = Canvas::new(12, 1);
+        f.hrefs = vec!["https://example.com/a".into()];
+        for (x, ch) in [(2, '日'), (3, canvas::REST), (4, 'b')] { f.px[x].ch = ch; f.px[x].style = with_link(BOLD | STRIKE, 1) }
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 12, 1));
+        f.write(&mut buf);
+        let mut out = vec![];
+        emit_links(&f, &buf, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("\x1b[1;3H\x1b]8;id=1;https://example.com/a\x1b\\") && out.ends_with("\x1b]8;;\x1b\\"), "{out:?}");
+        assert!(!out.contains('\0') && out.contains('日') && out.matches("\x1b[1m").count() == 2 && out.matches("\x1b[9m").count() == 2, "{out:?}");
+    }
+
+    #[test]
+    fn a_mention_is_the_whole_reference() {
+        let mut app = app("demo");
+        let id = app.id(1);
+        app.notes.clear();
+        app.items[0].text = format!("after #{id}0 and #{id}-b");
+        assert!(app.mentioned(&id, 1).is_empty());
+        app.items[0].text = format!("after #{id}, then rest");
+        assert_eq!(app.mentioned(&id, 1), [format!("#{}", app.id(0))]);
+    }
+
+    #[test]
+    fn references_can_be_followed_and_leave_a_trace() {
+        let mut app = app("demo");
+        let id1 = app.id(1);
+        play(&mut app, "\n\n mentions #");
+        play(&mut app, &format!("{id1}\n"));
+        assert!(app.items[0].text.contains(&format!("#{id1}")));
+        // A live reference follows, and the mentioned glory shows where else it's named.
+        assert!(app.cursor == Item(0));
+        play(&mut app, "t");
+        assert!(app.cursor == Item(1));
+        for _ in 0..80 { app.tick(0.03); app.draw(120, 40); }
+        let cv = app.draw(120, 40);
+        let rows: Vec<String> = (0..40).map(|y| (0..120).map(|x| cv.px[(y * 120 + x) as usize].ch).collect::<String>()).collect();
+        assert!(rows.iter().any(|r| r.contains("also in")), "the referenced glory shows a back-mention");
+        // A dead reference just sits there and does nothing.
+        play(&mut app, "\n also #not-a-real-one\n");
+        let (before_cursor, before_open) = (app.cursor, app.open);
+        play(&mut app, "t");
+        assert!(app.cursor == before_cursor && app.open == before_open, "a reference to nothing does not move the cursor");
     }
 
     #[test]
