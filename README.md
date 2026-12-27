@@ -1,6 +1,6 @@
 # glories
 
-**A daily planner for the terminal that never feels like a job.**
+** a gentle task tracker, for when you don't want work to _feel_ like work**
 Your projects are a deck of cards, small things are easy to pick off, and nothing
 keeps score. Something that hasn't moved in weeks is just napping.
 
