@@ -1,5 +1,5 @@
 //! Calendar, weather and contacts, fetched in the background. They live only in memory: nothing here reaches the database,
-//! the cards, the command, or `--shot`.
+//! the mission files, the command, or `--shot`.
 
 use crate::data::Person;
 use crate::store::day_of;

@@ -13,7 +13,7 @@ use std::sync::mpsc::{channel, Receiver};
 const VOICE: &str = include_str!("words.txt");
 
 /// Where to ask, from a line like `words: http://127.0.0.1:8001 my-model` in the settings.
-/// Only this machine will do, because the question lists your projects.
+/// Only this machine will do, because the question lists your missions.
 pub fn writer(settings: &Path) -> Option<(String, String)> { place(&std::fs::read_to_string(settings).ok()?) }
 fn place(settings: &str) -> Option<(String, String)> {
     let (url, model) = settings.lines().find_map(|l| l.strip_prefix("words:"))?.trim().split_once(' ')?;
@@ -22,12 +22,12 @@ fn place(settings: &str) -> Option<(String, String)> {
     Some((url.into(), model.trim().into()))
 }
 
-/// What to ask. `lately` are the items it brought up in the last days.
+/// What to ask. `lately` are the glories it brought up in the last days.
 pub fn question(day: &Day, today: NaiveDate, lately: &[String]) -> Option<String> {
-    let mut out = format!("Today is {}. The days ahead: {}.\n\nProjects and their open items:\n", today.format("%A %-d %B"), ahead(today).join(", "));
+    let mut out = format!("Today is {}. The days ahead: {}.\n\nMissions and their open glories:\n", today.format("%A %-d %B"), ahead(today).join(", "));
     let mut any = false;
-    for (p, o) in day.projects.iter().enumerate().filter(|(_, o)| o.status != DONE && !o.hidden) {
-        let open: Vec<String> = day.items.iter().filter(|i| i.project == p && i.done.is_none() && !i.declined).map(|i| (format!("{}-{}", o.key, i.n), &i.text))
+    for (p, o) in day.missions.iter().enumerate().filter(|(_, o)| o.status != DONE && !o.hidden) {
+        let open: Vec<String> = day.glories.iter().filter(|i| i.mission == p && i.done.is_none() && !i.declined).map(|i| (format!("{}-{}", o.key, i.n), &i.text))
             .filter(|(id, _)| !lately.contains(id)).take(4).map(|(id, text)| format!("  {id}: {text}\n")).collect();
         if open.is_empty() { continue }
         any = true;
@@ -40,8 +40,8 @@ fn ahead(today: NaiveDate) -> Vec<String> { (1..7).map(|n| (today + Days::new(n)
 fn body(model: &str, question: &str) -> String {
     let t = json!({"type": "string"});
     let of = |fields: Value| { let names: Vec<_> = fields.as_object().unwrap().keys().cloned().collect(); json!({"type": "object", "properties": fields, "required": names, "additionalProperties": false}) };
-    let shape = of(json!({"morning": t, "afternoon": t, "evening": t, "late": t, "reminder": of(json!({"item": t, "text": t})),
-        "week": {"type": "array", "minItems": 3, "maxItems": 3, "items": of(json!({"day": t, "item": t, "text": t}))}}));
+    let shape = of(json!({"morning": t, "afternoon": t, "evening": t, "late": t, "reminder": of(json!({"glory": t, "text": t})),
+        "week": {"type": "array", "minItems": 3, "maxItems": 3, "items": of(json!({"day": t, "glory": t, "text": t}))}}));
     json!({"model": model, "messages": [{"role": "system", "content": VOICE}, {"role": "user", "content": question}],
         "max_tokens": 3000, "temperature": 0.8, "reasoning_effort": "low",
         "response_format": {"type": "json_schema", "json_schema": {"name": "words", "strict": true, "schema": shape}}}).to_string()
@@ -63,20 +63,22 @@ fn fetch(url: &str, body: &str) -> Option<String> {
     serde_json::from_str::<Value>(text).ok().filter(Value::is_object).map(|v| v.to_string())
 }
 
-/// The items an answer brought up.
-pub fn items(answer: &str) -> Vec<String> {
+/// The glory a line is about. Answers kept from before 0.3.0 call it an item.
+fn id(o: &serde_json::Value) -> Option<&str> { Some(o["glory"].as_str().or(o["item"].as_str())?.trim_start_matches('#')) }
+/// The glories an answer brought up.
+pub fn glories(answer: &str) -> Vec<String> {
     let v: Value = serde_json::from_str(answer).unwrap_or_default();
-    std::iter::once(&v["reminder"]).chain(v["week"].as_array().into_iter().flatten()).filter_map(|o| Some(o["item"].as_str()?.trim_start_matches('#').to_string())).collect()
+    std::iter::once(&v["reminder"]).chain(v["week"].as_array().into_iter().flatten()).filter_map(|o| Some(id(o)?.to_string())).collect()
 }
 
-/// Put an answer into the day it was written for. Items that are finished, gone or made up are left out.
+/// Put an answer into the day it was written for. Glories that are finished, gone or made up are left out.
 pub fn apply(answer: &str, day: &mut Day, today: NaiveDate) {
     let v: Value = serde_json::from_str(answer).unwrap_or_default();
     for (n, part) in ["morning", "afternoon", "evening", "late"].iter().enumerate() { day.hellos[n] = tidy(&v[part], 40) }
     let find = |o: &Value| {
-        let id = o["item"].as_str()?.trim_start_matches('#');
-        let i = day.items.iter().position(|i| format!("{}-{}", day.projects[i.project].key, i.n) == id)?;
-        (day.items[i].done.is_none() && !day.items[i].declined && !day.projects[day.items[i].project].hidden).then_some(i)
+        let id = id(o)?;
+        let i = day.glories.iter().position(|i| format!("{}-{}", day.missions[i.mission].key, i.n) == id)?;
+        (day.glories[i].done.is_none() && !day.glories[i].declined && !day.missions[day.glories[i].mission].hidden).then_some(i)
     };
     let reminder = find(&v["reminder"]).and_then(|i| Some((i, tidy(&v["reminder"]["text"], 110)?)));
     let names = ahead(today);
@@ -105,18 +107,18 @@ mod tests {
     #[test]
     fn an_answer_only_adds_what_fits() {
         let mut day = crate::data::home();
-        let reverb = day.projects.iter().position(|p| p.key == "reverb").unwrap();
+        let reverb = day.missions.iter().position(|p| p.key == "reverb").unwrap();
         let answer = json!({"morning": "Up early, huh.", "afternoon": "Afternoon, back at it.", "evening": "Go!", "late": "The owls are out — still.",
-            "reminder": {"item": "#reverb-1", "text": "The boards are ready, whenever you are."},
-            "week": [{"day": "Sat", "item": "synth-1", "text": "flash the synth"}, {"day": "Sat", "item": "synth-2", "text": "same day"}, {"day": "Fri", "item": "radio-1", "text": "today"},
-                {"day": "Mon", "item": "made-up-9", "text": "nothing"}]}).to_string();
+            "reminder": {"glory": "#reverb-1", "text": "The boards are ready, whenever you are."},
+            "week": [{"day": "Sat", "glory": "synth-1", "text": "flash the synth"}, {"day": "Sat", "glory": "synth-2", "text": "same day"}, {"day": "Fri", "glory": "radio-1", "text": "today"},
+                {"day": "Mon", "glory": "made-up-9", "text": "nothing"}]}).to_string();
         apply(&answer, &mut day, friday());
         assert_eq!(day.hellos, [Some("Up early, huh.".into()), None, None, Some("The owls are out, still.".into())]);
         let (i, text) = day.reminder.clone().unwrap();
-        assert!(day.items[i].project == reverb && text.starts_with("The boards"));
+        assert!(day.glories[i].mission == reverb && text.starts_with("The boards"));
         assert_eq!(day.ideas.iter().map(|d| (d.0, d.2.as_str())).collect::<Vec<_>>(), [(1, "flash the synth")]);
         // Finished since: no reminder about it.
-        day.items[i].done = Some(0.0);
+        day.glories[i].done = Some(0.0);
         apply(&answer, &mut day, friday());
         assert!(day.reminder.is_none());
         apply("not json", &mut day, friday());

@@ -1,12 +1,12 @@
 //! Where a day comes from, and how each profile behaves. The screen only knows `Source` and `Profile`,
-//! so real project cards, or a file that another agent fills from Jira, can replace the samples.
+//! so real mission files, or a file that another agent fills from Jira, can replace the samples.
 
 use crate::jump::Known;
 use crate::data::{self, Day};
 use crate::store::Store;
 use std::path::PathBuf;
 
-/// Something you did. Items go by their reference (`pedal-1`), projects by their key, steps by their text.
+/// Something you did. Glories go by their reference (`pedal-1`), missions by their key, steps by their text.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
     /// With the steps that were on show, so one that has just arrived isn't finished unseen.
@@ -17,7 +17,7 @@ pub enum Change {
     Declined(String),
     Reworded(String, String),
     Sized(String, u32),
-    Added { project: String, text: String, mins: Option<u32>, agent: bool },
+    Added { mission: String, text: String, mins: Option<u32>, agent: bool },
     Removed(String),
     Restored(String),
     StepAdded(String, String),
@@ -34,7 +34,7 @@ pub enum Change {
 pub trait Source {
     fn load(&self) -> Day;
     /// Pass a change on to wherever the day came from; a Jira source would update the ticket here. Gives the
-    /// number of an added item, or what to say if the change can't be made anymore.
+    /// number of an added glory, or what to say if the change can't be made anymore.
     fn send(&self, _change: &Change) -> Result<Option<u32>, String> { Ok(None) }
     /// Whether others can change the day while it's on screen.
     fn live(&self) -> bool { false }
@@ -44,11 +44,11 @@ pub trait Source {
     fn wants_words(&self) -> Option<String> { None }
     /// Keep its answer for the rest of the day.
     fn keep_words(&self, _answer: &str) {}
-    /// The agent sessions that worked on a project.
+    /// The agent sessions that worked on a mission.
     fn sessions(&self, _key: &str) -> Vec<Known> { vec![] }
     /// What happened on a mission, oldest first: for a resumed session's "what changed since" message.
     fn history(&self, _key: &str) -> Vec<String> { vec![] }
-    /// Remember that a session works on an item (0 for the project as a whole), or forget it.
+    /// Remember that a session works on a glory (0 for the mission as a whole), or forget it.
     fn link(&self, _key: &str, _n: u32, _agent: &str, _id: &str, _on: bool) -> Result<(), String> { Ok(()) }
     /// Something wrong that you should know about, once.
     fn trouble(&self) -> Option<String> { None }
@@ -72,19 +72,19 @@ impl Source for Sample {
 /// `home` is the real thing, and `trial` is a place to try things. `demo` and `work` are samples.
 pub const NAMES: [&str; 4] = ["home", "work", "demo", "trial"];
 
-/// Where a profile keeps its database and its cards, if it has them.
+/// Where a profile keeps its database and its missions, if it has them.
 pub fn places(name: &str) -> Option<(PathBuf, PathBuf)> {
     if !["home", "trial"].contains(&name) { return None }
     let dir = std::env::var_os("GLORIES_DIR").map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share/glories")))?.join(name);
-    Some((dir.clone(), dir.join("cards")))
+    Some((dir.clone(), dir.join("missions")))
 }
 
-/// The very first time there's nothing yet: start with one card that shows how it works.
+/// The very first time there's nothing yet: start with one mission file that shows how it works.
 pub fn welcome(name: &str) -> std::io::Result<()> {
-    let Some((_, cards)) = places(name).filter(|(_, cards)| name == "home" && !cards.exists()) else { return Ok(()) };
-    std::fs::create_dir_all(&cards)?;
-    std::fs::write(cards.join("glories.md"), include_str!("welcome.md"))
+    let Some((_, missions)) = places(name).filter(|(_, missions)| name == "home" && !missions.exists() && !missions.with_file_name("cards").exists()) else { return Ok(()) };
+    std::fs::create_dir_all(&missions)?;
+    std::fs::write(missions.join("glories.md"), include_str!("welcome.md"))
 }
 
 pub fn profile(name: &str) -> Result<Profile, String> {
@@ -93,7 +93,7 @@ pub fn profile(name: &str) -> Result<Profile, String> {
         "demo" => Ok(home(Box::new(Sample(data::home)))),
         "work" => Ok(Profile { source: Box::new(Sample(data::work)), enough: false, hellos: data::WORK_HELLOS }),
         _ => match places(name) {
-            Some((dir, cards)) => Ok(home(Box::new(Store::open(&dir, &cards, "you")?))),
+            Some((dir, missions)) => Ok(home(Box::new(Store::open(&dir, &missions, "you")?))),
             None => Err(format!("no profile called {name}. There is {}.", NAMES.join(", "))),
         },
     }

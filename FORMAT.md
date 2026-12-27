@@ -98,6 +98,10 @@ agent: omp
 
 One copy of the database a day in `backups/`, the newest 14 kept. To go back, quit glories and copy one over `glories.db` (remove `glories.db-wal` and `glories.db-shm` first).
 
+## Coming from 0.2.0
+
+Missions used to be called projects or cards, and glories items. The first time 0.3.0 opens a planner it renames what's stored to match: the tables in the database, the `cards/` folder and the `last_item` field. It all happens or none of it does. What was there before is in `backups/before-0.3.0`, and isn't cleared out with the daily copies. 0.2.0 can't open a renamed planner; to go back, quit glories and put that `glories.db` and `cards/` in the place of `glories.db` and `missions/` (remove `glories.db-wal` and `glories.db-shm`). The metrics have new names too, listed below.
+
 ## People
 
 `contacts/people` reads the names in the Mac's contacts for the `@` list: names only, kept in memory, and only when glories itself started it. macOS asks once, the first time glories opens. Build it with `contacts/build.sh`; after a rebuild macOS asks again. Missions win when a name is the same, and people who share a first name get part of their last name (`@ana`, `@ana-s`).
@@ -131,9 +135,9 @@ A Jira source for work.
 | `glories_up`, `glories_database_ok` | | the database can be read; SQLite finds it sound |
 | `glories_database_bytes`, `glories_wal_bytes`, `glories_backup_timestamp_seconds` | | sizes, and the last backup |
 | `glories_missions_missing`, `glories_missions_unsaved` | | missions that are gone, or not up to date yet |
-| `glories_errors_total` | `kind` | lines in `errors.jsonl`: `database`, `files`, `card`, `backup`, `calendar`, `words`, `metrics`, `crash` |
+| `glories_errors_total` | `kind` | lines in `errors.jsonl`: `database`, `files`, `mission`, `backup`, `calendar`, `words`, `metrics`, `crash` |
 | `glories_build_info` | `version` | always 1 |
 
-`owner` is whose glory it is, `you` or `agent`. `by` is who made the change: `you` in glories, `card` for an edited mission file, `claude`, `omp`, or whatever `GLORIES_WHO` says before a colon. For finished work per day, try `sum by (mission) (increase(glories_finished_total[1d]))`.
+`owner` is whose glory it is, `you` or `agent`. `by` is who made the change: `you` in glories, `file` for an edited mission file, `claude`, `omp`, or whatever `GLORIES_WHO` says before a colon. For finished work per day, try `sum by (mission) (increase(glories_finished_total[1d]))`.
 
 `errors.jsonl` starts over at 1 MB and keeps the one before as `errors.old.jsonl`. The same error again within a minute is written once.

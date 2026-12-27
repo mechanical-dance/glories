@@ -1,4 +1,4 @@
-//! Keys for a line of text, the same in every field: cards, notes and search.
+//! Keys for a line of text, the same in every field: mission files, notes and search.
 
 use super::canvas::wide;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};

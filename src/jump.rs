@@ -1,16 +1,16 @@
-//! From a card to the work itself: an agent session, new or old, or the repo, in a new Zellij tab.
+//! From a mission to the work itself: an agent session, new or old, or the repo, in a new Zellij tab.
 //!
-//! glories remembers which session worked on which item (`glories on`). The card says the rest: `repo: ~/code/radio`
+//! glories remembers which session worked on which glory (`glories on`). The mission says the rest: `repo: ~/code/radio`
 //! and `agent: omp`. If those lines live in another folder of
 //! notes with the same file names, a `links: FOLDER` line in the settings says which.
 
-use crate::card::{field, front};
+use crate::mission::{field, front};
 use chrono::{Local, TimeZone};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Where a project's work is, and which agent starts on it.
+/// Where a mission's work is, and which agent starts on it.
 #[derive(Default, Debug, PartialEq)]
 struct Links { repo: Option<PathBuf>, agent: Option<String>, notes: Option<PathBuf> }
 
@@ -18,15 +18,15 @@ struct Links { repo: Option<PathBuf>, agent: Option<String>, notes: Option<PathB
 #[derive(Clone, Debug, PartialEq)]
 struct Session { agent: &'static str, id: String, at: SystemTime, file: PathBuf }
 
-/// A session of a project as glories remembers it: the item (0 for the project as a whole), the agent and the id.
+/// A session of a mission as glories remembers it: the glory (0 for the mission as a whole), the agent and the id.
 pub type Known = (u32, String, String);
 
 fn home() -> PathBuf { std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default() }
 fn full(home: &Path, s: &str) -> PathBuf { s.strip_prefix("~/").map_or_else(|| PathBuf::from(s), |rest| home.join(rest)) }
 
-/// Open the project's repo in your editor.
+/// Open the mission's repo in your editor.
 pub fn repo(dir: &Path, key: &str) -> Result<String, String> {
-    let repo = links(&home(), dir, key).repo.ok_or("This card doesn't say where its repo is. A `repo: ~/path` line at its top will do.")?;
+    let repo = links(&home(), dir, key).repo.ok_or("This mission doesn't say where its repo is. A `repo: ~/path` line at its top will do.")?;
     if !repo.is_dir() { return Err(format!("There's no folder at {}.", repo.display())) }
     let editor = ["VISUAL", "EDITOR"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.trim().is_empty())).ok_or("Set EDITOR first, so glories knows what to open it with.")?;
     let mut words: Vec<&str> = editor.split_whitespace().collect();
@@ -60,14 +60,14 @@ fn last(all: Vec<Session>, known: &[Known]) -> Option<Session> {
 
 /// A glory a session is on: its reference (`radio-1`), its own number, its text and detail, and its steps.
 #[derive(Clone, Debug)]
-pub struct Glory { pub item: String, pub n: u32, pub text: String, pub detail: Vec<String>, pub steps: Vec<(String, bool)> }
+pub struct Glory { pub id: String, pub n: u32, pub text: String, pub detail: Vec<String>, pub steps: Vec<(String, bool)> }
 
 /// What a session is for: the mission (name and what it's for), the glory it's on (or none for the mission as a whole),
 /// and the mission's open glories, so the agent has something to go by.
 #[derive(Clone, Debug)]
 pub struct Job { pub key: String, pub mission: String, pub about: String, pub name: String, pub glory: Option<Glory>, pub open: Vec<Glory> }
 
-/// Which agent a project starts with, and a new id for its session. An `agent:` line on the card says so, or one in the settings.
+/// Which agent a mission starts with, and a new id for its session. An `agent:` line on the mission says so, or one in the settings.
 pub fn plan(dir: &Path, key: &str) -> Result<(String, String), String> {
     let agent = links(&home(), dir, key).agent.or_else(|| setting(dir, "agent:")).unwrap_or("claude".into());
     let name = agent.split_whitespace().next().unwrap_or("").to_string();
@@ -82,8 +82,8 @@ pub fn plan(dir: &Path, key: &str) -> Result<(String, String), String> {
 pub fn start(dir: &Path, job: &Job, agent: &str, id: &str) -> Result<String, String> {
     let home = home();
     let links = links(&home, dir, &job.key);
-    // Without a repo yet, the folder with the project's notes will do.
-    let at = links.repo.clone().or_else(|| links.notes.as_ref()?.parent().map(PathBuf::from)).filter(|d| d.is_dir()).ok_or("This card doesn't say where its repo is. A `repo: ~/path` line at its top will do.")?;
+    // Without a repo yet, the folder with the mission's notes will do.
+    let at = links.repo.clone().or_else(|| links.notes.as_ref()?.parent().map(PathBuf::from)).filter(|d| d.is_dir()).ok_or("This mission doesn't say where its repo is. A `repo: ~/path` line at its top will do.")?;
     let pane = tab(&at)?;
     run(&pane, &command(agent, id, job).iter().map(String::as_str).collect::<Vec<_>>())?;
     Ok(fill(&pane, id, &message(job, links.notes.as_deref(), None), "It's open in a new tab. The prompt is yours to send."))
@@ -112,11 +112,11 @@ fn message(job: &Job, notes: Option<&Path>, since: Option<&[String]>) -> String 
     }
     if job.glory.is_none() && !job.open.is_empty() {
         out += "Open glories:\n";
-        for g in &job.open { out += &format!("- {} {}\n", g.item, g.text) }
+        for g in &job.open { out += &format!("- {} {}\n", g.id, g.text) }
     }
     match &job.glory {
         Some(g) => {
-            out += &format!("Glory #{}: {}\n", g.item, g.text);
+            out += &format!("Glory #{}: {}\n", g.id, g.text);
             for d in &g.detail { out += &format!("{d}\n") }
             if !g.steps.is_empty() {
                 out += "Steps:\n";
@@ -130,13 +130,13 @@ fn message(job: &Job, notes: Option<&Path>, since: Option<&[String]>) -> String 
     out += &format!("Notes: {}\n", notes.map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()));
     out += "Finished means it's done and checked, or only the user's part is left and they know what that is.\n";
     match &job.glory {
-        Some(g) => out += &format!("Run `glories done {}`, or `glories done {} STEP` for one step, once that's so. If you move on to another glory, run `glories on GLORY`, so this session is found under it instead.\n", g.item, g.item),
+        Some(g) => out += &format!("Run `glories done {}`, or `glories done {} STEP` for one step, once that's so. If you move on to another glory, run `glories on GLORY`, so this session is found under it instead.\n", g.id, g.id),
         None => out += &format!("Run `glories on {k}-N` when you start on a glory, so this session is found under it, and `glories done {k}-N` for each glory you finish, or `glories done {k}-N STEP` for one step.\n", k = job.key),
     }
     out
 }
 
-/// Days until each item's newest session is deleted. Claude Code does that after a while; omp keeps its sessions.
+/// Days until each glory's newest session is deleted. Claude Code does that after a while; omp keeps its sessions.
 pub fn ending(known: &[(String, Known)]) -> Vec<(String, u32, i64)> {
     if known.is_empty() { return vec![] }
     let home = home();
@@ -167,9 +167,9 @@ impl Session {
     }
 }
 
-/// A project's card: its file name and text.
-fn card(dir: &Path, key: &str) -> Option<(String, String)> {
-    std::fs::read_dir(dir.join("cards")).ok()?.flatten().find_map(|e| {
+/// A mission's file: its name and text.
+fn mission_file(dir: &Path, key: &str) -> Option<(String, String)> {
+    std::fs::read_dir(dir.join("missions")).ok()?.flatten().find_map(|e| {
         let name = e.file_name().into_string().ok().filter(|n| n.ends_with(".md"))?;
         let text = std::fs::read_to_string(e.path()).ok()?;
         let own = head(&text, "key").or_else(|| head(&text, "slug")).unwrap_or_else(|| name.trim_end_matches(".md").into());
@@ -179,10 +179,10 @@ fn card(dir: &Path, key: &str) -> Option<(String, String)> {
 fn setting(dir: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(dir.join("settings")).ok()?.lines().find_map(|l| l.strip_prefix(name)).map(|l| l.trim().to_string()).filter(|l| !l.is_empty())
 }
-/// What the project's card says, and then what the notes with the same file name add.
+/// What the mission's file says, and then what the notes with the same file name add.
 fn links(home: &Path, dir: &Path, key: &str) -> Links {
     let mut out = Links::default();
-    let Some((name, text)) = card(dir, key) else { return out };
+    let Some((name, text)) = mission_file(dir, key) else { return out };
     out.notes = setting(dir, "links:").map(|l| full(home, &l).join(&name)).filter(|f| f.is_file());
     let more = out.notes.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
     for text in [Some(text), more].into_iter().flatten() {
@@ -329,13 +329,13 @@ mod tests {
     }
 
     #[test]
-    fn a_card_leads_back_to_its_last_session() {
+    fn a_mission_leads_back_to_its_last_session() {
         let h = std::env::temp_dir().join(format!("glories-jump-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&h);
         let dir = h.join("planner");
         std::fs::create_dir_all(h.join("code/my.radio")).unwrap();
-        put(dir.join("cards/kitchen.md"), "---\nkey: radio\n---\n", 0);
-        put(dir.join("cards/other.md"), "---\nslug: other\nrepo: none\n---\n", 0);
+        put(dir.join("missions/kitchen.md"), "---\nkey: radio\n---\n", 0);
+        put(dir.join("missions/other.md"), "---\nslug: other\nrepo: none\n---\n", 0);
         put(dir.join("settings"), "links: ~/notes\n", 0);
         put(h.join("notes/kitchen.md"), "---\nrepo: ~/code/my.radio (the new one)\nagent: omp --model x\nsessions: [omp:aa-1, claude:bb-2, claude:gone]\n---\n", 0);
         let l = links(&h, &dir, "radio");
@@ -361,7 +361,7 @@ mod tests {
         // Starting: just the session id, no goal mode and no appended system prompt; omp names its own sessions.
         let job = Job {
             key: "radio".into(), mission: "Radio".into(), about: "A kitchen radio".into(), name: "radio-1 Turn".into(),
-            glory: Some(Glory { item: "radio-1".into(), n: 1, text: "Turn \"it\"".into(), detail: vec!["It sticks.".into()],
+            glory: Some(Glory { id: "radio-1".into(), n: 1, text: "Turn \"it\"".into(), detail: vec!["It sticks.".into()],
                 steps: vec![("Find a dial".into(), true), ("Fit it".into(), false)] }),
             open: vec![],
         };
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn a_new_session_gets_the_mission_the_glory_and_the_next_step() {
-        let g = Glory { item: "radio-1".into(), n: 1, text: "Turn \"it\"".into(), detail: vec!["It sticks.".into()],
+        let g = Glory { id: "radio-1".into(), n: 1, text: "Turn \"it\"".into(), detail: vec!["It sticks.".into()],
             steps: vec![("Find a dial".into(), true), ("Fit it".into(), false)] };
         let text = message(&job(Some(g)), Some(Path::new("/notes/radio.md")), None);
         assert!(text.contains("Mission: Radio — A kitchen radio"));
@@ -425,8 +425,8 @@ mod tests {
     #[test]
     fn the_mission_prompt_lists_open_glories_and_skips_the_dash_when_about_is_empty() {
         let open = vec![
-            Glory { item: "radio-1".into(), n: 1, text: "Turn it".into(), detail: vec![], steps: vec![] },
-            Glory { item: "radio-2".into(), n: 2, text: "Fit it".into(), detail: vec![], steps: vec![] },
+            Glory { id: "radio-1".into(), n: 1, text: "Turn it".into(), detail: vec![], steps: vec![] },
+            Glory { id: "radio-2".into(), n: 2, text: "Fit it".into(), detail: vec![], steps: vec![] },
         ];
         let mut j = job(None);
         j.about = "  ".into();
@@ -509,24 +509,13 @@ mod tests {
         assert!(screen.contains("Mission: radio"), "screen:\n{screen}");
         // Not submitted: the prompt is still in the input box, not above it.
         act(&["close-pane", "--pane-id", &pane]).unwrap();
-        // Remove the session file this try created, if identifiable by the id.
-        let home = home();
-        for d in [".omp/agent/sessions"] {
-            for f in walk(&home.join(d)) {
-                let Ok(t) = std::fs::read_to_string(&f) else { continue };
-                if t.contains(id) { let _ = std::fs::remove_file(&f); }
+        // Remove what this try left behind, going by the name alone: other sessions may well quote the id.
+        for d in std::fs::read_dir(home().join(".omp/agent/sessions")).into_iter().flatten().flatten() {
+            for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten().map(|f| f.path()) {
+                let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if name.ends_with(&format!("_{id}.jsonl")) { let _ = std::fs::remove_file(&f); }
+                if name.ends_with(&format!("_{id}")) { let _ = std::fs::remove_dir_all(&f); }
             }
         }
-    }
-
-    fn walk(dir: &Path) -> Vec<PathBuf> {
-        let mut out = vec![];
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
-            }
-        }
-        out
     }
 }

@@ -1,7 +1,7 @@
-//! glories: a daily planner. `demo` and `work` are samples; `home` and `trial` keep a database and cards.
+//! glories: a daily planner. `demo` and `work` are samples; `home` and `trial` keep a database and mission files.
 
 mod canvas;
-mod card;
+mod mission;
 mod command;
 mod data;
 mod input;
@@ -17,7 +17,7 @@ mod words;
 
 use canvas::*;
 use chrono::{Datelike, Duration as Days, Local, Timelike};
-use data::{Project, When, BYES, DONE, STATUS};
+use data::{Mission, When, BYES, DONE, STATUS};
 use source::{profile, Change, Profile, NAMES};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::cell::RefCell;
@@ -46,18 +46,18 @@ const QUICK: u32 = 15;
 const LOOK: Duration = Duration::from_secs(1);
 const THROW: f32 = 0.42;
 const BLOOM: f32 = 1.5;
-/// How long a closed item stays in place before it joins today's list, and how long the gap takes to close.
+/// How long a closed glory stays in place before it joins today's list, and how long the gap takes to close.
 const LINGER: f32 = 1.5;
 const FOLD: f32 = 0.22;
 const BYE: f32 = 2.6;
 /// Arriving: how long the rings take to open onto the day.
 const OPEN: f32 = 0.55;
-/// How long a closed card takes to rise into the light.
+/// How long a closed mission takes to rise into the light.
 const RISE: f32 = 1.5;
 
 /// Anything a cursor can rest on or an editor can change.
 #[derive(PartialEq, Clone, Copy)]
-enum Target { Now(usize), About(usize), Item(usize), Step(usize, usize), Note(usize), NewItem(usize), NewStep(usize) }
+enum Target { Now(usize), About(usize), Glory(usize), Step(usize, usize), Note(usize), NewGlory(usize), NewStep(usize) }
 use Target::*;
 
 struct Edit { target: Target, text: Vec<char>, cur: usize, pick: usize, wrap: std::cell::Cell<usize> }
@@ -65,17 +65,17 @@ struct Edit { target: Target, text: Vec<char>, cur: usize, pick: usize, wrap: st
 /// One line of the notes: a note, or a point under one. A note and its points share a hue.
 struct Line { text: String, depth: usize, hue: usize }
 
-/// A completion for a reference: what to insert, what it is, its colour, and the item it names.
-struct Hint { insert: String, what: String, c: C, item: Option<usize> }
+/// A completion for a reference: what to insert, what it is, its colour, and the glory it names.
+struct Hint { insert: String, what: String, c: C, glory: Option<usize> }
 
 #[derive(PartialEq, Clone, Copy)]
 enum Way { Thrown, Back, Closed }
-/// A card in flight: thrown off the deck, coming back, or closed for good.
-struct Flight { card: usize, at: f32, way: Way }
-/// `first` is the card that opened the menu; the ones after it only swap.
-struct Offer { first: bool, item: usize, at: f32, leaving: Option<(usize, f32)>, back: bool }
+/// A mission in flight: thrown off the deck, coming back, or closed for good.
+struct Flight { mission: usize, at: f32, way: Way }
+/// `first` is the mission that opened the menu; the ones after it only swap.
+struct Offer { first: bool, glory: usize, at: f32, leaving: Option<(usize, f32)>, back: bool }
 struct Bloom { x: f32, y: f32, at: f32, reach: f32 }
-enum Undo { Hidden(usize, usize), Closed(Target), Finished { card: usize, slot: usize, status: usize } }
+enum Undo { Hidden(usize, usize), Closed(Target), Finished { mission: usize, slot: usize, status: usize } }
 
 struct App {
     profile: Profile,
@@ -93,29 +93,29 @@ struct App {
     /// Calendar and weather, as they come in.
     outside: Option<std::sync::mpsc::Receiver<outside::Word>>,
     now: f32,
-    projects: Vec<Project>,
-    items: Vec<data::Item>,
+    missions: Vec<Mission>,
+    glories: Vec<data::Glory>,
     people: Vec<data::Person>,
     notes: Vec<Line>,
     hues: usize,
-    /// The notes card: whether it's up, and how far it has come.
+    /// The notes mission: whether it's up, and how far it has come.
     notes_open: bool,
     sheet: f32,
     deck: Vec<usize>,
-    /// The one type of project on show, if you picked one.
+    /// The one type of mission on show, if you picked one.
     only: Option<String>,
-    /// Only the awake projects, or only the napping ones, if you picked a side.
+    /// Only the awake missions, or only the napping ones, if you picked a side.
     side: Option<Side>,
     /// When you last picked a focus or a side, and how far the row of choices has unfolded.
     chose: f32,
     row: f32,
-    /// Two cards that may be here from the other side: one you just moved there, until you're done with it, and
+    /// Two missions that may be here from the other side: one you just moved there, until you're done with it, and
     /// the one the picked glory belongs to, until you move on.
     kept: Option<usize>,
     guest: Option<usize>,
-    /// Projects closed today, and when.
+    /// Missions closed today, and when.
     finished: Vec<(usize, f32)>,
-    /// When the help card came up, if it's up.
+    /// When the help mission came up, if it's up.
     help: Option<f32>,
     /// The hello on the way in, while it shows.
     hi: bool,
@@ -123,10 +123,10 @@ struct App {
     pos: f32,
     open: bool,
     grow: f32,
-    /// The picked glory, always one from the front card; and since when the deck is due to move to it.
+    /// The picked glory, always one from the front mission; and since when the deck is due to move to it.
     win: Option<usize>,
     follow: Option<f32>,
-    /// Selected row in an open card.
+    /// Selected row in an open mission.
     cursor: Target,
     edit: Option<Edit>,
     undo: Vec<Undo>,
@@ -136,7 +136,7 @@ struct App {
     offer: Option<Offer>,
     search: Option<search::Search>,
     bye: Option<(usize, f32)>,
-    /// Each project's top line as shown: how far it's lit, and how much of it is in glory colours.
+    /// Each mission's top line as shown: how far it's lit, and how much of it is in glory colours.
     lines: Vec<(f32, f32)>,
     /// The furthest each line has been, so adding work never shortens it.
     held: Vec<f32>,
@@ -158,7 +158,7 @@ struct App {
     quit: bool,
 }
 
-/// What a card's face tells the screen: where its rows are and where the typing cursor sits.
+/// What a mission's face tells the screen: where its rows are and where the typing cursor sits.
 #[derive(Default)]
 struct Marks { spots: Vec<(Target, i32, i32)>, caret: Option<(i32, i32)> }
 
@@ -174,7 +174,7 @@ fn tint(kind: &str) -> C {
         _ => 0xB9A5E8,
     })
 }
-fn accent(p: &Project) -> C { tint(p.types.first().map_or("", |t| t.as_str())) }
+fn accent(p: &Mission) -> C { tint(p.types.first().map_or("", |t| t.as_str())) }
 fn note_hue(n: usize) -> C { spectrum(0.1 + n as f32 * 0.17) }
 fn ease(t: f32) -> f32 { 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3) }
 fn length(mins: u32) -> String {
@@ -266,64 +266,64 @@ enum Side { Awake, Napping }
 impl App {
     fn new(profile: Profile) -> Self {
         let day = profile.source.load();
-        let deck = (0..day.projects.len()).filter(|&p| !day.projects[p].hidden && day.projects[p].status != DONE).collect();
-        let finished = day.projects.iter().enumerate().filter_map(|(p, o)| Some((p, o.closed?))).collect();
+        let deck = (0..day.missions.len()).filter(|&p| !day.missions[p].hidden && day.missions[p].status != DONE).collect();
+        let finished = day.missions.iter().enumerate().filter_map(|(p, o)| Some((p, o.closed?))).collect();
         let mut app = App {
             hellos: day.hellos, ideas: day.ideas, writer: None, ask_at: Instant::now(), answer: None,
-            profile, reminder: day.reminder, weather: day.weather, week: day.week, outside: None, dir: None, notes: vec![], hues: 0, items: day.items, people: day.people,
+            profile, reminder: day.reminder, weather: day.weather, week: day.week, outside: None, dir: None, notes: vec![], hues: 0, glories: day.glories, people: day.people,
             notes_open: false, sheet: 0.0, only: None, side: None, chose: -9.0, row: 0.0, kept: None, guest: None, finished, help: None, hi: true,
-            now: 0.0, deck, projects: day.projects, at: 0, pos: -0.6,
+            now: 0.0, deck, missions: day.missions, at: 0, pos: -0.6,
             open: false, grow: 0.0, win: None, follow: None, cursor: Now(0), edit: None, undo: vec![], flight: None, blooms: vec![],
             said: None, offer: None, search: None, bye: None, lines: vec![], held: vec![], notes_y: 0, stale: false, blind: false, morning: false, size: (0, 0), spots: vec![],
             link_hrefs: RefCell::new(vec![]), quit: false, pending: None,
         };
         app.take_notes(&day.notes);
-        app.held = (0..app.projects.len()).map(|p| app.share(p).max(app.projects[p].held)).collect();
-        app.lines = (0..app.projects.len()).map(|p| app.line(p)).collect();
+        app.held = (0..app.missions.len()).map(|p| app.share(p).max(app.missions[p].held)).collect();
+        app.lines = (0..app.missions.len()).map(|p| app.line(p)).collect();
         app.pick_front();
         app
     }
 
     fn part(hour: u32) -> usize { match hour { 5..=11 => 0, 12..=17 => 1, 18..=22 => 2, _ => 3 } }
 
-    fn closed(&self) -> usize { self.items.iter().filter(|i| i.done.is_some_and(|d| self.today(d))).count() }
-    /// How much of a project's work is done, 0 to 1. Finished steps count toward their item. Declined work
+    fn closed(&self) -> usize { self.glories.iter().filter(|i| i.done.is_some_and(|d| self.today(d))).count() }
+    /// How much of a mission's work is done, 0 to 1. Finished steps count toward their glory. Declined work
     /// doesn't count either way.
     fn share(&self, p: usize) -> f32 {
-        let items: Vec<usize> = self.project_items(p).into_iter().filter(|&i| !self.items[i].declined).collect();
-        let done: f32 = items.iter().map(|&i| {
-            let steps = &self.items[i].steps;
+        let glories: Vec<usize> = self.mission_glories(p).into_iter().filter(|&i| !self.glories[i].declined).collect();
+        let done: f32 = glories.iter().map(|&i| {
+            let steps = &self.glories[i].steps;
             let finished = steps.iter().filter(|s| s.done.is_some()).count() as f32;
-            match self.items[i].done {
+            match self.glories[i].done {
                 Some(_) => 1.0,
-                // An item is only all done once it's marked done itself.
+                // A glory is only all done once it's marked done itself.
                 None => 0.9 * finished / steps.len().max(1) as f32,
             }
         }).sum();
-        done / items.len().max(1) as f32
+        done / glories.len().max(1) as f32
     }
-    /// Where a project's top line is heading. Only a card with nothing left gets the full length and the glory colours.
+    /// Where a mission's top line is heading. Only a mission with nothing left gets the full length and the glory colours.
     fn line(&self, p: usize) -> (f32, f32) {
         let share = self.share(p);
         if share >= 1.0 { (1.0, 1.0) } else { (share.max(self.held[p]).min(0.94), 0.0) }
     }
-    /// Every small thing on the deck, of the picked type. Napping projects count as much as awake ones: the two take
-    /// turns, and so do the projects, so a small thing can bring any of them back.
+    /// Every small thing on the deck, of the picked type. Napping missions count as much as awake ones: the two take
+    /// turns, and so do the missions, so a small thing can bring any of them back.
     fn small(&self) -> Vec<usize> {
         let mut seen: Vec<(usize, usize, usize)> = vec![];
-        // One per project is enough: its first item with the fewest days left.
+        // One per mission is enough: its first glory with the fewest days left.
         let mut first: Vec<(usize, i64, usize)> = vec![];
-        for (i, it) in self.items.iter().enumerate().filter(|(_, it)| it.done.is_none() && !it.declined) {
+        for (i, it) in self.glories.iter().enumerate().filter(|(_, it)| it.done.is_none() && !it.declined) {
             let Some(d) = it.left.filter(|d| *d <= SOON) else { continue };
-            match first.iter_mut().find(|f| f.0 == it.project) { Some(f) => if d < f.1 { *f = (it.project, d, i) }, None => first.push((it.project, d, i)) }
+            match first.iter_mut().find(|f| f.0 == it.mission) { Some(f) => if d < f.1 { *f = (it.mission, d, i) }, None => first.push((it.mission, d, i)) }
         }
         let runs_out = |i: usize| first.iter().find(|f| f.2 == i).map(|f| f.1);
-        let mut out: Vec<_> = (0..self.items.len()).filter(|&i| {
-            let it = &self.items[i];
+        let mut out: Vec<_> = (0..self.glories.len()).filter(|&i| {
+            let it = &self.glories[i];
             // Declined work is never a little glory to pick off.
-            !it.declined && (it.quick || runs_out(i).is_some()) && self.fits(it.project) && it.done.is_none_or(|d| self.now - d < LINGER || self.today(d))
+            !it.declined && (it.quick || runs_out(i).is_some()) && self.fits(it.mission) && it.done.is_none_or(|d| self.now - d < LINGER || self.today(d))
         }).map(|i| {
-            let p = self.items[i].project;
+            let p = self.glories[i].mission;
             let at = seen.iter().position(|s| s.0 == p).unwrap_or_else(|| {
                 let rank = seen.iter().filter(|s| self.awake(s.0) == self.awake(p)).count();
                 seen.push((p, rank, 0));
@@ -338,37 +338,37 @@ impl App {
     }
     /// Quick wins on show: open ones, and closed ones still having their moment.
     fn wins(&self) -> Vec<usize> {
-        self.small().into_iter().filter(|&i| self.items[i].done.is_none_or(|d| self.now - d < LINGER)).collect()
+        self.small().into_iter().filter(|&i| self.glories[i].done.is_none_or(|d| self.now - d < LINGER)).collect()
     }
-    fn open_wins(&self) -> Vec<usize> { self.wins().into_iter().filter(|&i| self.items[i].done.is_none()).collect() }
+    fn open_wins(&self) -> Vec<usize> { self.wins().into_iter().filter(|&i| self.glories[i].done.is_none()).collect() }
     fn picked_win(&self) -> Option<usize> { self.win.filter(|i| self.open_wins().contains(i)) }
 
-    fn left_on(&self, p: usize) -> Vec<usize> { self.project_items(p).into_iter().filter(|&i| self.items[i].done.is_none() && !self.items[i].declined).collect() }
-    /// What space finishes on the main screen: the picked glory, or the only thing left on the front card.
+    fn left_on(&self, p: usize) -> Vec<usize> { self.mission_glories(p).into_iter().filter(|&i| self.glories[i].done.is_none() && !self.glories[i].declined).collect() }
+    /// What space finishes on the main screen: the picked glory, or the only thing left on the front mission.
     fn within_reach(&self) -> Option<usize> {
         self.picked_win().or_else(|| match self.left_on(*self.shown().get(self.at)?)[..] { [only] => Some(only), _ => None })
     }
 
-    /// After the cards moved: pick a glory from the front card, or none if it has none.
+    /// After the missions moved: pick a glory from the front mission, or none if it has none.
     fn pick_front(&mut self) {
         let front = self.shown().get(self.at).copied();
-        let here = |i: &usize| Some(self.items[*i].project) == front;
+        let here = |i: &usize| Some(self.glories[*i].mission) == front;
         self.win = self.picked_win().filter(here).or_else(|| self.open_wins().into_iter().find(here));
         self.follow = None;
     }
-    /// After the pick moved: bring its card to the front.
+    /// After the pick moved: bring its mission to the front.
     fn follow_pick(&mut self) {
         self.follow = None;
-        let project = self.picked_win().map(|i| self.items[i].project);
-        self.host(project.filter(|&p| !self.near(p)).or(self.guest.filter(|&g| Some(g) == project)));
-        if let Some(at) = self.shown().iter().position(|&p| Some(p) == project) {
+        let mission = self.picked_win().map(|i| self.glories[i].mission);
+        self.host(mission.filter(|&p| !self.near(p)).or(self.guest.filter(|&g| Some(g) == mission)));
+        if let Some(at) = self.shown().iter().position(|&p| Some(p) == mission) {
             self.at = at;
             // Go whichever way round is shorter.
             let n = self.shown().len() as f32;
             self.pos += ((self.at as f32 - self.pos) / n).round() * n;
         }
     }
-    /// One card over. The deck goes round at both ends.
+    /// One mission over. The deck goes round at both ends.
     fn turn(&mut self, by: i32) {
         let n = self.shown().len() as i32;
         if n < 2 { return }
@@ -377,7 +377,7 @@ impl App {
         self.pos += (self.at as i32 - to) as f32;
         if self.guest != Some(self.shown()[self.at]) { self.host(None) }
     }
-    /// Let a card from the other side join in, or see the last one off. The front card stays where it is.
+    /// Let a mission from the other side join in, or see the last one off. The front mission stays where it is.
     fn host(&mut self, guest: Option<usize>) {
         if self.guest == guest { return }
         let front = self.shown().get(self.at).copied();
@@ -387,46 +387,46 @@ impl App {
         self.pos += at as f32 - self.at as f32;
         self.at = at;
     }
-    /// How far a card is from the middle of the screen, going round whichever way is shorter.
+    /// How far a mission is from the middle of the screen, going round whichever way is shorter.
     fn away(&self, i: usize, n: usize) -> f32 {
         let (d, n) = (i as f32 - self.pos, n as f32);
-        // The front card belongs where it's heading, also with only two cards.
+        // The front mission belongs where it's heading, also with only two missions.
         if i == self.at { d } else { d - (d / n).round() * n }
     }
-    /// Finished a while ago, or declined: sunk below the open items, with no moment of its own for the latter.
-    fn sunk(&self, i: usize) -> bool { self.items[i].declined || self.items[i].done.is_some_and(|d| self.now - d > LINGER) }
-    /// A project's items as its card lists them: what's finished or declined sinks below the open ones, finished work after its moment.
-    fn project_items(&self, p: usize) -> Vec<usize> {
-        let mut items: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].project == p).collect();
-        items.sort_by_key(|&i| self.sunk(i));
-        items
+    /// Finished a while ago, or declined: sunk below the open glories, with no moment of its own for the latter.
+    fn sunk(&self, i: usize) -> bool { self.glories[i].declined || self.glories[i].done.is_some_and(|d| self.now - d > LINGER) }
+    /// A mission's glories as its card lists them: what's finished or declined sinks below the open ones, finished work after its moment.
+    fn mission_glories(&self, p: usize) -> Vec<usize> {
+        let mut glories: Vec<usize> = (0..self.glories.len()).filter(|&i| self.glories[i].mission == p).collect();
+        glories.sort_by_key(|&i| self.sunk(i));
+        glories
     }
-    fn id(&self, i: usize) -> String { format!("{}-{}", self.projects[self.items[i].project].key, self.items[i].n) }
+    fn id(&self, i: usize) -> String { format!("{}-{}", self.missions[self.glories[i].mission].key, self.glories[i].n) }
     /// Awake is what you're working on. Waiting, resting and someday all count as napping.
-    fn awake(&self, p: usize) -> bool { self.projects[p].status == 0 }
-    /// Whether a project is on the side you're looking at.
+    fn awake(&self, p: usize) -> bool { self.missions[p].status == 0 }
+    /// Whether a mission is on the side you're looking at.
     fn near(&self, p: usize) -> bool {
         self.side.is_none_or(|s| self.awake(p) == (s == Side::Awake)) || [self.kept, self.guest].contains(&Some(p))
     }
     /// Still on the deck, and of the picked type.
     fn fits(&self, p: usize) -> bool {
-        self.deck.contains(&p) && self.only.as_ref().is_none_or(|t| self.projects[p].types.contains(t))
+        self.deck.contains(&p) && self.only.as_ref().is_none_or(|t| self.missions[p].types.contains(t))
     }
-    /// Whether there are both awake and napping projects to tell apart.
+    /// Whether there are both awake and napping missions to tell apart.
     fn sides(&self) -> bool {
         self.deck.iter().any(|&p| self.awake(p)) && self.deck.iter().any(|&p| !self.awake(p))
     }
-    /// Whether a project belongs on screen: still on the deck, on this side, and of the picked type.
+    /// Whether a mission belongs on screen: still on the deck, on this side, and of the picked type.
     fn shows(&self, p: usize) -> bool {
         self.near(p) && self.fits(p)
     }
     fn shown(&self) -> Vec<usize> { self.deck.iter().copied().filter(|&p| self.shows(p)).collect() }
-    /// Every type among the cards on this side of the deck.
+    /// Every type among the missions on this side of the deck.
     fn types(&self) -> Vec<String> {
         let mut out: Vec<String> = vec![];
-        let live = |t: &String| self.deck.iter().any(|&p| self.near(p) && self.projects[p].types.contains(t));
-        // In project order, so the names keep their places as cards come and go.
-        for t in self.projects.iter().flat_map(|p| &p.types) { if !out.contains(t) && live(t) { out.push(t.clone()) } }
+        let live = |t: &String| self.deck.iter().any(|&p| self.near(p) && self.missions[p].types.contains(t));
+        // In mission order, so the names keep their places as missions come and go.
+        for t in self.missions.iter().flat_map(|p| &p.types) { if !out.contains(t) && live(t) { out.push(t.clone()) } }
         out
     }
     /// Everything, only what's awake, only what's napping. The picked type stays if there's any of it.
@@ -441,16 +441,16 @@ impl App {
         (self.at, self.pos, self.open) = (0, -0.8, false);
         self.pick_front();
     }
-    /// Make sure a project is on show, whatever was picked.
+    /// Make sure a mission is on show, whatever was picked.
     fn reveal(&mut self, p: usize) {
         if !self.near(p) { self.side = None }
         if !self.shows(p) { self.only = None }
     }
-    /// Done with a card that changed sides: let it go there.
+    /// Done with a mission that changed sides: let it go there.
     fn let_go(&mut self) {
         let Some(p) = self.kept.take() else { return };
         if self.near(p) { return }
-        let name = self.projects[p].name.clone();
+        let name = self.missions[p].name.clone();
         self.say(if self.awake(p) { format!("{name} is awake again.") } else { format!("{name} is napping now.") });
         if !self.deck.iter().any(|&p| self.near(p)) { self.side = None }
         self.at = self.at.min(self.shown().len().saturating_sub(1));
@@ -483,7 +483,7 @@ impl App {
             match word {
                 outside::Word::Weather(w) => self.weather = w,
                 outside::Word::People(known) => {
-                    let taken: Vec<String> = self.projects.iter().map(|p| p.key.clone()).collect();
+                    let taken: Vec<String> = self.missions.iter().map(|p| p.key.clone()).collect();
                     self.people = outside::handles(known, &taken);
                 }
                 outside::Word::Week(Ok(w)) => { self.week = w.into_iter().map(|e| (e, String::new())).collect(); self.blind = false }
@@ -517,45 +517,45 @@ impl App {
     /// Take in a new version of the day. Things are matched by name and number, so the screen stays where it was.
     fn refresh(&mut self, day: data::Day) {
         let morning = std::mem::take(&mut self.morning);
-        let front = self.shown().get(self.at).map(|&p| self.projects[p].key.clone());
-        let project = |p: usize| day.projects.iter().position(|o| o.key == self.projects[p].key);
-        let item = |i: usize| {
-            let p = project(self.items[i].project)?;
-            day.items.iter().position(|o| o.project == p && o.n == self.items[i].n)
+        let front = self.shown().get(self.at).map(|&p| self.missions[p].key.clone());
+        let find_mission = |p: usize| day.missions.iter().position(|o| o.key == self.missions[p].key);
+        let glory = |i: usize| {
+            let p = find_mission(self.glories[i].mission)?;
+            day.glories.iter().position(|o| o.mission == p && o.n == self.glories[i].n)
         };
         let step = |i: usize, k: usize| {
-            let to = item(i)?;
-            Some((to, day.items[to].steps.iter().position(|s| s.text == self.items[i].steps[k].text)?))
+            let to = glory(i)?;
+            Some((to, day.glories[to].steps.iter().position(|s| s.text == self.glories[i].steps[k].text)?))
         };
         let target = |t: Target| Some(match t {
-            Now(p) => Now(project(p)?), About(p) => About(project(p)?), Item(i) => Item(item(i)?),
+            Now(p) => Now(find_mission(p)?), About(p) => About(find_mission(p)?), Glory(i) => Glory(glory(i)?),
             Step(i, k) => { let (i, k) = step(i, k)?; Step(i, k) }
-            NewItem(p) => NewItem(project(p)?), NewStep(i) => NewStep(item(i)?), Note(n) => Note(n),
+            NewGlory(p) => NewGlory(find_mission(p)?), NewStep(i) => NewStep(glory(i)?), Note(n) => Note(n),
         });
         let undo = self.undo.iter().filter_map(|u| Some(match *u {
-            Undo::Hidden(slot, p) => Undo::Hidden(slot, project(p)?),
+            Undo::Hidden(slot, p) => Undo::Hidden(slot, find_mission(p)?),
             Undo::Closed(t) => Undo::Closed(target(t)?),
-            Undo::Finished { card, slot, status } => Undo::Finished { card: project(card)?, slot, status },
+            Undo::Finished { mission, slot, status } => Undo::Finished { mission: find_mission(mission)?, slot, status },
         })).collect();
-        let (win, cursor) = (self.win.and_then(item), target(self.cursor));
-        let (kept, guest) = (self.kept.and_then(project), self.guest.and_then(project));
-        let offer = self.offer.take().and_then(|o| Some(Offer { item: item(o.item)?, leaving: o.leaving.and_then(|l| Some((item(l.0)?, l.1))), ..o }));
-        let flight = self.flight.take().and_then(|f| Some(Flight { card: project(f.card)?, ..f }));
+        let (win, cursor) = (self.win.and_then(glory), target(self.cursor));
+        let (kept, guest) = (self.kept.and_then(find_mission), self.guest.and_then(find_mission));
+        let offer = self.offer.take().and_then(|o| Some(Offer { glory: glory(o.glory)?, leaving: o.leaving.and_then(|l| Some((glory(l.0)?, l.1))), ..o }));
+        let flight = self.flight.take().and_then(|f| Some(Flight { mission: find_mission(f.mission)?, ..f }));
         let spots = self.spots.iter().filter_map(|s| Some((target(s.0)?, s.1, s.2))).collect();
-        let was = |key: &str| self.projects.iter().position(|o| o.key == key);
-        let lines: Vec<_> = day.projects.iter().map(|p| was(&p.key).map(|i| self.lines[i])).collect();
-        let on = |p: &Project| !p.hidden && p.status != DONE;
-        let mut deck: Vec<usize> = if morning { vec![] } else { self.deck.iter().filter_map(|&p| project(p)).filter(|&p| on(&day.projects[p])).collect() };
-        deck.extend((0..day.projects.len()).filter(|&p| on(&day.projects[p])).filter(|p| !deck.contains(p)).collect::<Vec<_>>());
-        let finished = (0..day.projects.len()).filter_map(|p| {
-            let ago = day.projects[p].closed?;
-            let known = self.finished.iter().find(|f| project(f.0) == Some(p)).map(|f| f.1).filter(|_| !morning);
+        let was = |key: &str| self.missions.iter().position(|o| o.key == key);
+        let lines: Vec<_> = day.missions.iter().map(|p| was(&p.key).map(|i| self.lines[i])).collect();
+        let on = |p: &Mission| !p.hidden && p.status != DONE;
+        let mut deck: Vec<usize> = if morning { vec![] } else { self.deck.iter().filter_map(|&p| find_mission(p)).filter(|&p| on(&day.missions[p])).collect() };
+        deck.extend((0..day.missions.len()).filter(|&p| on(&day.missions[p])).filter(|p| !deck.contains(p)).collect::<Vec<_>>());
+        let finished = (0..day.missions.len()).filter_map(|p| {
+            let ago = day.missions[p].closed?;
+            let known = self.finished.iter().find(|f| find_mission(f.0) == Some(p)).map(|f| f.1).filter(|_| !morning);
             Some((p, known.unwrap_or(self.now + ago)))
         }).collect();
         // What was already done keeps its time; what someone else finished just now gets its moment.
-        let mut items = day.items;
-        for it in &mut items {
-            let old = self.items.iter().find(|o| o.n == it.n && self.projects[o.project].key == day.projects[it.project].key);
+        let mut glories = day.glories;
+        for it in &mut glories {
+            let old = self.glories.iter().find(|o| o.n == it.n && self.missions[o.mission].key == day.missions[it.mission].key);
             let time = |new: Option<f32>, old: Option<Option<f32>>| match (new, old) {
                 (Some(_), Some(Some(t))) if !morning => Some(t),
                 (Some(_), Some(None)) => Some(self.now),
@@ -566,15 +566,15 @@ impl App {
             for s in &mut it.steps { s.done = time(s.done, old.and_then(|o| o.steps.iter().find(|p| p.text == s.text)).map(|s| s.done)) }
         }
         (self.undo, self.win, self.offer, self.flight, self.spots, self.deck, self.finished) = (undo, win, offer, flight, spots, deck, finished);
-        (self.items, self.projects, self.reminder) = (items, day.projects, day.reminder);
+        (self.glories, self.missions, self.reminder) = (glories, day.missions, day.reminder);
         (self.hellos, self.ideas) = (day.hellos, day.ideas);
         if self.outside.is_none() { (self.weather, self.week, self.people) = (day.weather, day.week, day.people) }
         (self.kept, self.guest) = (kept, guest);
         self.take_notes(&day.notes);
-        self.held = (0..self.projects.len()).map(|p| self.share(p).max(self.projects[p].held)).collect();
+        self.held = (0..self.missions.len()).map(|p| self.share(p).max(self.missions[p].held)).collect();
         self.lines = lines.into_iter().enumerate().map(|(p, l)| l.unwrap_or_else(|| self.line(p))).collect();
         let shown = self.shown();
-        match shown.iter().position(|&p| Some(&self.projects[p].key) == front.as_ref()) {
+        match shown.iter().position(|&p| Some(&self.missions[p].key) == front.as_ref()) {
             Some(at) => { self.pos += at as f32 - self.at as f32; self.at = at }
             None => { self.at = self.at.min(shown.len().saturating_sub(1)); self.open = false }
         }
@@ -599,24 +599,24 @@ impl App {
     }
     fn today(&self, at: f32) -> bool { at >= self.now - Self::since_dawn() }
 
-    /// Rows of an open card: its two texts, its items, and the steps of the item the cursor is on.
+    /// Rows of an open mission: its two texts, its glories, and the steps of the glory the cursor is on.
     fn rows(&self, p: usize) -> Vec<Target> {
         let mut rows = vec![Now(p), About(p)];
-        for i in self.project_items(p) {
-            rows.push(Item(i));
-            if self.unfolded(i) { rows.extend((0..self.items[i].steps.len()).map(|k| Step(i, k))) }
+        for i in self.mission_glories(p) {
+            rows.push(Glory(i));
+            if self.unfolded(i) { rows.extend((0..self.glories[i].steps.len()).map(|k| Step(i, k))) }
         }
         rows
     }
     fn unfolded(&self, i: usize) -> bool {
-        matches!(self.cursor, Item(n) | Step(n, _) if n == i)
+        matches!(self.cursor, Glory(n) | Step(n, _) if n == i)
     }
-    /// Put the cursor of the front card on the picked glory if it's there, or else on its first open item.
+    /// Put the cursor of the front mission on the picked glory if it's there, or else on its first open glory.
     fn home(&mut self) {
         if let Some(&p) = self.shown().get(self.at) {
-            let picked = self.picked_win().filter(|&i| self.items[i].project == p);
-            let first = || self.project_items(p).into_iter().find(|&i| self.items[i].done.is_none());
-            self.cursor = picked.or_else(first).map_or(Now(p), Item);
+            let picked = self.picked_win().filter(|&i| self.glories[i].mission == p);
+            let first = || self.mission_glories(p).into_iter().find(|&i| self.glories[i].done.is_none());
+            self.cursor = picked.or_else(first).map_or(Now(p), Glory);
         }
     }
 
@@ -654,11 +654,11 @@ impl App {
             if o.leaving.is_some_and(|l| now - l.1 > THROW) { o.leaving = None }
         }
         if self.follow.is_some_and(|at| now - at > LINGER) { self.follow_pick() }
-        // A finished item sinks to the bottom of its card. The cursor stays up here, on the next open one.
-        if self.open && self.edit.is_none() && let Item(i) | Step(i, _) = self.cursor
-            && self.items[i].done.is_some_and(|d| now - d > LINGER && now - dt - d <= LINGER) {
-            let left = self.left_on(self.items[i].project);
-            if let Some(&to) = left.iter().find(|&&o| o > i).or(left.last()) { self.cursor = Item(to) }
+        // A finished glory sinks to the bottom of its mission. The cursor stays up here, on the next open one.
+        if self.open && self.edit.is_none() && let Glory(i) | Step(i, _) = self.cursor
+            && self.glories[i].done.is_some_and(|d| now - d > LINGER && now - dt - d <= LINGER) {
+            let left = self.left_on(self.glories[i].mission);
+            if let Some(&to) = left.iter().find(|&&o| o > i).or(left.last()) { self.cursor = Glory(to) }
         }
         if self.bye.is_some_and(|b| now - b.1 > BYE) { self.quit = true }
     }
@@ -680,27 +680,27 @@ impl App {
             || self.search.as_ref().is_some_and(|s| self.now - s.at < 0.6)
             || self.offer.as_ref().is_some_and(|o| self.now - o.at < if o.first { 1.6 } else { 0.8 } || o.leaving.is_some())
             || self.said.as_ref().is_some_and(|s| self.now - s.1 < 1.0)
-            || self.items.iter().any(|i| fresh(i.done) || i.steps.iter().any(|s| fresh(s.done)))
+            || self.glories.iter().any(|i| fresh(i.done) || i.steps.iter().any(|s| fresh(s.done)))
     }
 
     /// Say how going somewhere else went.
     fn jumped(&mut self, to: Result<String, String>) { self.said = Some((to.unwrap_or_else(|e| e), self.now)) }
-    /// The item the cursor is on, or the one its step belongs to.
-    fn current(&self) -> Option<usize> { match self.cursor { Item(i) | Step(i, _) => Some(i), _ => None } }
+    /// The glory the cursor is on, or the one its step belongs to.
+    fn current(&self) -> Option<usize> { match self.cursor { Glory(i) | Step(i, _) => Some(i), _ => None } }
     /// The job the current glory is for, or the mission as a whole if none is picked.
     fn job(&self, p: usize) -> jump::Job {
-        let key = self.projects[p].key.clone();
+        let key = self.missions[p].key.clone();
         let glory = |i: usize| {
-            let it = &self.items[i];
+            let it = &self.glories[i];
             jump::Glory {
-                item: format!("{key}-{}", it.n), n: it.n, text: it.text.clone(), detail: it.detail.clone(),
+                id: format!("{key}-{}", it.n), n: it.n, text: it.text.clone(), detail: it.detail.clone(),
                 steps: it.steps.iter().map(|s| (s.text.clone(), s.done.is_some())).collect(),
             }
         };
         let open = self.left_on(p).into_iter().map(glory).collect();
         let glory = self.current().map(glory);
-        let name = glory.as_ref().map_or_else(|| self.projects[p].name.clone(), |g| store::name(&key, g.n, &g.text));
-        jump::Job { key, mission: self.projects[p].name.clone(), about: self.projects[p].about.clone(), name, glory, open }
+        let name = glory.as_ref().map_or_else(|| self.missions[p].name.clone(), |g| store::name(&key, g.n, &g.text));
+        jump::Job { key, mission: self.missions[p].name.clone(), about: self.missions[p].about.clone(), name, glory, open }
     }
     /// Pick up the last session on the current glory, or on the mission as a whole if no glory is picked.
     fn pick_up(&mut self, p: usize) {
@@ -717,13 +717,13 @@ impl App {
         std::thread::spawn(move || { let _ = tx.send(jump::resume(&dir, &known, &job, &history)); });
         self.pending = Some((rx, None));
     }
-    /// Start an agent on the current glory, or on the mission as a whole if none is picked, with the card to go by.
+    /// Start an agent on the current glory, or on the mission as a whole if none is picked, with the mission to go by.
     fn begin(&mut self, p: usize) {
         let Some(dir) = &self.dir else { return self.say(NOWHERE) };
         if self.pending.is_some() { return self.say(OPENING) }
         if let Some(i) = self.current() {
-            if self.items[i].done.is_some() { return self.say("That one's done already.") }
-            if self.items[i].declined { return self.say("That one's declined. d takes it back.") }
+            if self.glories[i].done.is_some() { return self.say("That one's done already.") }
+            if self.glories[i].declined { return self.say("That one's declined. d takes it back.") }
         }
         let job = self.job(p);
         let (key, n) = (job.key.clone(), job.glory.as_ref().map_or(0, |g| g.n));
@@ -752,26 +752,26 @@ impl App {
     fn close(&mut self, t: Target) {
         let now = self.now;
         match t {
-            Item(i) if self.items[i].done.is_none() => {
-                let seen = self.items[i].steps.iter().map(|s| s.text.clone()).collect();
+            Glory(i) if self.glories[i].done.is_none() => {
+                let seen = self.glories[i].steps.iter().map(|s| s.text.clone()).collect();
                 if self.stopped(Change::Closed(self.id(i), Some(seen))) { return }
-                self.items[i].done = Some(now);
-                self.items[i].declined = false;
-                for s in &mut self.items[i].steps { s.done.get_or_insert(now); }
+                self.glories[i].done = Some(now);
+                self.glories[i].declined = false;
+                for s in &mut self.glories[i].steps { s.done.get_or_insert(now); }
             }
-            Step(i, k) if self.items[i].steps[k].done.is_none() => {
-                self.items[i].steps[k].done = Some(now);
-                if self.stopped(Change::StepDone(self.id(i), self.items[i].steps[k].text.clone(), true)) { return }
+            Step(i, k) if self.glories[i].steps[k].done.is_none() => {
+                self.glories[i].steps[k].done = Some(now);
+                if self.stopped(Change::StepDone(self.id(i), self.glories[i].steps[k].text.clone(), true)) { return }
             }
-            Item(_) | Step(..) => return self.reopen(t),
+            Glory(_) | Step(..) => return self.reopen(t),
             _ => return,
         }
         let (x, y) = self.spots.iter().rev().find(|s| s.0 == t).map_or((self.size.0 as f32 / 2.0, self.size.1 as f32), |s| (s.1, s.2));
-        let reach = if matches!(t, Item(_)) { 62.0 } else { 20.0 };
+        let reach = if matches!(t, Glory(_)) { 62.0 } else { 20.0 };
         self.blooms.push(Bloom { x, y, at: now, reach });
         self.undo.push(Undo::Closed(t));
-        let (Item(i) | Step(i, _)) = t else { return };
-        let it = &self.items[i];
+        let (Glory(i) | Step(i, _)) = t else { return };
+        let it = &self.glories[i];
         if let Step(..) = t {
             if it.steps.iter().all(|s| s.done.is_some()) && it.done.is_none() {
                 self.say(format!("That was the last step of #{}.", self.id(i)));
@@ -779,88 +779,88 @@ impl App {
             return;
         }
         let name = it.done_name.clone().unwrap_or_else(|| format!("“{}”", cut(&self.bare(&it.text), 40)));
-        let (p, yours) = (it.project, it.yours);
-        let project = self.projects[p].name.clone();
-        let left = || self.items.iter().filter(|o| o.project == p && o.done.is_none() && !o.declined);
+        let (p, yours) = (it.mission, it.yours);
+        let mission = self.missions[p].name.clone();
+        let left = || self.glories.iter().filter(|o| o.mission == p && o.done.is_none() && !o.declined);
         // Only say something when there is something true worth saying.
-        if self.items.iter().all(|o| !o.quick || o.done.is_some() || o.declined) {
-            let big = self.items.iter().filter(|o| o.done.is_none() && !o.declined).count();
+        if self.glories.iter().all(|o| !o.quick || o.done.is_some() || o.declined) {
+            let big = self.glories.iter().filter(|o| o.done.is_none() && !o.declined).count();
             if self.profile.enough || big == 0 { self.say("That's all the small things. Go make some music.") }
             else { self.say(format!("That's all the small things. There's still {} bigger to pick from.", if big == 1 { "one thing".into() } else { format!("{} things", count(big)) })) }
         } else if left().count() == 0 {
-            self.say(format!("{name} is done, and that was the last open thing on {project}."));
+            self.say(format!("{name} is done, and that was the last open thing on {mission}."));
         } else if yours && !left().any(|o| o.yours) {
-            self.say(format!("{name} is done, so nothing on {project} is waiting on you now."));
+            self.say(format!("{name} is done, so nothing on {mission} is waiting on you now."));
         }
     }
 
     /// Say you've decided not to do it. Unlike finishing, its steps are left as they are.
     fn decline(&mut self, t: Target) {
-        let Item(i) = t else { return };
-        if self.items[i].declined {
+        let Glory(i) = t else { return };
+        if self.glories[i].declined {
             // Taken back by hand, so there's nothing left to undo.
             if matches!(self.undo.last(), Some(Undo::Closed(u)) if *u == t) { self.undo.pop(); }
             return self.reopen(t);
         }
-        if self.items[i].done.is_some() { return }
+        if self.glories[i].done.is_some() { return }
         if self.stopped(Change::Declined(self.id(i))) { return }
-        self.items[i].declined = true;
+        self.glories[i].declined = true;
         self.undo.push(Undo::Closed(t));
     }
 
     fn reopen(&mut self, t: Target) {
         match t {
-            Item(i) if self.items[i].declined => {
-                self.items[i].declined = false;
+            Glory(i) if self.glories[i].declined => {
+                self.glories[i].declined = false;
                 self.send(Change::Reopened(self.id(i), vec![]));
             }
-            Item(i) => {
-                let was = self.items[i].done.take();
+            Glory(i) => {
+                let was = self.glories[i].done.take();
                 let mut open = vec![];
-                for s in &mut self.items[i].steps { if s.done == was { s.done = None; open.push(s.text.clone()) } }
+                for s in &mut self.glories[i].steps { if s.done == was { s.done = None; open.push(s.text.clone()) } }
                 self.send(Change::Reopened(self.id(i), open));
             }
             Step(i, k) => {
-                self.items[i].steps[k].done = None;
-                self.items[i].done = None;
-                self.send(Change::StepDone(self.id(i), self.items[i].steps[k].text.clone(), false));
+                self.glories[i].steps[k].done = None;
+                self.glories[i].done = None;
+                self.send(Change::StepDone(self.id(i), self.glories[i].steps[k].text.clone(), false));
             }
             _ => {}
         }
         // Taking something back is the one thing that shortens the line.
-        if let Item(i) | Step(i, _) = t {
-            let p = self.items[i].project;
+        if let Glory(i) | Step(i, _) = t {
+            let p = self.glories[i].mission;
             self.held[p] = self.share(p);
         }
     }
 
-    /// Close a whole card. Everything on it has to be finished first.
+    /// Close a whole mission. Everything on it has to be finished first.
     fn finish(&mut self, p: usize) {
-        let name = self.projects[p].name.clone();
-        // Declined items don't block a close: their steps are left as they are, not finished.
-        let left = self.items.iter().filter(|i| i.project == p && !i.declined && (i.done.is_none() || i.steps.iter().any(|s| s.done.is_none()))).count();
+        let name = self.missions[p].name.clone();
+        // Declined glories don't block a close: their steps are left as they are, not finished.
+        let left = self.glories.iter().filter(|i| i.mission == p && !i.declined && (i.done.is_none() || i.steps.iter().any(|s| s.done.is_none()))).count();
         if left > 0 {
             let mut n = count(left);
             n[..1].make_ascii_uppercase();
             let things = if left == 1 { "thing" } else { "things" };
             return self.say(format!("{n} {things} to finish on {name} before it can close."));
         }
-        if self.stopped(Change::Status(self.projects[p].key.clone(), STATUS[DONE].into())) { return }
+        if self.stopped(Change::Status(self.missions[p].key.clone(), STATUS[DONE].into())) { return }
         let slot = self.deck.iter().position(|&d| d == p).unwrap_or(0);
-        self.undo.push(Undo::Finished { card: p, slot, status: self.projects[p].status });
-        self.projects[p].status = DONE;
+        self.undo.push(Undo::Finished { mission: p, slot, status: self.missions[p].status });
+        self.missions[p].status = DONE;
         self.finished.push((p, self.now));
-        self.flight = Some(Flight { card: p, at: self.now, way: Way::Closed });
+        self.flight = Some(Flight { mission: p, at: self.now, way: Way::Closed });
         let (w, h) = self.size;
         let middle = if w >= 100 { (w - (w * 3 / 10).clamp(32, 44)) as f32 / 2.0 } else { w as f32 / 2.0 };
         self.blooms.push(Bloom { x: middle, y: h as f32 * 0.9, at: self.now, reach: 120.0 });
         self.blooms.push(Bloom { x: middle, y: h as f32 * 0.9, at: self.now + 0.18, reach: 90.0 });
-        self.remove_card(p);
+        self.remove_mission(p);
         self.say(format!("{name} is finished. All of it."));
     }
 
-    /// Take a card off the deck; the next one slides over into the gap.
-    fn remove_card(&mut self, p: usize) {
+    /// Take a mission off the deck; the next one slides over into the gap.
+    fn remove_mission(&mut self, p: usize) {
         self.deck.retain(|&d| d != p);
         (self.kept, self.guest) = (None, None);
         self.open = false;
@@ -870,19 +870,19 @@ impl App {
         self.pick_front();
     }
 
-    fn return_card(&mut self, p: usize, slot: usize) {
+    fn return_mission(&mut self, p: usize, slot: usize) {
         self.deck.insert(slot.min(self.deck.len()), p);
         self.reveal(p);
         self.at = self.shown().iter().position(|&d| d == p).unwrap_or(0);
         self.pos = self.at as f32;
-        self.flight = Some(Flight { card: p, at: self.now, way: Way::Back });
+        self.flight = Some(Flight { mission: p, at: self.now, way: Way::Back });
         self.pick_front();
         self.home();
     }
 
     /// The next small thing after `from`, or the one before it, going round at the ends.
     fn next_offer(&self, from: Option<usize>, back: bool) -> Option<usize> {
-        let small: Vec<usize> = self.small().into_iter().filter(|&i| self.items[i].yours && self.items[i].done.is_none() && (1..=QUICK).contains(&self.items[i].mins)).collect();
+        let small: Vec<usize> = self.small().into_iter().filter(|&i| self.glories[i].yours && self.glories[i].done.is_none() && (1..=QUICK).contains(&self.glories[i].mins)).collect();
         let n = small.len();
         let Some(here) = small.iter().position(|&i| Some(i) == from) else { return small.first().copied() };
         if n < 2 { None } else { Some(small[(here + if back { n - 1 } else { 1 }) % n]) }
@@ -901,10 +901,10 @@ impl App {
 
     fn start(&mut self, target: Target) {
         let text: Vec<char> = match target {
-            Now(p) => self.projects[p].now.chars().collect(),
-            About(p) => self.projects[p].about.chars().collect(),
-            Item(i) => self.items[i].text.chars().collect(),
-            Step(i, k) => self.items[i].steps[k].text.chars().collect(),
+            Now(p) => self.missions[p].now.chars().collect(),
+            About(p) => self.missions[p].about.chars().collect(),
+            Glory(i) => self.glories[i].text.chars().collect(),
+            Step(i, k) => self.glories[i].steps[k].text.chars().collect(),
             Note(n) => self.notes[n].text.chars().collect(),
             _ => vec![],
         };
@@ -917,45 +917,45 @@ impl App {
         let typed = e.text.iter().collect::<String>().trim().to_string();
         if typed.is_empty() && !matches!(e.target, Now(_) | About(_)) { return }
         match e.target {
-            Now(p) => { self.projects[p].now = typed.clone(); self.send(Change::Now(self.projects[p].key.clone(), typed)); }
-            About(p) => { self.projects[p].about = typed.clone(); self.send(Change::About(self.projects[p].key.clone(), typed)); }
+            Now(p) => { self.missions[p].now = typed.clone(); self.send(Change::Now(self.missions[p].key.clone(), typed)); }
+            About(p) => { self.missions[p].about = typed.clone(); self.send(Change::About(self.missions[p].key.clone(), typed)); }
             Step(i, k) => {
-                let was = std::mem::replace(&mut self.items[i].steps[k].text, typed.clone());
+                let was = std::mem::replace(&mut self.glories[i].steps[k].text, typed.clone());
                 if was != typed { self.send(Change::StepReworded(self.id(i), was, typed)); }
             }
             Note(n) => self.notes[n].text = typed,
-            Item(i) => {
+            Glory(i) => {
                 let (text, mins) = sized(&typed);
-                let it = &mut self.items[i];
+                let it = &mut self.glories[i];
                 let new = !text.is_empty() && text != it.text;
                 if new { it.text = text.clone(); it.done_name = None }
                 if let Some(m) = mins { it.mins = m; it.quick = m <= QUICK || !it.yours }
                 if new { self.send(Change::Reworded(self.id(i), text)); }
                 if let Some(m) = mins { self.send(Change::Sized(self.id(i), m)); }
             }
-            NewItem(p) => {
+            NewGlory(p) => {
                 let (text, mins) = sized(&typed);
                 if text.is_empty() { return }
-                let n = self.project_items(p).iter().map(|&i| self.items[i].n).max().unwrap_or(0) + 1;
-                self.items.push(data::Item {
-                    project: p, n, text, detail: vec![], done_name: None, mins: mins.unwrap_or(0), yours: true,
+                let n = self.mission_glories(p).iter().map(|&i| self.glories[i].n).max().unwrap_or(0) + 1;
+                self.glories.push(data::Glory {
+                    mission: p, n, text, detail: vec![], done_name: None, mins: mins.unwrap_or(0), yours: true,
                     quick: mins.is_some_and(|m| m <= QUICK), done: None, declined: false, steps: vec![], left: None,
                 });
-                let i = self.items.len() - 1;
-                self.cursor = Item(i);
-                let (project, text) = (self.projects[p].key.clone(), self.items[i].text.clone());
-                if let Some(n) = self.send(Change::Added { project, text, mins, agent: false }) { self.items[i].n = n }
+                let i = self.glories.len() - 1;
+                self.cursor = Glory(i);
+                let (mission, text) = (self.missions[p].key.clone(), self.glories[i].text.clone());
+                if let Some(n) = self.send(Change::Added { mission, text, mins, agent: false }) { self.glories[i].n = n }
             }
             NewStep(i) => {
-                self.items[i].steps.push(data::Step { text: typed.clone(), done: None });
-                self.items[i].done = None;
+                self.glories[i].steps.push(data::Step { text: typed.clone(), done: None });
+                self.glories[i].done = None;
                 self.send(Change::StepAdded(self.id(i), typed));
-                self.cursor = Step(i, self.items[i].steps.len() - 1);
+                self.cursor = Step(i, self.glories[i].steps.len() - 1);
             }
         }
     }
 
-    /// Open items that share words with the line being typed, best match first.
+    /// Open glories that share words with the line being typed, best match first.
     fn related(&self) -> Vec<usize> {
         const DULL: [&str; 14] = ["the", "and", "for", "with", "that", "this", "about", "from", "into", "some", "have", "one", "ask", "get"];
         let Some(e) = &self.edit else { return vec![] };
@@ -963,9 +963,9 @@ impl App {
         let words: Vec<&str> = line.split(' ').filter(|w| !w.starts_with('#'))
             .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
             .filter(|w| w.chars().count() > 2 && !DULL.contains(w)).collect();
-        let mut hits: Vec<(usize, usize)> = (0..self.items.len()).filter(|&i| self.items[i].done.is_none() && !line.contains(&format!("#{}", self.id(i)))).map(|i| {
-            let p = &self.projects[self.items[i].project];
-            let about = format!("{} {} {} {}", self.items[i].text, p.name, p.key, p.types.join(" ")).to_lowercase();
+        let mut hits: Vec<(usize, usize)> = (0..self.glories.len()).filter(|&i| self.glories[i].done.is_none() && !line.contains(&format!("#{}", self.id(i)))).map(|i| {
+            let p = &self.missions[self.glories[i].mission];
+            let about = format!("{} {} {} {}", self.glories[i].text, p.name, p.key, p.types.join(" ")).to_lowercase();
             (words.iter().filter(|w| about.split(|c: char| !c.is_alphanumeric()).any(|a| a.starts_with(**w))).count(), i)
         }).filter(|h| h.0 > 0).collect();
         hits.sort_by_key(|h| std::cmp::Reverse(h.0));
@@ -973,24 +973,24 @@ impl App {
     }
 
     fn hint(&self, i: usize) -> Hint {
-        let p = self.items[i].project;
-        Hint { insert: format!("#{}", self.id(i)), what: self.bare(&self.items[i].text), c: accent(&self.projects[p]), item: Some(i) }
+        let p = self.glories[i].mission;
+        Hint { insert: format!("#{}", self.id(i)), what: self.bare(&self.glories[i].text), c: accent(&self.missions[p]), glory: Some(i) }
     }
 
-    /// Completions for the `@project` or `#item` being typed, and where it starts.
+    /// Completions for the `@mission` or `#glory` being typed, and where it starts.
     fn suggest(&self) -> (usize, Vec<Hint>) {
         let Some(e) = &self.edit else { return (0, vec![]) };
         let from = e.text[..e.cur].iter().rposition(|&c| c == ' ').map_or(0, |i| i + 1);
         let word: String = e.text[from..e.cur].iter().collect::<String>().to_lowercase();
         let mut out = vec![];
         if let Some(q) = word.strip_prefix('@') {
-            for p in &self.projects {
+            for p in &self.missions {
                 if p.key.contains(q) || p.name.to_lowercase().contains(q) {
-                    out.push(Hint { insert: format!("@{}", p.key), what: p.name.clone(), c: accent(p), item: None });
+                    out.push(Hint { insert: format!("@{}", p.key), what: p.name.clone(), c: accent(p), glory: None });
                 }
             }
             let mut who: Vec<Hint> = self.people.iter().filter(|p| p.key.contains(q) || p.name.to_lowercase().contains(q))
-                .map(|p| Hint { insert: format!("@{}", p.key), what: p.name.clone(), c: hex(PERSON), item: None }).collect();
+                .map(|p| Hint { insert: format!("@{}", p.key), what: p.name.clone(), c: hex(PERSON), glory: None }).collect();
             // Names that start with what was typed come first, and people always get a place in the list.
             let late = |h: &Hint| !h.insert[1..].starts_with(q);
             out.sort_by_key(late);
@@ -1000,8 +1000,8 @@ impl App {
             out.sort_by_key(late);
         } else if let Some(q) = word.strip_prefix('#') {
             let near = self.related();
-            let mut hits: Vec<usize> = (0..self.items.len()).filter(|&i| self.id(i).contains(q) || self.items[i].text.to_lowercase().contains(q)).collect();
-            hits.sort_by_key(|&i| (self.items[i].done.is_some(), !near.contains(&i), !self.id(i).starts_with(q)));
+            let mut hits: Vec<usize> = (0..self.glories.len()).filter(|&i| self.id(i).contains(q) || self.glories[i].text.to_lowercase().contains(q)).collect();
+            hits.sort_by_key(|&i| (self.glories[i].done.is_some(), !near.contains(&i), !self.id(i).starts_with(q)));
             out.extend(hits.into_iter().map(|i| self.hint(i)));
         }
         if out.iter().any(|o| o.insert == word) { out.clear() }
@@ -1055,7 +1055,7 @@ impl App {
         let depth = self.notes[n].depth;
         let blank = text.iter().all(|&c| c == ' ');
         match k {
-            // At the start of a line tab makes a sub-point; anywhere else, or when it can't, it puts the card away.
+            // At the start of a line tab makes a sub-point; anywhere else, or when it can't, it puts the mission away.
             Tab if cur == 0 && n > 0 && depth < 3 && depth <= self.notes[n - 1].depth => self.indent(n, depth + 1),
             Tab => self.close_notes(),
             BackTab => self.indent(n, depth.saturating_sub(1)),
@@ -1139,14 +1139,14 @@ impl App {
         if self.edit.is_some() { return self.type_key(k, m) }
         if self.search.is_some() { return self.search_key(k, m) }
         if let Some(o) = &self.offer {
-            let item = o.item;
+            let glory = o.glory;
             match k {
                 Char('q') | Esc => self.offer = None,
-                Char(' ') | Enter => { self.offer = None; self.close(Item(item)); self.pick_front() }
+                Char(' ') | Enter => { self.offer = None; self.close(Glory(glory)); self.pick_front() }
                 Right | Left | Char('g' | 'l' | 'h') => {
                     let back = matches!(k, Left | Char('h'));
-                    if let Some(next) = self.next_offer(Some(item), back) {
-                        self.offer = Some(Offer { first: false, item: next, at: self.now, leaving: Some((item, self.now)), back });
+                    if let Some(next) = self.next_offer(Some(glory), back) {
+                        self.offer = Some(Offer { first: false, glory: next, at: self.now, leaving: Some((glory, self.now)), back });
                     }
                 }
                 _ => {}
@@ -1154,12 +1154,12 @@ impl App {
             return;
         }
         let shown = self.shown();
-        let card = shown.get(self.at).copied();
+        let mission = shown.get(self.at).copied();
         match k {
             Char('q') => return self.leave(),
             Char('/') => return self.search = Some(search::Search::new(self.now)),
             Char('g') => return match self.next_offer(None, false) {
-                Some(item) => self.offer = Some(Offer { first: true, item, at: self.now, leaving: None, back: false }),
+                Some(glory) => self.offer = Some(Offer { first: true, glory, at: self.now, leaving: None, back: false }),
                 None if self.profile.enough => self.say("Nothing small is left. That's a good day."),
                 None => self.say("Nothing small is left."),
             },
@@ -1180,32 +1180,32 @@ impl App {
             Right | Char('l') => { self.turn(1); self.pick_front(); return self.home() }
             Left | Char('h') => { self.turn(-1); self.pick_front(); return self.home() }
             Char('u') => return match self.undo.pop() {
-                Some(Undo::Hidden(slot, card)) => { self.send(Change::Hidden(self.projects[card].key.clone(), false)); self.return_card(card, slot) }
-                Some(Undo::Finished { card, slot, status }) => {
-                    self.projects[card].status = status;
-                    self.finished.retain(|f| f.0 != card);
-                    self.send(Change::Status(self.projects[card].key.clone(), STATUS[status].into()));
-                    self.return_card(card, slot);
+                Some(Undo::Hidden(slot, mission)) => { self.send(Change::Hidden(self.missions[mission].key.clone(), false)); self.return_mission(mission, slot) }
+                Some(Undo::Finished { mission, slot, status }) => {
+                    self.missions[mission].status = status;
+                    self.finished.retain(|f| f.0 != mission);
+                    self.send(Change::Status(self.missions[mission].key.clone(), STATUS[status].into()));
+                    self.return_mission(mission, slot);
                 }
                 Some(Undo::Closed(t)) => {
                     self.reopen(t);
-                    if let (Item(i), false) = (t, self.open) {
-                        self.reveal(self.items[i].project);
+                    if let (Glory(i), false) = (t, self.open) {
+                        self.reveal(self.glories[i].mission);
                         self.win = Some(i); self.follow_pick() }
                 }
                 None => {}
             },
             _ => {}
         }
-        match (k, card) {
-            (Char('x'), Some(card)) => {
-                let slot = self.deck.iter().position(|&d| d == card).unwrap_or(0);
-                self.send(Change::Hidden(self.projects[card].key.clone(), true));
-                self.undo.push(Undo::Hidden(slot, card));
-                self.flight = Some(Flight { card, at: self.now, way: Way::Thrown });
-                self.remove_card(card);
+        match (k, mission) {
+            (Char('x'), Some(mission)) => {
+                let slot = self.deck.iter().position(|&d| d == mission).unwrap_or(0);
+                self.send(Change::Hidden(self.missions[mission].key.clone(), true));
+                self.undo.push(Undo::Hidden(slot, mission));
+                self.flight = Some(Flight { mission, at: self.now, way: Way::Thrown });
+                self.remove_mission(mission);
             }
-            (Char('c'), Some(card)) => self.finish(card),
+            (Char('c'), Some(mission)) => self.finish(mission),
             (_, Some(p)) if self.open => {
                 let rows = self.rows(p);
                 let here = rows.iter().position(|&r| r == self.cursor).unwrap_or(0);
@@ -1215,18 +1215,18 @@ impl App {
                     Char(' ') => self.close(self.cursor),
                     Char('d') => self.decline(self.cursor),
                     Enter | Char('e') => self.start(self.cursor),
-                    Char('a') => self.start(NewItem(p)),
-                    Tab | Char('+') => if let Item(i) | Step(i, _) = self.cursor { self.start(NewStep(i)) },
-                    // Closing a card has its own key, so the round leaves out "done".
+                    Char('a') => self.start(NewGlory(p)),
+                    Tab | Char('+') => if let Glory(i) | Step(i, _) = self.cursor { self.start(NewStep(i)) },
+                    // Closing a mission has its own key, so the round leaves out "done".
                     Char('s') => {
                         // It stays in your hands until you put it down, awake or not.
                         self.kept = Some(p);
-                        self.projects[p].status = (self.projects[p].status + 1) % DONE;
-                        self.send(Change::Status(self.projects[p].key.clone(), STATUS[self.projects[p].status].into()));
+                        self.missions[p].status = (self.missions[p].status + 1) % DONE;
+                        self.send(Change::Status(self.missions[p].key.clone(), STATUS[self.missions[p].status].into()));
                     }
                     Char('r') => self.pick_up(p),
                     Char('n') => self.begin(p),
-                    Char('p') => { let to = self.dir.as_ref().map_or_else(|| Err(NOWHERE.into()), |dir| jump::repo(dir, &self.projects[p].key)); self.jumped(to) }
+                    Char('p') => { let to = self.dir.as_ref().map_or_else(|| Err(NOWHERE.into()), |dir| jump::repo(dir, &self.missions[p].key)); self.jumped(to) }
                     // `open` (never a shell) hands the address to macOS; a dead `#`/`@` does nothing.
                     Char('o') => if let Some(url) = self.target_text(self.cursor).and_then(|s| self.first_link(&s)) {
                         let _ = std::process::Command::new("open").arg(url).spawn();
@@ -1250,19 +1250,19 @@ impl App {
                 self.follow_pick();
             }
             (Char(' '), _) => if let Some(i) = self.picked_win() {
-                self.close(Item(i));
-                // Next: another glory on this card, or else the one below it in the list.
+                self.close(Glory(i));
+                // Next: another glory on this mission, or else the one below it in the list.
                 let wins = self.open_wins();
-                let same = wins.iter().find(|&&o| self.items[o].project == self.items[i].project);
+                let same = wins.iter().find(|&&o| self.glories[o].mission == self.glories[i].mission);
                 let below = self.wins().into_iter().skip_while(|&o| o != i).find(|o| wins.contains(o));
                 self.win = same.copied().or(below).or(wins.first().copied());
                 self.follow = Some(self.now);
             } else if let Some(i) = self.within_reach() {
-                // Stay here: with that done, the card itself can be closed.
-                self.close(Item(i));
-            } else if let Some(p) = card {
+                // Stay here: with that done, the mission itself can be closed.
+                self.close(Glory(i));
+            } else if let Some(p) = mission {
                 match self.left_on(p).len() {
-                    0 => self.say("Nothing left here. c closes the card."),
+                    0 => self.say("Nothing left here. c closes the mission."),
                     n => self.say(format!("There are {} things open here. Enter lets you pick one.", count(n))),
                 }
             },
@@ -1274,7 +1274,7 @@ impl App {
 
     // ── Letters ────────────────────────────────────────────────────────────
 
-    /// A line as it reads: markdown applied, `@project` and `#item` in their colours.
+    /// A line as it reads: markdown applied, `@mission` and `#glory` in their colours.
     fn rich(&self, s: &str, base: C) -> Ink { self.marked(s, base, false) }
     /// The words alone, without their markdown.
     fn bare(&self, s: &str) -> String { self.rich(s, hex(TEXT)).iter().map(|l| l.0).collect() }
@@ -1338,12 +1338,12 @@ impl App {
     /// The text behind a row the cursor can rest on, for `o` and `t`.
     fn target_text(&self, t: Target) -> Option<String> {
         match t {
-            Now(p) => Some(self.projects[p].now.clone()),
-            About(p) => Some(self.projects[p].about.clone()),
-            Item(i) => Some(std::iter::once(&self.items[i].text).chain(&self.items[i].detail).cloned().collect::<Vec<_>>().join("\n")),
-            Step(i, k) => Some(self.items[i].steps[k].text.clone()),
+            Now(p) => Some(self.missions[p].now.clone()),
+            About(p) => Some(self.missions[p].about.clone()),
+            Glory(i) => Some(std::iter::once(&self.glories[i].text).chain(&self.glories[i].detail).cloned().collect::<Vec<_>>().join("\n")),
+            Step(i, k) => Some(self.glories[i].steps[k].text.clone()),
             Note(n) => Some(self.notes[n].text.clone()),
-            NewItem(_) | NewStep(_) => None,
+            NewGlory(_) | NewStep(_) => None,
         }
     }
 
@@ -1353,14 +1353,14 @@ impl App {
         links::find(&c).into_iter().next().map(|f| f.url)
     }
 
-    /// What `@project` or `#item` names, if anything still answers to it.
+    /// What `@mission` or `#glory` names, if anything still answers to it.
     fn resolve(&self, name: &str) -> Option<Target> {
-        if let Some(k) = name.strip_prefix('@') { return self.projects.iter().position(|p| p.key == k).map(Now) }
+        if let Some(k) = name.strip_prefix('@') { return self.missions.iter().position(|p| p.key == k).map(Now) }
         let k = name.strip_prefix('#')?;
-        (0..self.items.len()).find(|&i| self.id(i) == k).map(Item)
+        (0..self.glories.len()).find(|&i| self.id(i) == k).map(Glory)
     }
 
-    /// The first `@project` or `#item` in a line that still points at something.
+    /// The first `@mission` or `#glory` in a line that still points at something.
     fn first_reference(&self, s: &str) -> Option<Target> {
         s.split_whitespace().find_map(|w| {
             let w = w.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | '#'));
@@ -1376,7 +1376,7 @@ impl App {
         // The whole reference: #radio-1 isn't in #radio-10.
         let names = |s: &str| s.match_indices(&tag).any(|(at, _)| !s[at + tag.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '-'));
         let mut out = vec![];
-        for (i, it) in self.items.iter().enumerate().filter(|(i, _)| *i != here) {
+        for (i, it) in self.glories.iter().enumerate().filter(|(i, _)| *i != here) {
             if names(&it.text) || it.detail.iter().any(|d| names(d)) { out.push(format!("#{}", self.id(i))) }
             else if let Some(s) = it.steps.iter().find(|s| names(&s.text)) { out.push(format!("#{}: {}", self.id(i), self.bare(&s.text))) }
         }
@@ -1386,18 +1386,18 @@ impl App {
         out
     }
 
-    /// The colour of a reference, faint once its item is closed or declined.
+    /// The colour of a reference, faint once its glory is closed or declined.
     fn refers(&self, name: &str) -> Option<C> {
         if let Some(k) = name.strip_prefix('@') {
             let person = || self.people.iter().any(|p| p.key == k).then(|| hex(PERSON));
-            return self.projects.iter().find(|p| p.key == k).map(accent).or_else(person);
+            return self.missions.iter().find(|p| p.key == k).map(accent).or_else(person);
         }
         let k = name.strip_prefix('#')?;
-        let i = (0..self.items.len()).find(|&i| self.id(i) == k)?;
-        Some(if self.items[i].done.is_some() || self.items[i].declined { hex(FAINT) } else { accent(&self.projects[self.items[i].project]) })
+        let i = (0..self.glories.len()).find(|&i| self.id(i) == k)?;
+        Some(if self.glories[i].done.is_some() || self.glories[i].declined { hex(FAINT) } else { accent(&self.missions[self.glories[i].mission]) })
     }
 
-    /// Light runs through a closed item's words and leaves them faint and struck through.
+    /// Light runs through a closed glory's words and leaves them faint and struck through.
     fn swept(&self, mut ink: Ink, done: Option<f32>) -> Ink {
         let Some(d) = done else { return ink };
         let front = (self.now - d) / 0.95 * (ink.len() as f32 + 16.0);
@@ -1410,7 +1410,7 @@ impl App {
         }
         ink
     }
-    /// A declined item never had its moment of light: it's faint and struck through from the start.
+    /// A declined glory never had its moment of light: it's faint and struck through from the start.
     fn declined_ink(&self, ink: Ink) -> Ink { ink.into_iter().map(|(c, _, s)| (c, hex(FAINT), s | STRIKE)).collect() }
 
     fn mark(&self, done: Option<f32>, small: bool, on: bool) -> &'static str {
@@ -1432,7 +1432,7 @@ impl App {
 
     fn editing(&self, t: Target) -> bool { self.edit.as_ref().is_some_and(|e| e.target == t) }
 
-    /// Draw the open editor into a card; returns the next free row.
+    /// Draw the open editor into a mission; returns the next free row.
     fn typed_into(&self, f: &mut Face, m: &mut Marks, x: i32, y: i32, w: usize) -> i32 {
         let mut y = y;
         if let Some(e) = &self.edit { e.wrap.set(w) }
@@ -1449,47 +1449,47 @@ impl App {
     // ── Drawing ────────────────────────────────────────────────────────────
 
     fn face(&self, p: usize, w: i32, h: i32, big: bool) -> (Face, Marks) {
-        let project = &self.projects[p];
-        let (a, text, soft, faint) = (accent(project), hex(TEXT), hex(SOFT), hex(FAINT));
+        let mission = &self.missions[p];
+        let (a, text, soft, faint) = (accent(mission), hex(TEXT), hex(SOFT), hex(FAINT));
         let (mut f, mut m) = (Face::new(w, h), Marks::default());
         let inner = (w - 6).max(8) as usize;
-        let since = project.created.as_deref().and_then(|d| {
+        let since = mission.created.as_deref().and_then(|d| {
             let date = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()?;
             let s = format!("since {}", date.format("%-d %b"));
             Some(if date.year() != Local::now().year() { format!("{s} {}", date.year()) } else { s })
         });
         let moved = if big {
-            [STATUS[project.status], &project.moved, since.as_deref().unwrap_or("")].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ")
-        } else { project.moved.clone() };
-        f.put(3, 1, &cut(&project.types.join(" · "), inner.saturating_sub(moved.width() + 2)), a, false);
+            [STATUS[mission.status], &mission.moved, since.as_deref().unwrap_or("")].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ")
+        } else { mission.moved.clone() };
+        f.put(3, 1, &cut(&mission.types.join(" · "), inner.saturating_sub(moved.width() + 2)), a, false);
         f.right(1, &moved, faint);
-        f.put(3, 3, &project.name, text, true);
+        f.put(3, 3, &mission.name, text, true);
         let mut y = 5;
         // Without a tagline there's no row for it, only a hint while the cursor is there.
-        if big && self.editing(Now(p)) { y = self.typed_into(&mut f, &mut m, 3, y, inner) } else if project.now.is_empty() {
+        if big && self.editing(Now(p)) { y = self.typed_into(&mut f, &mut m, 3, y, inner) } else if mission.now.is_empty() {
             if big && self.cursor == Now(p) { f.put(3, y, "no tagline", faint, false); y += 1 }
         } else {
-            for l in flow(&self.rich(&project.now, if big && self.cursor == Now(p) { text } else { soft }), inner).iter().take(3) { f.ink(3, y, l, false); y += 1 }
+            for l in flow(&self.rich(&mission.now, if big && self.cursor == Now(p) { text } else { soft }), inner).iter().take(3) { f.ink(3, y, l, false); y += 1 }
         }
         if y > 5 { y += 1 }
-        if big && (h > 22 || self.cursor == About(p)) && (!project.about.is_empty() || self.cursor == About(p)) {
-            if self.editing(About(p)) { y = self.typed_into(&mut f, &mut m, 3, y, inner.min(72)) } else if project.about.is_empty() {
+        if big && (h > 22 || self.cursor == About(p)) && (!mission.about.is_empty() || self.cursor == About(p)) {
+            if self.editing(About(p)) { y = self.typed_into(&mut f, &mut m, 3, y, inner.min(72)) } else if mission.about.is_empty() {
                 f.put(3, y, "nothing about it yet", faint, false);
                 y += 1;
             } else {
-                for l in flow(&self.rich(&project.about, if self.cursor == About(p) { text } else { faint }), inner.min(72)) { f.ink(3, y, &l, false); y += 1 }
+                for l in flow(&self.rich(&mission.about, if self.cursor == About(p) { text } else { faint }), inner.min(72)) { f.ink(3, y, &l, false); y += 1 }
             }
             y += 1;
         }
         let gap = if big && h > 26 { 2 } else { 1 };
         let reach = self.within_reach();
-        let mut items = self.project_items(p);
-        // Whatever doesn't fit is counted on the last row. The picked item always gets a place.
+        let mut glories = self.mission_glories(p);
+        // Whatever doesn't fit is counted on the last row. The picked glory always gets a place.
         let room = (h - 2 - y).max(0);
-        let picked = if big { items.iter().position(|&i| self.unfolded(i)) } else { items.iter().position(|&i| reach == Some(i)) };
-        // An item's own height, not counting the gap that follows it.
+        let picked = if big { glories.iter().position(|&i| self.unfolded(i)) } else { glories.iter().position(|&i| reach == Some(i)) };
+        // A glory's own height, not counting the gap that follows it.
         let own = |i: usize| if big && self.unfolded(i) {
-            let it = &self.items[i];
+            let it = &self.glories[i];
             let words: usize = it.detail.iter().map(|d| flow(&self.rich(d, faint), inner.saturating_sub(4).clamp(10, 72)).len()).sum();
             let steps: usize = it.steps.iter().enumerate().map(|(k, s)| if self.editing(Step(i, k)) {
                 chunks(&self.typed(), inner - 6).len()
@@ -1507,30 +1507,30 @@ impl App {
                 _ => gap - 1,
             }).sum()
         };
-        let adding = if big && self.editing(NewItem(p)) { 2 } else { 0 };
+        let adding = if big && self.editing(NewGlory(p)) { 2 } else { 0 };
         // The gap under the last one isn't needed when everything fits.
-        let whole = rows(&items) - (gap - 1) + adding <= room;
+        let whole = rows(&glories) - (gap - 1) + adding <= room;
         let mut rest = vec![];
         if !whole {
-            // On an open card the list moves along with the cursor; on a closed one the picked item takes the last place.
+            // On an open mission the list moves along with the cursor; on a closed one the picked glory takes the last place.
             // The count goes on the row under the list, which is otherwise left empty.
             let fits = |l: &[usize]| rows(l) <= room - adding;
-            let at = if adding > 0 { items.len().saturating_sub(1) } else { picked.unwrap_or(0) };
+            let at = if adding > 0 { glories.len().saturating_sub(1) } else { picked.unwrap_or(0) };
             let mut from = 0;
-            if big { while from < at && !fits(&items[from..=at]) { from += 1 } }
-            let mut to = (from + 1).min(items.len());
-            while to < items.len() && fits(&items[from..=to]) { to += 1 }
-            let mut on = items[from..to].to_vec();
-            if !big && at >= to && let Some(last) = on.last_mut() { *last = items[at] }
-            rest = items.iter().copied().filter(|i| !on.contains(i)).collect();
-            items = on;
+            if big { while from < at && !fits(&glories[from..=at]) { from += 1 } }
+            let mut to = (from + 1).min(glories.len());
+            while to < glories.len() && fits(&glories[from..=to]) { to += 1 }
+            let mut on = glories[from..to].to_vec();
+            if !big && at >= to && let Some(last) = on.last_mut() { *last = glories[at] }
+            rest = glories.iter().copied().filter(|i| !on.contains(i)).collect();
+            glories = on;
         }
-        for (k, &i) in items.iter().enumerate() {
+        for (k, &i) in glories.iter().enumerate() {
             if y >= h - 2 { break }
-            let it = &self.items[i];
-            let on = if big { self.cursor == Item(i) } else { !self.open && reach == Some(i) };
+            let it = &self.glories[i];
+            let on = if big { self.cursor == Glory(i) } else { !self.open && reach == Some(i) };
             f.put(3, y, if it.declined { "✕" } else { self.mark(it.done, false, on) }, a, false);
-            m.spots.push((Item(i), 3, y));
+            m.spots.push((Glory(i), 3, y));
             let mut tail = if it.declined { "declined".into() } else if it.done.is_some() { "done".into() } else if it.yours { length(it.mins) } else { "agent".to_string() };
             if let Some(d) = it.left.filter(|d| *d <= SOON && it.done.is_none()) { tail = if big && !tail.is_empty() { format!("{}   {tail}", days(d)) } else { days(d) } }
             if big && !it.steps.is_empty() && it.done.is_none() && !it.declined {
@@ -1538,7 +1538,7 @@ impl App {
             }
             if big { tail = format!("{tail}   {}", self.id(i)) }
             let room = inner.saturating_sub(4 + tail.width());
-            if big && self.editing(Item(i)) {
+            if big && self.editing(Glory(i)) {
                 y = self.typed_into(&mut f, &mut m, 5, y, room) - 1;
             } else {
                 let ink = clip(self.rich(&it.text, if on { text } else { soft }), room);
@@ -1583,25 +1583,25 @@ impl App {
                     y += 1;
                 }
             }
-            y += match items.get(k + 1) {
+            y += match glories.get(k + 1) {
                 Some(&n) if self.sunk(i) && self.sunk(n) => 0,
                 _ => gap - 1,
             };
         }
         if !rest.is_empty() && y < h - 1 {
-            let open = rest.iter().filter(|&&i| self.items[i].done.is_none() && !self.items[i].declined).count();
+            let open = rest.iter().filter(|&&i| self.glories[i].done.is_none() && !self.glories[i].declined).count();
             if open > 0 {
                 f.put(5, y.min(h - 2), &format!("and {open} more"), faint, false);
                 y += 1;
             }
         }
-        if big && self.editing(NewItem(p)) {
+        if big && self.editing(NewGlory(p)) {
             f.put(3, y, "◯", a, false);
             y = self.typed_into(&mut f, &mut m, 5, y, inner - 4) + 1;
         }
         if big {
-            // Notes that mention this project or one of its items.
-            let (at, tag) = (format!("@{}", project.key), format!("#{}-", project.key));
+            // Notes that mention this mission or one of its glories.
+            let (at, tag) = (format!("@{}", mission.key), format!("#{}-", mission.key));
             let about: Vec<_> = self.notes.iter().filter(|n| n.text.contains(&at) || n.text.contains(&tag)).collect();
             if y + 1 < h - 2 && !about.is_empty() {
                 y += 1;
@@ -1616,7 +1616,7 @@ impl App {
         (f, m)
     }
 
-    /// The notes card: an outline on the left, and on the right what it could link to.
+    /// The notes mission: an outline on the left, and on the right what it could link to.
     fn notes_face(&self, w: i32, h: i32) -> (Face, Option<(i32, i32)>) {
         let (text, soft, faint) = (hex(TEXT), hex(SOFT), hex(FAINT));
         let mut f = Face::new(w, h);
@@ -1669,10 +1669,10 @@ impl App {
                     f.put(x, y, &hint.insert, hint.c, on);
                     f.put(x, y + 1, &cut(&hint.what, room), if on { text } else { faint }, false);
                     y += 2;
-                    // The picked item shows a little more of itself.
-                    if let (true, Some(i)) = (on, hint.item) {
-                        let it = &self.items[i];
-                        let mut more = vec![self.projects[it.project].name.clone(), if it.yours { length(it.mins) } else { "agent".into() }];
+                    // The picked glory shows a little more of itself.
+                    if let (true, Some(i)) = (on, hint.glory) {
+                        let it = &self.glories[i];
+                        let mut more = vec![self.missions[it.mission].name.clone(), if it.yours { length(it.mins) } else { "agent".into() }];
                         if !it.steps.is_empty() { more.push(format!("{} steps", it.steps.len())) }
                         if it.declined { more.push("declined".into()) } else if it.done.is_some() { more.push("done".into()) }
                         f.put(x, y, &cut(&more.join(" · "), room), faint, false);
@@ -1713,7 +1713,7 @@ impl App {
         if self.notes_open {
             ("notes", vec![
                 ("enter", "new line"), ("tab", "sub-point, at the start of a line"), ("shift+tab", "back out a level"),
-                ("↑ ↓", "other lines"), ("@", "mention a project or a person"), ("#", "link a work item"), ("tab  esc", "put the notes away"),
+                ("↑ ↓", "other lines"), ("@", "mention a mission or a person"), ("#", "link a glory"), ("tab  esc", "put the notes away"),
                 ("alt ← →", "word by word; alt ⌫ deletes a word"), ("ctrl a e k u w", "line start, end, cut to end, clear to start, delete word"), ("", ""),
                 ("**bold**", ""), ("_slanted_", "or *slanted*"), ("`code`", ""), ("~~gone~~", ""),
             ])
@@ -1722,20 +1722,20 @@ impl App {
         } else if self.offer.is_some() {
             ("Gimme: a short putt, 15 minutes or less", vec![("← →", "other small things"), ("space", "done"), ("esc", "not now")])
         } else if self.open {
-            ("This card", vec![
-                ("↑ ↓", "move"), ("← →", "other cards"), ("space", "done, along with its steps"), ("enter", "edit in place"),
-                ("a", "add an item; 15m or 2h sets its size"), ("tab", "add a step"), ("s", "status"),
+            ("This mission", vec![
+                ("↑ ↓", "move"), ("← →", "other missions"), ("space", "done, along with its steps"), ("enter", "edit in place"),
+                ("a", "add a glory; 15m or 2h sets its size"), ("tab", "add a step"), ("s", "status"),
                 ("d", "declined: you've decided not to do it; d again takes it back"),
-                ("c", "close the card once all is done"), ("n", "new agent session on this glory, or the mission with none picked"),
+                ("c", "close the mission once all is done"), ("n", "new agent session on this glory, or the mission with none picked"),
                 ("r", "resume its last session, or the mission's with none picked"), ("p", "open the repo in your editor"),
                 ("o", "open its first link"), ("t", "go to what it mentions"),
                 ("/", "search"), ("u", "undo"), ("esc", "back"),
             ])
         } else {
             ("glories", vec![
-                ("← →", "cards"), ("↑ ↓", "little glories; the cards follow"), ("space", "done: the glory, or a card's only item"), ("enter", "open the card"),
-                ("tab", "notes"), ("/", "search every card"), ("g", "gimme something small"), ("f  1-9  0", "focus on one type, or all again"), ("z", "only awake, only napping, or everything"),
-                ("x", "not today"), ("c", "close the card once all is done"), ("u", "undo"), ("q", "bye"),
+                ("← →", "missions"), ("↑ ↓", "little glories; the missions follow"), ("space", "done: the glory, or a mission's only glory"), ("enter", "open the mission"),
+                ("tab", "notes"), ("/", "search every mission"), ("g", "gimme something small"), ("f  1-9  0", "focus on one type, or all again"), ("z", "only awake, only napping, or everything"),
+                ("x", "not today"), ("c", "close the mission once all is done"), ("u", "undo"), ("q", "bye"),
             ])
         }
     }
@@ -1758,14 +1758,14 @@ impl App {
         let deck_y = if h >= 32 { 8 } else { 7 };
         let deck_h = (h - deck_y - 1 - week_h - strip).max(8);
 
-        // The focused card's box, grown when it is open.
+        // The focused mission's box, grown when it is open.
         let (cw, ch) = ((left * 6 / 10).clamp(30, 50), (deck_h - 3).clamp(7, 12));
         let lerp = |a: i32, b: i32| (a as f32 + (b - a) as f32 * self.grow).round() as i32;
         let (fw, fh) = (lerp(cw, left - 6), lerp(ch, (h - top - 2).max(4)));
         let (fx, fy) = ((left - fw) / 2, lerp(deck_y + (deck_h - ch) / 2, top));
         let (cx, cy) = (fx as f32 + fw as f32 / 2.0, fy as f32 + fh as f32 / 2.0);
 
-        // Night sky, then the glory around the card's shadow.
+        // Night sky, then the glory around the mission's shadow.
         cv.shade(|x, y, _| {
             let base = mix(hex(0x1D2932), hex(0x141C22), y / (h * 2) as f32);
             let d = round_box(x - cx, y - cy * 2.0, fw as f32 / 2.0, fh as f32, 8.0).max(0.0);
@@ -1802,7 +1802,7 @@ impl App {
         right(&mut cv, 3, &self.weather, faint, false);
         let (line, since) = match &self.said {
             Some((s, t)) => (s.as_str(), self.now - t),
-            None => (self.reminder.as_ref().filter(|r| self.items[r.0].done.is_none()).map_or("", |r| r.1.as_str()), 9.0),
+            None => (self.reminder.as_ref().filter(|r| self.glories[r.0].done.is_none()).map_or("", |r| r.1.as_str()), 9.0),
         };
         cv.put(3, 4, &cut(line, (w - 6) as usize), mix(night, hex(GOLD), ease(since / 0.9)), false, false);
 
@@ -1848,7 +1848,7 @@ impl App {
                     r += 1;
                 }
                 if events.len() > fits { cv.put(x, r, &format!("and {} more", events.len() - fits), faint, false, false); r += 1 }
-                let idea = self.ideas.iter().find(|i| i.0 == d && self.items[i.1].done.is_none()).map_or(idea, |i| &i.2);
+                let idea = self.ideas.iter().find(|i| i.0 == d && self.glories[i.1].done.is_none()).map_or(idea, |i| &i.2);
                 // Three lines if they fit above the keys.
                 for l in wrap(idea, room).iter().filter(|l| !l.is_empty()).take((h - 1 - r).clamp(0, 3) as usize) { cv.put(x, r, &cut(l, room), hex(0x8AD6B8), false, true); r += 1 }
             }
@@ -1874,9 +1874,9 @@ impl App {
                 wins.truncate(cap);
             }
             for i in wins {
-                let it = &self.items[i];
-                let a = accent(&self.projects[it.project]);
-                // The gap closes softly once an item has gone.
+                let it = &self.glories[i];
+                let a = accent(&self.missions[it.mission]);
+                // The gap closes softly once a glory has gone.
                 let left_over = it.done.map_or(9.0, |d| LINGER - (self.now - d));
                 if left_over < FOLD { y += (full as f32 * left_over / FOLD).round() as i32; continue }
                 let on = calm && picked == Some(i);
@@ -1885,9 +1885,9 @@ impl App {
                 let ink = clip(self.rich(&it.text, if on { text } else { soft }), room - 2);
                 cv.ink(x + 2, y, &self.swept(ink, it.done), on);
                 let who = if let Some(d) = it.left.filter(|d| *d <= SOON) { days(d) } else if it.yours { length(it.mins) } else { "an agent can do it".into() };
-                let sub = plain(&cut(&format!("{} · {who}", self.projects[it.project].name), room - 2), faint);
+                let sub = plain(&cut(&format!("{} · {who}", self.missions[it.mission].name), room - 2), faint);
                 cv.ink(x + 2, y + 1, &sub, false);
-                spots.push((Item(i), x as f32 + 0.5, y as f32 * 2.0 + 1.0));
+                spots.push((Glory(i), x as f32 + 0.5, y as f32 * 2.0 + 1.0));
                 y += full;
             }
             if rest > 0 { cv.put(x + 2, y, &format!("and {rest} more"), faint, false, false); y += full - 1 }
@@ -1909,13 +1909,13 @@ impl App {
                     }
                 }
             }
-            // What got done today, in whatever room the notes leave; newest first, whole cards in bold, items under their short names.
-            let mut caught: Vec<(f32, C, String, bool)> = self.items.iter().filter_map(|it| {
+            // What got done today, in whatever room the notes leave; newest first, whole missions in bold, glories under their short names.
+            let mut caught: Vec<(f32, C, String, bool)> = self.glories.iter().filter_map(|it| {
                 let at = it.done? + LINGER;
                 let name = it.done_name.clone().unwrap_or_else(|| self.bare(&it.text));
-                (self.now >= at && self.today(at - LINGER)).then(|| (at, accent(&self.projects[it.project]), name, false))
+                (self.now >= at && self.today(at - LINGER)).then(|| (at, accent(&self.missions[it.mission]), name, false))
             }).collect();
-            caught.extend(self.finished.iter().filter(|f| self.today(f.1)).map(|&(p, at)| (at, accent(&self.projects[p]), self.projects[p].name.clone(), true)));
+            caught.extend(self.finished.iter().filter(|f| self.today(f.1)).map(|&(p, at)| (at, accent(&self.missions[p]), self.missions[p].name.clone(), true)));
             caught.sort_by(|a, b| b.0.total_cmp(&a.0));
             let gap = if h >= 32 { 2 } else { 1 };
             if !caught.is_empty() && y + gap + 1 < h - 1 {
@@ -1933,20 +1933,20 @@ impl App {
         } else if !self.open {
             // On a narrow screen the picked win sits on one line under the deck.
             let y = h - 3;
-            let closing = self.wins().into_iter().filter(|&i| self.items[i].done.is_some()).max_by(|&a, &b| self.items[a].done.partial_cmp(&self.items[b].done).unwrap());
+            let closing = self.wins().into_iter().filter(|&i| self.glories[i].done.is_some()).max_by(|&a, &b| self.glories[a].done.partial_cmp(&self.glories[b].done).unwrap());
             if let Some(i) = closing.or(self.picked_win()) {
-                let it = &self.items[i];
-                let a = accent(&self.projects[it.project]);
+                let it = &self.glories[i];
+                let a = accent(&self.missions[it.mission]);
                 cv.put(3, y, self.mark(it.done, false, true), a, false, false);
                 let end = cv.put(5, y, "", soft, false, false);
                 let ink = clip(self.rich(&it.text, text), (w - 24).max(4) as usize);
                 cv.ink(end, y, &self.swept(ink, it.done), false);
                 right(&mut cv, y, &if it.yours { length(it.mins) } else { "agent".into() }, faint, false);
-                spots.push((Item(i), 3.5, y as f32 * 2.0 + 1.0));
+                spots.push((Glory(i), 3.5, y as f32 * 2.0 + 1.0));
             }
         }
 
-        // The deck, far cards first. Cards lean while they travel and stand straight once they arrive.
+        // The deck, far missions first. Missions lean while they travel and stand straight once they arrive.
         {
             let lean = ((self.at as f32 - self.pos) * -7.0).clamp(-9.0, 9.0);
             let mut order: Vec<usize> = (0..shown.len()).filter(|&i| self.away(i, shown.len()).abs() < 2.6).collect();
@@ -1956,7 +1956,7 @@ impl App {
                 let d = self.away(i, shown.len());
                 let front = i == self.at;
                 if !front && self.grow > 0.6 { continue }
-                if self.flight.as_ref().is_some_and(|f| f.way == Way::Back && f.card == p) { continue }
+                if self.flight.as_ref().is_some_and(|f| f.way == Way::Back && f.mission == p) { continue }
                 let (w1, h1) = if front { (fw, fh) } else { (cw, ch) };
                 let (face, marks) = self.face(p, w1, h1, front && self.grow > 0.5);
                 let mut x = cx + d.clamp(-1.0, 1.0) * cw as f32 * 0.74 + (d - d.clamp(-1.0, 1.0)) * cw as f32 * 0.4;
@@ -1965,11 +1965,11 @@ impl App {
                 let mut yy = if front { cy } else { cy + d.abs().min(1.0) };
                 if settled { yy = (yy - h1 as f32 / 2.0).round() + h1 as f32 / 2.0 }
                 let fade = (d.abs() * 0.52).min(0.8).max(if front { 0.0 } else { self.grow });
-                cv.lined_card(&face, Pose { x, y: yy, roll: lean * (1.0 - self.grow) }, accent(&self.projects[p]), night, fade, left, Some(self.lines[p]));
+                cv.lined_card(&face, Pose { x, y: yy, roll: lean * (1.0 - self.grow) }, accent(&self.missions[p]), night, fade, left, Some(self.lines[p]));
                 if front {
                     let (x0, y0) = (x - w1 as f32 / 2.0, yy - h1 as f32 / 2.0);
                     for (it, lx, ly) in marks.spots {
-                        // On the main screen a win's ring starts from the list, not from the card.
+                        // On the main screen a win's ring starts from the list, not from the mission.
                         let spot = (it, x0 + lx as f32 + 0.5, (y0 + ly as f32) * 2.0 + 1.0);
                         if self.open { spots.push(spot) } else { spots.insert(0, spot) }
                     }
@@ -1977,21 +1977,21 @@ impl App {
                 }
             }
             if let Some(f) = &self.flight {
-                let (face, _) = self.face(f.card, cw, ch, false);
-                let a = accent(&self.projects[f.card]);
+                let (face, _) = self.face(f.mission, cw, ch, false);
+                let a = accent(&self.missions[f.mission]);
                 if f.way == Way::Closed {
-                    // Finished cards don't get thrown: they rise and turn into light.
+                    // Finished missions don't get thrown: they rise and turn into light.
                     let t = ((self.now - f.at) / RISE).clamp(0.0, 1.0);
                     let mut face = face;
                     for l in &mut face.letters { l.3 = mix(l.3, spectrum(l.0 as f32 / cw as f32 + t), (t * 3.0).min(1.0)) }
                     // All the way up and out through the top of the screen.
                     let y = cy - t.powf(1.8) * (cy + ch as f32 / 2.0 + 3.0);
-                    cv.lined_card(&face, Pose { x: cx, y, roll: 0.0 }, mix(a, hex(GOLD), t), mix(night, spectrum(0.3 + t * 0.5), 0.35), t * 0.6, w, Some(self.lines[f.card]));
+                    cv.lined_card(&face, Pose { x: cx, y, roll: 0.0 }, mix(a, hex(GOLD), t), mix(night, spectrum(0.3 + t * 0.5), 0.35), t * 0.6, w, Some(self.lines[f.mission]));
                 } else {
                     let t = ((self.now - f.at) / THROW).clamp(0.0, 1.0);
                     let away = if f.way == Way::Back { 1.0 - ease(t) } else { t * t };
                     let pose = Pose { x: cx - away * cw as f32 * 1.3, y: cy - away * 7.0, roll: -away * 26.0 };
-                    cv.lined_card(&face, pose, a, night, away * 0.5, left, Some(self.lines[f.card]));
+                    cv.lined_card(&face, pose, a, night, away * 0.5, left, Some(self.lines[f.mission]));
                 }
             }
             if shown.is_empty() && self.flight.is_none() {
@@ -2001,13 +2001,13 @@ impl App {
                 let n = shown.len() as i32;
                 for i in 0..n {
                     let on = i as usize == self.at;
-                    let c = if on { accent(&self.projects[shown[i as usize]]) } else { faint };
+                    let c = if on { accent(&self.missions[shown[i as usize]]) } else { faint };
                     cv.put((left - n * 2) / 2 + i * 2, fy + fh + 1, if on { "●" } else { "·" }, c, false, false);
                 }
             }
         }
 
-        // The notes card grows out of the notes list, or up from the bottom when there's no list.
+        // The notes mission grows out of the notes list, or up from the bottom when there's no list.
         if self.sheet > 0.0 {
             let t = self.sheet;
             cv.dim(hex(0x10171C), 0.6 * t);
@@ -2022,7 +2022,7 @@ impl App {
             if sw >= 84 { caret = None }
         }
 
-        // Completions float next to the cursor, unless the notes card has them beside it.
+        // Completions float next to the cursor, unless the notes mission has them beside it.
         let (_, hints) = self.suggest();
         if let (Some((x, y)), false) = (caret, hints.is_empty()) {
             let (pw, ph) = (46.min(w - 2), hints.len() as i32 + 2);
@@ -2040,12 +2040,12 @@ impl App {
             cv.card(&f, pose, hex(GOLD), night, 0.0, w);
         }
 
-        // "Give me something": one small card, everything else steps back.
+        // "Give me something": one small mission, everything else steps back.
         if let Some(o) = &self.offer {
             let t = ease((self.now - o.at) / 0.6);
             cv.dim(hex(0x10171C), if o.first { 0.72 * t } else { 0.72 });
             let (ow, oh) = (44.min(w - 4), 11);
-            // What a gimme is, above the card: a big title when there's room, and two lines.
+            // What a gimme is, above the mission: a big title when there's room, and two lines.
             let mut about: Vec<String> = vec![];
             for part in ["In golf, a putt too short to bother taking.".to_string(), format!("Here, {QUICK} minutes or less. You still putt.")] {
                 about.extend(wrap(&part, ow.max(10) as usize));
@@ -2053,7 +2053,7 @@ impl App {
             let big = w >= GIMME_W + 4 && h >= about.len() as i32 + oh + 10;
             let title = if big { 6 } else { 2 };
             let lines = title + about.len() as i32;
-            // On a short screen the card moves down to make room; on a tiny one the text goes.
+            // On a short screen the mission moves down to make room; on a tiny one the text goes.
             let my = ((h - oh) / 2).max(lines + 2).min(h - oh - 1);
             let first = my - 1 - lines;
             if first >= 0 {
@@ -2070,8 +2070,8 @@ impl App {
             let mx = (w - ow) / 2;
             let (mx, my) = (mx as f32 + ow as f32 / 2.0, my as f32 + oh as f32 / 2.0);
             let small = |i: usize| {
-                let it = &self.items[i];
-                let p = &self.projects[it.project];
+                let it = &self.glories[i];
+                let p = &self.missions[it.mission];
                 let mut f = Face::new(ow, oh);
                 f.put(3, 1, &p.name, accent(p), false);
                 f.right(1, &length(it.mins), faint);
@@ -2079,9 +2079,9 @@ impl App {
                 f.put(3, oh - 2, "space done   ←→ others   esc not now", faint, false);
                 (f, accent(p))
             };
-            let (f, a) = small(o.item);
+            let (f, a) = small(o.glory);
             let rest = 1.0 - t;
-            // Going back, the earlier card flies in again from where it was thrown.
+            // Going back, the earlier mission flies in again from where it was thrown.
             if let (true, Some((i, _))) = (o.back, o.leaving) {
                 let (under, tint) = small(i);
                 cv.card(&under, Pose { x: mx, y: my, roll: 0.0 }, tint, night, t * 0.6, w);
@@ -2094,12 +2094,12 @@ impl App {
                 let (f, a) = small(i);
                 cv.card(&f, Pose { x: mx - t * t * 60.0, y: my - t * 4.0, roll: -24.0 * t }, a, night, t * 0.5, w);
             }
-            spots.push((Item(o.item), mx, my * 2.0));
+            spots.push((Glory(o.glory), mx, my * 2.0));
         }
 
         self.draw_search(&mut cv, night);
 
-        // A closed item's ring of light, passing over everything.
+        // A closed glory's ring of light, passing over everything.
         for b in &self.blooms {
             let t = (self.now - b.at) / BLOOM;
             if t < 0.0 { continue }
@@ -2112,7 +2112,7 @@ impl App {
             });
         }
 
-        // Help for this screen, on a card of its own.
+        // Help for this screen, on a mission of its own.
         if let Some(at) = self.help {
             let t = ease((self.now - at) / 0.45);
             cv.dim(hex(0x10171C), 0.72 * t);
@@ -2138,8 +2138,8 @@ impl App {
             else if self.notes_open { "" }
             else if self.edit.is_some() { "enter keep   esc never mind" }
             else if self.open { "↑↓ move   space done   enter edit   a add   tab step   esc back" }
-            else if w < 110 { "←→ cards   ↑↓ glories   space done   tab notes   g gimme" }
-            else { "←→ cards   ↑↓ little glories   space done   enter open   tab notes   / search   f focus   g gimme" };
+            else if w < 110 { "←→ missions   ↑↓ glories   space done   tab notes   g gimme" }
+            else { "←→ missions   ↑↓ little glories   space done   enter open   tab notes   / search   f focus   g gimme" };
         cv.put(3, h - 1, &cut(keys, (w - 6) as usize), hex(0x566973), false, false);
 
         // Goodbye: everything steps back and one last glory forms around the words.
@@ -2240,7 +2240,7 @@ fn main() -> std::io::Result<()> {
     let name = named.map_or("home", |s| s);
     let rest = &args[named.is_some() as usize..];
     let fail = |e: String| -> ! { eprintln!("glories: {e}"); std::process::exit(2) };
-    if let Err(e) = source::welcome(name) { fail(format!("couldn't make a place for your cards: {e}")) }
+    if let Err(e) = source::welcome(name) { fail(format!("couldn't make a place for your mission files: {e}")) }
     if let Some((dir, _)) = source::places(name) { crate::store::set_day_start(crate::store::day_start_from(&dir)) }
     if !rest.is_empty() {
         match command::run(name, rest) { Ok(out) => { println!("{out}"); return Ok(()) } Err(e) => fail(e) }
@@ -2329,24 +2329,24 @@ mod tests {
         app.start(Now(0));
         app.press(KeyCode::Char('u'), KeyModifiers::CONTROL);
         play(&mut app, "\n");
-        assert_eq!(app.projects[0].now, "");
-        // Its row is gone from the card, too; the first glory moves up.
+        assert_eq!(app.missions[0].now, "");
+        // Its row is gone from the mission, too; the first glory moves up.
         let top = |app: &App, big| app.face(0, 80, 40, big).1.spots.iter().map(|s| s.2).min().unwrap();
-        app.cursor = NewItem(0);
+        app.cursor = NewGlory(0);
         let cleared = (top(&app, true), top(&app, false));
-        app.projects[0].now = "words".into();
+        app.missions[0].now = "words".into();
         assert_eq!((top(&app, true), top(&app, false)), (cleared.0 + 2, cleared.1 + 2));
-        app.projects[0].now.clear();
+        app.missions[0].now.clear();
         app.start(Now(0));
         assert_eq!(app.edit.as_ref().unwrap().text.len(), 0);
         // A pasted line break becomes a space, and the text is kept when enter is pressed.
         app.paste("radio\ncheck");
         play(&mut app, "\n");
-        assert_eq!(app.projects[0].now, "radio check");
+        assert_eq!(app.missions[0].now, "radio check");
     }
 
     #[test]
-    fn tab_completes_projects_and_items() {
+    fn tab_completes_missions_and_glories() {
         let mut app = app("demo");
         play(&mut app, "\t@ra\tand #clock\t\x1b");
         assert_eq!(app.notes[0].text, "@radio and #drums-1");
@@ -2355,22 +2355,22 @@ mod tests {
     #[test]
     fn search_finds_and_goes_there() {
         let mut app = app("demo");
-        let i = (0..app.items.len()).find(|&i| !app.items[i].steps.is_empty() && app.items[i].done.is_none()).unwrap();
-        let (p, id) = (app.items[i].project, app.id(i));
+        let i = (0..app.glories.len()).find(|&i| !app.glories[i].steps.is_empty() && app.glories[i].done.is_none()).unwrap();
+        let (p, id) = (app.glories[i].mission, app.id(i));
         play(&mut app, &format!("/#{id}\n"));
-        assert!(app.open && app.search.is_none() && app.cursor == Item(i));
+        assert!(app.open && app.search.is_none() && app.cursor == Glory(i));
         // Letters are only letters in there, a step is found on its own words, and esc leaves everything as it was.
         play(&mut app, "\x1b/qu?x\x1b");
         assert!(app.search.is_none() && app.bye.is_none() && app.help.is_none() && !app.open);
-        let step = app.items[i].steps[0].text.clone();
+        let step = app.glories[i].steps[0].text.clone();
         play(&mut app, &format!("/{step}\n"));
         assert!(app.cursor == Step(i, 0));
-        // A card put away for today comes back, and undo doesn't bring it a second time.
+        // A mission put away for today comes back, and undo doesn't bring it a second time.
         play(&mut app, "\x1b");
         app.at = app.shown().iter().position(|&d| d == p).unwrap();
         play(&mut app, "x");
         assert!(!app.deck.contains(&p));
-        let key = app.projects[p].key.clone();
+        let key = app.missions[p].key.clone();
         play(&mut app, &format!("/@{key}\n\x1bu"));
         assert_eq!(app.deck.iter().filter(|&&d| d == p).count(), 1);
         assert_eq!(app.shown()[app.at], p);
@@ -2379,13 +2379,13 @@ mod tests {
     #[test]
     fn search_puts_the_nearest_first() {
         let mut app = app("demo");
-        let done = |app: &App, t: &Target| matches!(t, Item(i) if app.items[*i].done.is_some());
+        let done = |app: &App, t: &Target| matches!(t, Glory(i) if app.glories[*i].done.is_some());
         assert!(app.hits("").iter().all(|t| matches!(t, Now(_))));
-        for p in 0..app.projects.len() {
-            let hits = app.hits(&app.projects[p].key.clone());
-            if app.projects[p].status != DONE { assert!(hits[0] == Now(p)) }
+        for p in 0..app.missions.len() {
+            let hits = app.hits(&app.missions[p].key.clone());
+            if app.missions[p].status != DONE { assert!(hits[0] == Now(p)) }
             let first = hits.iter().position(|t| done(&app, t)).unwrap_or(hits.len());
-            assert!(hits[first..].iter().all(|t| !matches!(t, Item(i) if app.items[*i].done.is_none())), "open work comes before finished");
+            assert!(hits[first..].iter().all(|t| !matches!(t, Glory(i) if app.glories[*i].done.is_none())), "open work comes before finished");
         }
         assert!(app.hits("zzqx").is_empty());
         play(&mut app, "/zzqx\n");
@@ -2397,86 +2397,86 @@ mod tests {
         let mut app = app("demo");
         let second = app.open_wins()[1];
         play(&mut app, "↓ ");
-        assert!(app.items[second].done.is_some() && app.items[0].done.is_none());
+        assert!(app.glories[second].done.is_some() && app.glories[0].done.is_none());
         play(&mut app, "u");
-        assert!(app.items[second].done.is_none());
+        assert!(app.glories[second].done.is_none());
     }
 
     #[test]
-    fn finished_items_sink_and_are_struck_through() {
+    fn finished_glories_sink_and_are_struck_through() {
         let mut app = app("demo");
         play(&mut app, "\n");
-        let Item(first) = app.cursor else { panic!("not on an item") };
-        let p = app.items[first].project;
-        let before = app.project_items(p);
+        let Glory(first) = app.cursor else { panic!("not on a glory") };
+        let p = app.glories[first].mission;
+        let before = app.mission_glories(p);
         assert!(app.left_on(p).len() > 1);
-        app.close(Item(first));
-        assert_eq!(app.project_items(p), before, "it has its moment where it was");
+        app.close(Glory(first));
+        assert_eq!(app.mission_glories(p), before, "it has its moment where it was");
         for _ in 0..60 { app.tick(LINGER / 30.0) }
-        let after = app.project_items(p);
-        let done = after.iter().position(|&i| app.items[i].done.is_some()).unwrap();
-        assert!(after[done..].contains(&first) && after[done..].iter().all(|&i| app.items[i].done.is_some()));
-        assert!(matches!(app.cursor, Item(i) if app.items[i].done.is_none()), "the cursor stays with the open ones");
-        let row = |t: usize| app.rows(p).iter().position(|r| *r == Item(t)).unwrap();
+        let after = app.mission_glories(p);
+        let done = after.iter().position(|&i| app.glories[i].done.is_some()).unwrap();
+        assert!(after[done..].contains(&first) && after[done..].iter().all(|&i| app.glories[i].done.is_some()));
+        assert!(matches!(app.cursor, Glory(i) if app.glories[i].done.is_none()), "the cursor stays with the open ones");
+        let row = |t: usize| app.rows(p).iter().position(|r| *r == Glory(t)).unwrap();
         assert!(row(first) > row(after[0]), "the arrows follow the same order");
-        assert!(app.swept(vec![('a', hex(TEXT), 0)], app.items[first].done)[0].2 & STRIKE != 0);
+        assert!(app.swept(vec![('a', hex(TEXT), 0)], app.glories[first].done)[0].2 & STRIKE != 0);
         play(&mut app, "u");
-        assert_eq!(app.project_items(p), before);
+        assert_eq!(app.mission_glories(p), before);
     }
 
     #[test]
-    fn declined_items_sink_at_once_without_a_gap_and_can_be_taken_back() {
+    fn declined_glories_sink_at_once_without_a_gap_and_can_be_taken_back() {
         let mut app = app("demo");
         play(&mut app, "\n");
-        let Item(first) = app.cursor else { panic!("not on an item") };
-        let p = app.items[first].project;
+        let Glory(first) = app.cursor else { panic!("not on a glory") };
+        let p = app.glories[first].mission;
         assert!(app.left_on(p).len() > 1);
         play(&mut app, "d");
-        assert!(app.items[first].declined && app.items[first].done.is_none(), "declining doesn't finish it");
+        assert!(app.glories[first].declined && app.glories[first].done.is_none(), "declining doesn't finish it");
         // Declining doesn't wait out LINGER: it sinks at once.
-        let after = app.project_items(p);
+        let after = app.mission_glories(p);
         assert!(after.iter().rev().take_while(|&&i| app.sunk(i)).any(|&i| i == first));
         // "d" a second time takes it back, same as undo would.
         play(&mut app, "d");
-        assert!(!app.items[first].declined);
+        assert!(!app.glories[first].declined);
         play(&mut app, "d u");
-        assert!(!app.items[first].declined, "undo also reopens it");
-        // Two declined items next to each other leave no blank row between them, screen row for screen row.
+        assert!(!app.glories[first].declined, "undo also reopens it");
+        // Two declined glories next to each other leave no blank row between them, screen row for screen row.
         let second = app.left_on(p)[1];
-        app.decline(Item(first));
-        app.decline(Item(second));
+        app.decline(Glory(first));
+        app.decline(Glory(second));
         app.cursor = Now(p);
-        let items = app.project_items(p);
-        let (last, before) = (items[items.len() - 1], items[items.len() - 2]);
-        assert!(app.items[last].declined && app.items[before].declined);
+        let glories = app.mission_glories(p);
+        let (last, before) = (glories[glories.len() - 1], glories[glories.len() - 2]);
+        assert!(app.glories[last].declined && app.glories[before].declined);
         let (_, m) = app.face(p, 60, 40, true);
-        let y = |t: usize| m.spots.iter().find(|s| s.0 == Item(t)).map(|s| s.2).unwrap();
-        assert_eq!(y(last), y(before) + 1, "no gap between two sunk items");
+        let y = |t: usize| m.spots.iter().find(|s| s.0 == Glory(t)).map(|s| s.2).unwrap();
+        assert_eq!(y(last), y(before) + 1, "no gap between two sunk glories");
     }
 
     #[test]
-    fn cards_are_edited_in_place() {
+    fn missions_are_edited_in_place() {
         let mut app = app("demo");
         play(&mut app, "\n\n now\n");
-        assert_eq!(app.items[0].text, "Run the pedalboard test now");
+        assert_eq!(app.glories[0].text, "Run the pedalboard test now");
         play(&mut app, "a");
         play(&mut app, "buy a hub 10m\n");
-        let it = app.items.last().unwrap();
+        let it = app.glories.last().unwrap();
         assert_eq!((it.text.as_str(), it.mins, it.quick, it.n), ("buy a hub", 10, true, 3));
         play(&mut app, "\t");
         play(&mut app, "find one\n ");
-        assert!(app.items.last().unwrap().steps[0].done.is_some() && app.items.last().unwrap().done.is_none());
+        assert!(app.glories.last().unwrap().steps[0].done.is_some() && app.glories.last().unwrap().done.is_none());
     }
 
     #[test]
-    fn reopening_an_item_keeps_steps_finished_earlier() {
+    fn reopening_a_glory_keeps_steps_finished_earlier() {
         let mut app = app("demo");
         play(&mut app, "\n↓ ");
         app.tick(1.0);
         play(&mut app, "↑ ");
-        assert!(app.items[0].steps.iter().all(|s| s.done.is_some()));
+        assert!(app.glories[0].steps.iter().all(|s| s.done.is_some()));
         play(&mut app, "u");
-        assert_eq!(app.items[0].steps.iter().filter(|s| s.done.is_some()).count(), 1);
+        assert_eq!(app.glories[0].steps.iter().filter(|s| s.done.is_some()).count(), 1);
     }
 
     fn outline(app: &App) -> Vec<(usize, &str)> { app.notes.iter().map(|n| (n.depth, n.text.as_str())).collect() }
@@ -2516,22 +2516,22 @@ mod tests {
         app.tick(0.03);
         let stepped = app.line(0);
         assert!(stepped.0 > start.0);
-        app.close(Item(0));
+        app.close(Glory(0));
         app.tick(0.03);
         let closed = app.line(0);
         assert!(closed.0 > stepped.0 && closed.1 == 0.0);
-        // More work on the card leaves the line where it was.
-        app.items.push(data::Item { project: 0, n: 99, text: "More".into(), detail: vec![], done_name: None, mins: 5, yours: true, quick: false, done: None, declined: false, steps: vec![], left: None });
+        // More work on the mission leaves the line where it was.
+        app.glories.push(data::Glory { mission: 0, n: 99, text: "More".into(), detail: vec![], done_name: None, mins: 5, yours: true, quick: false, done: None, declined: false, steps: vec![], left: None });
         app.tick(0.03);
         assert_eq!(app.line(0), closed);
-        app.reopen(Item(0));
+        app.reopen(Glory(0));
         assert!(app.line(0).0 < closed.0);
-        // One item is all the reverb box has. Finished, it goes all the way and turns to glory; new work takes the colours back.
-        app.close(Item(10));
+        // One glory is all the reverb box has. Finished, it goes all the way and turns to glory; new work takes the colours back.
+        app.close(Glory(10));
         assert_eq!(app.line(6), (1.0, 1.0));
         for _ in 0..200 { app.tick(0.03) }
         assert_eq!(app.lines[6], (1.0, 1.0));
-        app.reopen(Item(10));
+        app.reopen(Glory(10));
         assert_eq!(app.line(6).1, 0.0);
     }
 
@@ -2554,25 +2554,25 @@ mod tests {
         assert_eq!(app.bare("run synth_stats() and 2*3*4 or `a_b_`"), "run synth_stats() and 2*3*4 or a_b_");
         assert_eq!(look("**_x_**"), [('x', BOLD | ITAL)]);
         assert_eq!(app.bare("** _ ` ~~ *"), "** _ ` ~~ *");
-        assert_eq!(app.rich("**@radio**", hex(TEXT))[0].1, accent(&app.projects[1]));
+        assert_eq!(app.rich("**@radio**", hex(TEXT))[0].1, accent(&app.missions[1]));
     }
 
     #[test]
-    fn a_card_closes_only_when_everything_on_it_is_done() {
+    fn a_mission_closes_only_when_everything_on_it_is_done() {
         let mut app = app("demo");
         play(&mut app, "cc");
         assert_eq!(app.deck.len(), 8);
-        // Finishing an item finishes its steps too.
+        // Finishing a glory finishes its steps too.
         play(&mut app, "\n ↓c");
-        assert!(app.items[0].steps.iter().all(|s| s.done.is_some()) && app.deck.len() == 8);
-        app.cursor = Item(1);
+        assert!(app.glories[0].steps.iter().all(|s| s.done.is_some()) && app.deck.len() == 8);
+        app.cursor = Glory(1);
         play(&mut app, " c");
-        assert!(app.deck.len() == 7 && app.projects[0].status == DONE);
+        assert!(app.deck.len() == 7 && app.missions[0].status == DONE);
         play(&mut app, "u");
-        assert!(app.deck[0] == 0 && app.projects[0].status == 0 && app.finished.is_empty());
-        // A step added to a finished item is something left to do.
+        assert!(app.deck[0] == 0 && app.missions[0].status == 0 && app.finished.is_empty());
+        // A step added to a finished glory is something left to do.
         play(&mut app, "\n");
-        app.cursor = Item(0);
+        app.cursor = Glory(0);
         play(&mut app, "\tone more\nc");
         assert_eq!(app.deck.len(), 8);
     }
@@ -2582,34 +2582,34 @@ mod tests {
         let mut app = app("demo");
         play(&mut app, "↓↓");
         let i = app.picked_win().unwrap();
-        assert_eq!(app.shown()[app.at], app.items[i].project);
+        assert_eq!(app.shown()[app.at], app.glories[i].mission);
         play(&mut app, "\n");
-        assert!(app.open && app.cursor == Item(i));
-        // A card put away for the day takes its glories along.
+        assert!(app.open && app.cursor == Glory(i));
+        // A mission put away for the day takes its glories along.
         play(&mut app, "\x1bx");
         assert!(!app.wins().contains(&i));
     }
 
     #[test]
-    fn the_picked_glory_belongs_to_the_front_card() {
+    fn the_picked_glory_belongs_to_the_front_mission() {
         let mut app = app("demo");
-        let agrees = |app: &App| app.picked_win().is_none_or(|i| app.shown()[app.at] == app.items[i].project);
+        let agrees = |app: &App| app.picked_win().is_none_or(|i| app.shown()[app.at] == app.glories[i].mission);
         for k in [KeyCode::Right, KeyCode::Right, KeyCode::Right, KeyCode::Left, KeyCode::Down, KeyCode::Up, KeyCode::Char('x'), KeyCode::Char('u'), KeyCode::Char('f')] {
             app.key(k, false);
             assert!(agrees(&app), "after {k:?}");
         }
-        // The editor has no small things and just one item: nothing is picked, and space finishes that item.
+        // The editor has no small things and just one glory: nothing is picked, and space finishes that glory.
         play(&mut app, "0");
         for _ in 0..3 { app.key(KeyCode::Right, false) }
-        assert!(app.projects[app.shown()[app.at]].key == "editor" && app.picked_win().is_none());
+        assert!(app.missions[app.shown()[app.at]].key == "editor" && app.picked_win().is_none());
         play(&mut app, " ");
-        assert!(app.items[6].done.is_some() && app.projects[app.shown()[app.at]].key == "editor");
+        assert!(app.glories[6].done.is_some() && app.missions[app.shown()[app.at]].key == "editor");
         play(&mut app, "cu");
-        assert!(app.projects[3].status == 0);
+        assert!(app.missions[3].status == 0);
         // The drum pads have two: space asks instead of guessing.
         for _ in 0..2 { app.key(KeyCode::Right, false) }
         play(&mut app, " ");
-        assert!(app.items[8].done.is_none() && app.items[9].done.is_none() && app.said.as_ref().unwrap().0.contains("two things"));
+        assert!(app.glories[8].done.is_none() && app.glories[9].done.is_none() && app.said.as_ref().unwrap().0.contains("two things"));
         // After closing one, the deck catches up by itself.
         play(&mut app, "↓ ");
         for _ in 0..80 { app.tick(0.025) }
@@ -2636,12 +2636,12 @@ mod tests {
     }
 
     #[test]
-    fn a_type_filters_cards_and_wins() {
+    fn a_type_filters_missions_and_wins() {
         let mut app = app("demo");
         let music = app.types().iter().position(|t| t == "music").unwrap() + 1;
         play(&mut app, &music.to_string());
-        assert!(!app.shown().is_empty() && app.shown().iter().all(|&p| app.projects[p].types.contains(&"music".to_string())));
-        assert!(app.wins().iter().all(|&i| app.projects[app.items[i].project].types.contains(&"music".to_string())));
+        assert!(!app.shown().is_empty() && app.shown().iter().all(|&p| app.missions[p].types.contains(&"music".to_string())));
+        assert!(app.wins().iter().all(|&i| app.missions[app.glories[i].mission].types.contains(&"music".to_string())));
         play(&mut app, "xu0");
         assert_eq!(app.shown().len(), 8);
         for _ in 0..=app.types().len() { play(&mut app, "f") }
@@ -2665,14 +2665,14 @@ mod tests {
         assert!(app.side.is_none() && app.only.is_some() && app.shown().len() == 1);
         play(&mut app, "z");
         assert!(app.only.is_none() && app.shown().len() == 5);
-        // A card you put to sleep stays until you put it down.
+        // A mission you put to sleep stays until you put it down.
         let p = app.shown()[0];
         play(&mut app, "\ns");
         assert!(app.open && app.shown()[app.at] == p && !app.awake(p));
         play(&mut app, "\x1b");
         assert!(!app.shown().contains(&p) && app.shown().len() == 4 && app.said.as_ref().unwrap().0.contains("napping now"));
         // With everything napping, there are no sides to pick.
-        for q in &mut app.projects { q.status = 2 }
+        for q in &mut app.missions { q.status = 2 }
         play(&mut app, "z");
         assert!(app.side.is_none() && !top(&mut app).contains("awake  napping"));
     }
@@ -2703,15 +2703,15 @@ mod tests {
     }
 
     #[test]
-    fn napping_glories_take_turns_and_bring_their_card() {
+    fn napping_glories_take_turns_and_bring_their_mission() {
         let mut app = app("demo");
         let wins = app.open_wins();
-        let naps: Vec<bool> = wins.iter().map(|&i| !app.awake(app.items[i].project)).collect();
+        let naps: Vec<bool> = wins.iter().map(|&i| !app.awake(app.glories[i].mission)).collect();
         assert_eq!(naps[..4], [false, true, false, true]);
         play(&mut app, "z");
         for _ in 0..wins.len() {
             play(&mut app, "↓");
-            let p = app.items[app.picked_win().unwrap()].project;
+            let p = app.glories[app.picked_win().unwrap()].mission;
             assert_eq!(app.shown()[app.at], p);
             assert_eq!(app.shown().len(), if app.awake(p) { 5 } else { 6 });
         }
@@ -2732,7 +2732,7 @@ mod tests {
         let heard = Rc::new(RefCell::new(vec![]));
         let mut app = App::new(Profile { source: Box::new(Heard(heard.clone())), ..profile("work").unwrap() });
         let i = app.picked_win().unwrap();
-        let steps: Vec<String> = app.items[i].steps.iter().map(|s| s.text.clone()).collect();
+        let steps: Vec<String> = app.glories[i].steps.iter().map(|s| s.text.clone()).collect();
         play(&mut app, " u\ns");
         assert_eq!(*heard.borrow(), [
             Change::Closed("gateway-2".into(), Some(steps.clone())), Change::Reopened("gateway-2".into(), steps), Change::Status("gateway".into(), "waiting".into()),
@@ -2748,24 +2748,24 @@ mod tests {
         play(&mut app, "↓");
         assert_eq!(app.picked_win(), first);
         play(&mut app, "glh");
-        assert_eq!(app.offer.as_ref().map(|o| o.item), app.next_offer(None, false));
+        assert_eq!(app.offer.as_ref().map(|o| o.glory), app.next_offer(None, false));
     }
 
     #[test]
     fn what_runs_out_soon_comes_first() {
         let mut app = app("demo");
-        let i = (0..app.items.len()).find(|&i| !app.items[i].quick && app.items[i].done.is_none() && app.projects[app.items[i].project].status != DONE).unwrap();
+        let i = (0..app.glories.len()).find(|&i| !app.glories[i].quick && app.glories[i].done.is_none() && app.missions[app.glories[i].mission].status != DONE).unwrap();
         assert!(!app.small().contains(&i));
-        app.items[i].left = Some(SOON + 1);
+        app.glories[i].left = Some(SOON + 1);
         assert!(!app.small().contains(&i));
-        app.items[i].left = Some(3);
+        app.glories[i].left = Some(3);
         assert_eq!(app.small()[0], i);
-        // With more of them on one card, only one goes first; bigger ones stay out of the list.
-        let p = app.items[i].project;
-        for k in 0..app.items.len() { if app.items[k].project == p { app.items[k].left = Some(3) } }
+        // With more of them on one mission, only one goes first; bigger ones stay out of the list.
+        let p = app.glories[i].mission;
+        for k in 0..app.glories.len() { if app.glories[k].mission == p { app.glories[k].left = Some(3) } }
         let small = app.small();
-        assert!(app.items[small[0]].project == p && app.items[small[1]].project != p);
-        assert!(small.iter().filter(|&&k| !app.items[k].quick).count() <= 1);
+        assert!(app.glories[small[0]].mission == p && app.glories[small[1]].mission != p);
+        assert!(small.iter().filter(|&&k| !app.glories[k].quick).count() <= 1);
         let cv = app.draw(140, 42);
         assert!((0..cv.h).any(|y| (0..cv.w).map(|x| cv.px[(y * cv.w + x) as usize].ch).collect::<String>().contains("3 days left")));
         assert_ne!(app.next_offer(None, false), Some(i), "a gimme is still small");
@@ -2775,7 +2775,7 @@ mod tests {
     fn gimme_leaves_agent_work_to_agents() {
         let mut app = app("demo");
         assert!(app.next_offer(None, false).is_some());
-        for it in &mut app.items { it.yours = false; it.quick = true; it.mins = 5 }
+        for it in &mut app.glories { it.yours = false; it.quick = true; it.mins = 5 }
         assert_eq!(app.next_offer(None, false), None);
     }
 
@@ -2796,7 +2796,7 @@ mod tests {
             app.hi = false;
             let before = row(&app.draw(140, h), "notes");
             assert!(before.is_some());
-            for i in 0..app.items.len() { app.items[i].done = Some(-100.0) }
+            for i in 0..app.glories.len() { app.glories[i].done = Some(-100.0) }
             let after = row(&app.draw(140, h), "notes");
             assert!(after.is_some() && after <= before);
             if h == 42 { assert!(row(&app.draw(140, h), "exaltations") > after) }
@@ -2807,77 +2807,77 @@ mod tests {
     fn shared(name: &str) -> (App, store::Store, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("glories-app-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("cards")).unwrap();
+        std::fs::create_dir_all(dir.join("missions")).unwrap();
         for (key, work) in [("one", "- [ ] #one-1 First (10m)\n- [ ] #one-2 Second\n  - [ ] a step\n"), ("two", "- [ ] #two-1 Other (5m)\n")] {
-            let f = dir.join(format!("cards/{key}.md"));
+            let f = dir.join(format!("missions/{key}.md"));
             std::fs::write(&f, format!("---\nslug: {key}\nstatus: active\ntypes: [dev]\nnow: Fine.\n---\n## Work\n{work}")).unwrap();
             std::fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(2)).unwrap();
         }
-        let open = |who| store::Store::open(&dir, &dir.join("cards"), who).unwrap();
+        let open = |who| store::Store::open(&dir, &dir.join("missions"), who).unwrap();
         let app = App::new(Profile { source: Box::new(open("you")), enough: true, hellos: data::HOME_HELLOS });
         (app, open("agent"), dir)
     }
-    fn added(project: &str, text: &str) -> Change { Change::Added { project: project.into(), text: text.into(), mins: None, agent: false } }
+    fn added(mission: &str, text: &str) -> Change { Change::Added { mission: mission.into(), text: text.into(), mins: None, agent: false } }
 
     #[test]
     fn changes_from_elsewhere_arrive_without_moving_the_screen() {
         let (mut app, agent, dir) = shared("arrive");
         app.draw(120, 40);
         play(&mut app, "l\n");
-        assert_eq!((app.projects[app.shown()[app.at]].key.as_str(), app.open), ("two", true));
+        assert_eq!((app.missions[app.shown()[app.at]].key.as_str(), app.open), ("two", true));
         assert!(!app.look(), "nothing new");
         agent.change(&added("two", "Fresh")).unwrap();
         agent.change(&Change::Closed("one-1".into(), None)).unwrap();
         assert!(app.look());
         app.draw(120, 40);
-        assert_eq!((app.projects[app.shown()[app.at]].key.as_str(), app.open), ("two", true));
-        assert!(app.items.iter().any(|i| i.text == "Fresh") && app.items.iter().filter(|i| i.done.is_some()).count() == 1);
+        assert_eq!((app.missions[app.shown()[app.at]].key.as_str(), app.open), ("two", true));
+        assert!(app.glories.iter().any(|i| i.text == "Fresh") && app.glories.iter().filter(|i| i.done.is_some()).count() == 1);
         // Typing is never interrupted; the news waits for the end of it.
         play(&mut app, "aMine");
         agent.change(&added("two", "Meanwhile")).unwrap();
         assert!(!app.look() && app.edit.is_some());
         play(&mut app, "\n");
         assert!(app.look());
-        let mut two: Vec<(u32, &str)> = app.items.iter().filter(|i| app.projects[i.project].key == "two").map(|i| (i.n, i.text.as_str())).collect();
+        let mut two: Vec<(u32, &str)> = app.glories.iter().filter(|i| app.missions[i.mission].key == "two").map(|i| (i.n, i.text.as_str())).collect();
         two.sort();
         assert_eq!(two, [(1, "Other"), (2, "Fresh"), (3, "Meanwhile"), (4, "Mine")]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn a_card_does_not_close_over_work_you_have_not_seen() {
+    fn a_mission_does_not_close_over_glories_you_have_not_seen() {
         let (mut app, agent, dir) = shared("close");
         app.draw(120, 40);
-        let two = app.projects.iter().position(|p| p.key == "two").unwrap();
-        let i = app.items.iter().position(|i| i.project == two).unwrap();
-        app.close(Item(i));
+        let two = app.missions.iter().position(|p| p.key == "two").unwrap();
+        let i = app.glories.iter().position(|i| i.mission == two).unwrap();
+        app.close(Glory(i));
         agent.change(&added("two", "Fresh")).unwrap();
         app.finish(two);
         assert!(app.deck.contains(&two) && app.said.as_ref().unwrap().0.contains("Fresh"));
         app.look();
-        assert!(app.items.iter().any(|i| i.text == "Fresh"));
-        // A step that just arrived stops the item it's on, and shows up.
+        assert!(app.glories.iter().any(|i| i.text == "Fresh"));
+        // A step that just arrived stops the glory it's on, and shows up.
         agent.change(&Change::StepAdded("one-2".into(), "another".into())).unwrap();
-        let i = app.items.iter().position(|i| i.text == "Second").unwrap();
-        app.close(Item(i));
-        assert!(app.items[i].done.is_none() && app.said.as_ref().unwrap().0.contains("another"));
+        let i = app.glories.iter().position(|i| i.text == "Second").unwrap();
+        app.close(Glory(i));
+        assert!(app.glories[i].done.is_none() && app.said.as_ref().unwrap().0.contains("another"));
         app.look();
-        let i = app.items.iter().position(|i| i.text == "Second").unwrap();
-        assert_eq!(app.items[i].steps.len(), 2);
-        // An item taken away meanwhile comes back finished.
-        let gone = app.items.iter().position(|i| i.text == "First").unwrap();
+        let i = app.glories.iter().position(|i| i.text == "Second").unwrap();
+        assert_eq!(app.glories[i].steps.len(), 2);
+        // A glory taken away meanwhile comes back finished.
+        let gone = app.glories.iter().position(|i| i.text == "First").unwrap();
         agent.change(&Change::Removed("one-1".into())).unwrap();
-        app.close(Item(gone));
+        app.close(Glory(gone));
         app.look();
-        assert!(app.items.iter().any(|i| i.text == "First" && i.done.is_some()));
+        assert!(app.glories.iter().any(|i| i.text == "First" && i.done.is_some()));
         // Undo still finds it after all that.
         play(&mut app, "u");
-        assert!(app.items.iter().any(|i| i.text == "First" && i.done.is_none()));
+        assert!(app.glories.iter().any(|i| i.text == "First" && i.done.is_none()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn a_card_says_when_there_is_more() {
+    fn a_mission_says_when_there_is_more() {
         let mut app = app("demo");
         app.hi = false;
         let text = |f: &Face| {
@@ -2887,23 +2887,23 @@ mod tests {
         };
         assert!(!text(&app.face(0, 50, 12, false).0).contains("more"));
         for n in 10..22 {
-            app.items.push(data::Item { project: 0, n, text: format!("Extra {n}"), detail: vec![], done_name: None, mins: 5, yours: true, quick: true, done: None, declined: false, steps: vec![], left: None });
+            app.glories.push(data::Glory { mission: 0, n, text: format!("Extra {n}"), detail: vec![], done_name: None, mins: 5, yours: true, quick: true, done: None, declined: false, steps: vec![], left: None });
         }
-        let all = app.project_items(0);
-        // The picked item is on the card wherever it is in the list, and what's shown plus what's counted is everything.
-        for i in app.open_wins().into_iter().filter(|&i| app.items[i].project == 0).collect::<Vec<_>>() {
+        let all = app.mission_glories(0);
+        // The picked glory is on the mission wherever it is in the list, and what's shown plus what's counted is everything.
+        for i in app.open_wins().into_iter().filter(|&i| app.glories[i].mission == 0).collect::<Vec<_>>() {
             app.win = Some(i);
             let (f, m) = app.face(0, 50, 12, false);
-            assert!(m.spots.iter().any(|s| s.0 == Item(i)));
+            assert!(m.spots.iter().any(|s| s.0 == Glory(i)));
             assert!(text(&f).contains(&format!("and {} more", all.len() - m.spots.len())), "{}", text(&f));
         }
         app.open = true;
         for h in [14, 20, 30] {
             for &i in &all {
-                app.cursor = Item(i);
+                app.cursor = Glory(i);
                 let (f, m) = app.face(0, 80, h, true);
-                assert!(m.spots.iter().any(|s| s.0 == Item(i)), "{i} at {h}");
-                let shown = m.spots.iter().filter(|s| matches!(s.0, Item(_))).count();
+                assert!(m.spots.iter().any(|s| s.0 == Glory(i)), "{i} at {h}");
+                let shown = m.spots.iter().filter(|s| matches!(s.0, Glory(_))).count();
                 assert_eq!(shown < all.len(), text(&f).contains(&format!("and {} more", all.len() - shown)));
             }
         }
@@ -2914,7 +2914,7 @@ mod tests {
         let mut app = app("demo");
         app.hi = false;
         for n in 10..50 {
-            app.items.push(data::Item { project: 1, n, text: format!("Extra {n}"), detail: vec![], done_name: None, mins: 5, yours: true, quick: true, done: None, declined: false, steps: vec![], left: None });
+            app.glories.push(data::Glory { mission: 1, n, text: format!("Extra {n}"), detail: vec![], done_name: None, mins: 5, yours: true, quick: true, done: None, declined: false, steps: vec![], left: None });
         }
         for h in [24, 30, 42, 60] {
             for _ in 0..50 {
@@ -2922,7 +2922,7 @@ mod tests {
                 let cv = app.draw(140, h);
                 let rows: Vec<String> = (0..h).map(|y| (0..140).map(|x| cv.px[(y * 140 + x) as usize].ch).collect()).collect();
                 assert!(rows.iter().any(|r| r.contains("notes")) && rows.iter().any(|r| r.contains(" more")));
-                let picked = Item(app.picked_win().unwrap());
+                let picked = Glory(app.picked_win().unwrap());
                 assert!(app.spots.iter().any(|s| s.0 == picked && s.1 > 90.0), "the picked one is in the list");
             }
         }
@@ -2937,14 +2937,14 @@ mod tests {
         settle(&mut app);
         play(&mut app, "h");
         assert_eq!(app.at, n - 1);
-        assert!((app.pos - n as f32).abs() < 0.01, "one card back, not all the way across");
+        assert!((app.pos - n as f32).abs() < 0.01, "one mission back, not all the way across");
         settle(&mut app);
         assert_eq!((app.pos, app.away(0, n), app.away(n - 2, n)), ((n - 1) as f32, 1.0, -1.0));
         play(&mut app, "l");
         assert_eq!((app.at, app.pos), (0, -1.0));
         for _ in 0..n { play(&mut app, "l"); settle(&mut app) }
         assert_eq!((app.at, app.pos), (0, 0.0));
-        // Down to two cards, one, and none.
+        // Down to two missions, one, and none.
         for left in (0..n).rev() {
             play(&mut app, "xllhl");
             settle(&mut app);
@@ -2961,7 +2961,7 @@ mod tests {
         let cv = app.draw(140, 42);
         let rows: Vec<String> = (0..42).map(|y| (0..140).map(|x| cv.px[(y * 140 + x) as usize].ch).collect()).collect();
         assert!(rows.iter().any(|r| r.matches("14:00").count() == 7) && rows.iter().any(|r| r.contains("and 4 more")));
-        assert!(rows.last().unwrap().contains("cards"));
+        assert!(rows.last().unwrap().contains("missions"));
     }
 
     #[test]
@@ -2991,15 +2991,15 @@ mod tests {
     #[test]
     fn links_keep_their_place_and_style_on_a_full_card() {
         let mut app = app("demo");
-        app.items[0].text = "~~old~~ **[日本](https://example.com/a)** #x".into();
-        app.items[0].detail = vec!["more at https://example.com/b".into()];
+        app.glories[0].text = "~~old~~ **[日本](https://example.com/a)** #x".into();
+        app.glories[0].detail = vec!["more at https://example.com/b".into()];
         // Laying the text out again and again takes no more ids.
-        for _ in 0..100 { app.rich(&app.items[0].text, hex(TEXT)); app.rich(&app.items[0].detail[0], hex(TEXT)); }
+        for _ in 0..100 { app.rich(&app.glories[0].text, hex(TEXT)); app.rich(&app.glories[0].detail[0], hex(TEXT)); }
         assert_eq!(app.link_hrefs.borrow().len(), 2);
-        let text = app.target_text(Item(0)).unwrap();
+        let text = app.target_text(Glory(0)).unwrap();
         assert_eq!(app.first_link(&text).as_deref(), Some("https://example.com/a"));
-        app.items[0].text = "plain".into();
-        assert_eq!(app.first_link(&app.target_text(Item(0)).unwrap()).as_deref(), Some("https://example.com/b"));
+        app.glories[0].text = "plain".into();
+        assert_eq!(app.first_link(&app.target_text(Glory(0)).unwrap()).as_deref(), Some("https://example.com/b"));
 
         let mut f = Canvas::new(12, 1);
         f.hrefs = vec!["https://example.com/a".into()];
@@ -3018,9 +3018,9 @@ mod tests {
         let mut app = app("demo");
         let id = app.id(1);
         app.notes.clear();
-        app.items[0].text = format!("after #{id}0 and #{id}-b");
+        app.glories[0].text = format!("after #{id}0 and #{id}-b");
         assert!(app.mentioned(&id, 1).is_empty());
-        app.items[0].text = format!("after #{id}, then rest");
+        app.glories[0].text = format!("after #{id}, then rest");
         assert_eq!(app.mentioned(&id, 1), [format!("#{}", app.id(0))]);
     }
 
@@ -3030,11 +3030,11 @@ mod tests {
         let id1 = app.id(1);
         play(&mut app, "\n\n mentions #");
         play(&mut app, &format!("{id1}\n"));
-        assert!(app.items[0].text.contains(&format!("#{id1}")));
+        assert!(app.glories[0].text.contains(&format!("#{id1}")));
         // A live reference follows, and the mentioned glory shows where else it's named.
-        assert!(app.cursor == Item(0));
+        assert!(app.cursor == Glory(0));
         play(&mut app, "t");
-        assert!(app.cursor == Item(1));
+        assert!(app.cursor == Glory(1));
         for _ in 0..80 { app.tick(0.03); app.draw(120, 40); }
         let cv = app.draw(120, 40);
         let rows: Vec<String> = (0..40).map(|y| (0..120).map(|x| cv.px[(y * 120 + x) as usize].ch).collect::<String>()).collect();
@@ -3072,15 +3072,15 @@ mod wrap_tests {
     #[test]
     fn a_long_step_shows_all_its_words_over_several_rows() {
         let mut app = app("demo");
-        let i = app.items.iter().position(|it| {
+        let i = app.glories.iter().position(|it| {
             if it.done.is_some() || !it.steps.is_empty() { return false }
-            let order = app.project_items(it.project);
-            let pos = order.iter().position(|&j| j == app.items.iter().position(|x| std::ptr::eq(x, it)).unwrap()).unwrap();
-            order[pos + 1..].iter().any(|&j| app.items[j].done.is_none())
+            let order = app.mission_glories(it.mission);
+            let pos = order.iter().position(|&j| j == app.glories.iter().position(|x| std::ptr::eq(x, it)).unwrap()).unwrap();
+            order[pos + 1..].iter().any(|&j| app.glories[j].done.is_none())
         }).unwrap();
-        app.items[i].steps.push(data::Step { text: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".into(), done: None });
-        app.cursor = Item(i);
-        let rs = face_rows(&app, app.items[i].project, 70, 30);
+        app.glories[i].steps.push(data::Step { text: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".into(), done: None });
+        app.cursor = Glory(i);
+        let rs = face_rows(&app, app.glories[i].mission, 70, 30);
         let text: String = rs.join("\n");
         for w in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima"] {
             assert!(text.contains(w), "{w}");
@@ -3093,15 +3093,15 @@ mod wrap_tests {
     #[test]
     fn a_finished_long_step_is_struck_through_on_each_row() {
         let mut app = app("demo");
-        let i = app.items.iter().position(|it| {
+        let i = app.glories.iter().position(|it| {
             if it.done.is_some() || !it.steps.is_empty() { return false }
-            let order = app.project_items(it.project);
-            let pos = order.iter().position(|&j| j == app.items.iter().position(|x| std::ptr::eq(x, it)).unwrap()).unwrap();
-            order[pos + 1..].iter().any(|&j| app.items[j].done.is_none())
+            let order = app.mission_glories(it.mission);
+            let pos = order.iter().position(|&j| j == app.glories.iter().position(|x| std::ptr::eq(x, it)).unwrap()).unwrap();
+            order[pos + 1..].iter().any(|&j| app.glories[j].done.is_none())
         }).unwrap();
-        app.items[i].steps.push(data::Step { text: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".into(), done: Some(app.now - 2.0) });
-        app.cursor = Item(i);
-        let (f, _) = app.face(app.items[i].project, 70, 30, true);
+        app.glories[i].steps.push(data::Step { text: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".into(), done: Some(app.now - 2.0) });
+        app.cursor = Glory(i);
+        let (f, _) = app.face(app.glories[i].mission, 70, 30, true);
         // Only the rows that carry the step's words.
         let rs = rows(&f);
         let first = rs.iter().position(|r| r.contains("alpha")).unwrap();
@@ -3115,37 +3115,37 @@ mod wrap_tests {
     #[test]
     fn a_short_step_takes_one_row() {
         let mut app = app("demo");
-        let i = app.items.iter().position(|it| {
+        let i = app.glories.iter().position(|it| {
             if it.done.is_some() || !it.steps.is_empty() { return false }
-            let order = app.project_items(it.project);
-            let pos = order.iter().position(|&j| j == app.items.iter().position(|x| std::ptr::eq(x, it)).unwrap()).unwrap();
-            order[pos + 1..].iter().any(|&j| app.items[j].done.is_none())
+            let order = app.mission_glories(it.mission);
+            let pos = order.iter().position(|&j| j == app.glories.iter().position(|x| std::ptr::eq(x, it)).unwrap()).unwrap();
+            order[pos + 1..].iter().any(|&j| app.glories[j].done.is_none())
         }).unwrap();
-        app.items[i].steps.push(data::Step { text: "short".into(), done: None });
-        app.cursor = Item(i);
-        let rs = face_rows(&app, app.items[i].project, 70, 30);
+        app.glories[i].steps.push(data::Step { text: "short".into(), done: None });
+        app.cursor = Glory(i);
+        let rs = face_rows(&app, app.glories[i].mission, 70, 30);
         let first = rs.iter().position(|r| r.contains("short")).unwrap();
         assert!(!rs[first + 1].contains("short"));
     }
 
     #[test]
-    fn a_long_step_does_not_overlap_following_items() {
+    fn a_long_step_does_not_overlap_following_glories() {
         let mut app = app("demo");
-        let i = app.items.iter().position(|it| {
+        let i = app.glories.iter().position(|it| {
             if it.done.is_some() || !it.steps.is_empty() { return false }
-            let order = app.project_items(it.project);
-            let pos = order.iter().position(|&j| j == app.items.iter().position(|x| std::ptr::eq(x, it)).unwrap()).unwrap();
-            order[pos + 1..].iter().any(|&j| app.items[j].done.is_none())
+            let order = app.mission_glories(it.mission);
+            let pos = order.iter().position(|&j| j == app.glories.iter().position(|x| std::ptr::eq(x, it)).unwrap()).unwrap();
+            order[pos + 1..].iter().any(|&j| app.glories[j].done.is_none())
         }).unwrap();
-        let p = app.items[i].project;
-        let order = app.project_items(p);
+        let p = app.glories[i].mission;
+        let order = app.mission_glories(p);
         let pos = order.iter().position(|&j| j == i).unwrap();
-        let next = order[pos + 1..].iter().copied().find(|&j| app.items[j].done.is_none()).unwrap();
-        app.items[i].steps.push(data::Step { text: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".into(), done: None });
-        app.cursor = Item(i);
+        let next = order[pos + 1..].iter().copied().find(|&j| app.glories[j].done.is_none()).unwrap();
+        app.glories[i].steps.push(data::Step { text: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".into(), done: None });
+        app.cursor = Glory(i);
         let rs = face_rows(&app, p, 70, 40);
         let step_last = rs.iter().rposition(|r| r.contains("lima")).unwrap();
-        let next_row = rs.iter().position(|r| r.contains(app.items[next].text.split_whitespace().next().unwrap())).unwrap();
+        let next_row = rs.iter().position(|r| r.contains(app.glories[next].text.split_whitespace().next().unwrap())).unwrap();
         assert!(next_row > step_last, "step ends at {step_last}, next at {next_row}");
     }
 }

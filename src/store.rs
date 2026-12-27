@@ -1,11 +1,11 @@
-//! The database, and keeping it and the cards in step.
+//! The database, and keeping it and the missions in step.
 //!
 //! Every change is one SQLite transaction that looks at what's there now before it writes, so two programs
-//! can't act on something that has just changed under them. A card is merged from three versions: the one both
+//! can't act on something that has just changed under them. A mission is merged from three versions: the one both
 //! sides last agreed on (`base`), the file, and the database.
 
 use crate::jump::Known;
-use crate::card::{merge, one_line, pick, Card, Head, Lost, Part, Work};
+use crate::mission::{merge, one_line, pick, Mission, MissionHead, Lost, Part, Glory};
 use crate::data::{self, Day};
 use crate::source::{Change, Source};
 use crate::{trouble, words};
@@ -25,34 +25,34 @@ fn say(e: rusqlite::Error) -> String { let e = e.to_string(); trouble::note("dat
 /// The same for files.
 fn disk(e: std::io::Error) -> String { let e = e.to_string(); trouble::note("files", &e); e }
 
-/// How long finished items stay on a card.
+/// How long finished glories stay on a mission.
 const KEEP_DAYS: i64 = 14;
 /// A file younger than this may still be half written.
 const SETTLE: Duration = Duration::from_millis(300);
 
 const SCHEMA: &str = "
-CREATE TABLE projects (
+CREATE TABLE missions (
   id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL, types TEXT NOT NULL, status TEXT NOT NULL,
-  now TEXT NOT NULL, about TEXT NOT NULL, worked TEXT, last_item INTEGER NOT NULL DEFAULT 0, closed_at INTEGER,
+  now TEXT NOT NULL, about TEXT NOT NULL, worked TEXT, last_glory INTEGER NOT NULL DEFAULT 0, closed_at INTEGER,
   held REAL NOT NULL DEFAULT 0, held_day TEXT, changed_at INTEGER NOT NULL DEFAULT 0,
   file TEXT NOT NULL, base TEXT, stamp TEXT, dirty INTEGER NOT NULL DEFAULT 0, missing INTEGER NOT NULL DEFAULT 0,
   created TEXT);
-CREATE TABLE items (
-  id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, n INTEGER NOT NULL, text TEXT NOT NULL,
+CREATE TABLE glories (
+  id INTEGER PRIMARY KEY, mission INTEGER NOT NULL REFERENCES missions, n INTEGER NOT NULL, text TEXT NOT NULL,
   detail TEXT NOT NULL DEFAULT '', mins INTEGER, agent INTEGER NOT NULL DEFAULT 0, due TEXT, done_at INTEGER,
-  rank INTEGER NOT NULL DEFAULT 0, gone TEXT, changed_at INTEGER NOT NULL DEFAULT 0, UNIQUE (project, n));
+  rank INTEGER NOT NULL DEFAULT 0, gone TEXT, changed_at INTEGER NOT NULL DEFAULT 0, UNIQUE (mission, n));
 CREATE TABLE steps (
-  id INTEGER PRIMARY KEY, item INTEGER NOT NULL REFERENCES items, text TEXT NOT NULL, done_at INTEGER, rank INTEGER NOT NULL);
+  id INTEGER PRIMARY KEY, glory INTEGER NOT NULL REFERENCES glories, text TEXT NOT NULL, done_at INTEGER, rank INTEGER NOT NULL);
 CREATE TABLE history (
-  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, who TEXT NOT NULL, project INTEGER, n INTEGER, what TEXT NOT NULL,
+  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, who TEXT NOT NULL, mission INTEGER, n INTEGER, what TEXT NOT NULL,
   before TEXT, after TEXT);
-CREATE INDEX history_project ON history (project, n);
-CREATE TABLE hidden (project INTEGER NOT NULL, day TEXT NOT NULL, PRIMARY KEY (project, day));
+CREATE INDEX history_mission ON history (mission, n);
+CREATE TABLE hidden (mission INTEGER NOT NULL, day TEXT NOT NULL, PRIMARY KEY (mission, day));
 CREATE TABLE outline (id INTEGER PRIMARY KEY CHECK (id = 1), text TEXT NOT NULL);
 INSERT INTO outline VALUES (1, '');
-PRAGMA user_version = 1;";
+PRAGMA user_version = 2;";
 
-/// A session's name: the item it's on, short enough for a tab or a list.
+/// A session's name: the glory it's on, short enough for a tab or a list.
 pub fn name(key: &str, n: u32, text: &str) -> String {
     let all = format!("{key}-{n} {}", text.replace('`', ""));
     if all.chars().count() <= 60 { all } else { format!("{}…", all.chars().take(59).collect::<String>().trim_end()) }
@@ -60,22 +60,22 @@ pub fn name(key: &str, n: u32, text: &str) -> String {
 
 pub struct Store {
     db: Connection,
-    cards: PathBuf,
+    missions: PathBuf,
     /// Who the changes are by, for the history.
     who: String,
     /// What the database and the day looked like at the last look.
     seen: Cell<(i64, NaiveDate)>,
-    /// Our own change turned up someone else's on the card.
+    /// Our own change turned up someone else's on the mission.
     more: Cell<bool>,
-    /// Trouble with cards, by file; and what still has to be said about it.
+    /// Trouble with missions, by file; and what still has to be said about it.
     trouble: RefCell<Vec<(String, String)>>,
     unsaid: RefCell<Vec<String>>,
     /// The notes as last loaded, to notice lines added elsewhere.
     notes: RefCell<Vec<String>>,
 }
 
-struct Row { id: i64, key: String, name: String, status: String, now: String, about: String, types: String, worked: Option<String>, last_item: u32, changed: i64, file: String, base: Option<String> }
-struct Kept { id: i64, work: Work, at: Option<i64>, declined_at: Option<i64>, gone: bool, changed: i64 }
+struct MissionRow { id: i64, key: String, name: String, status: String, now: String, about: String, types: String, worked: Option<String>, last_glory: u32, changed: i64, file: String, base: Option<String> }
+struct KeptGlory { id: i64, glory: Glory, at: Option<i64>, declined_at: Option<i64>, gone: bool, changed: i64 }
 
 /// The planner's day starts at 4:30, unless the settings file says otherwise.
 static DAY_START: AtomicI64 = AtomicI64::new(270);
@@ -106,12 +106,12 @@ fn stamp(path: &Path) -> Option<(String, SystemTime)> {
 }
 /// `radio-1` or `#radio-1`.
 fn reference(r: &str) -> Res<(String, u32)> {
-    let bad = || format!("“{r}” isn't an item. They look like radio-1.");
+    let bad = || format!("“{r}” isn't a glory. They look like radio-1.");
     let (k, n) = r.trim_start_matches('#').rsplit_once('-').ok_or_else(bad)?;
     Ok((k.into(), n.parse().map_err(|_| bad())?))
 }
 /// A key from a mission's name: lowercase, words joined with `-`, accents folded. `Radio 2` gives `radio2`, which
-/// can't be read as item 2 of `radio`. A name with nothing usable (only Japanese, say) needs a key of its own.
+/// can't be read as glory 2 of `radio`. A name with nothing usable (only Japanese, say) needs a key of its own.
 pub fn key_for(name: &str) -> Res<String> {
     let mut key = String::new();
     for c in name.chars().flat_map(char::to_lowercase) {
@@ -134,17 +134,17 @@ fn plain(c: char) -> Option<&'static str> {
     })
 }
 /// Keys are lowercase letters, digits and single hyphens. One that ends in `-<number>` is refused, because
-/// `radio-2` would be read as item 2 of `radio`.
+/// `radio-2` would be read as glory 2 of `radio`.
 pub fn check_key(key: &str) -> Res<()> {
     let plain = !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !key.starts_with('-') && !key.ends_with('-') && !key.contains("--");
     if !plain { return Err(format!("“{key}” isn't a key. Keys are lowercase letters, digits and hyphens, like radio or hi-fi.")) }
     if let Some((head, tail)) = key.rsplit_once('-') && tail.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("“{key}” looks like item {tail} of {head}. Try {head}{tail}, or another key."))
+        return Err(format!("“{key}” looks like glory {tail} of {head}. Try {head}{tail}, or another key."))
     }
     Ok(())
 }
-/// A new card: the frontmatter and a Work section, and only what was given. No tagline is made up.
-fn card_text(name: &str, key: &str, types: &[String], status: &str, repo: Option<&str>, about: Option<&str>) -> String {
+/// A new mission: the frontmatter and a Glory section, and only what was given. No tagline is made up.
+fn mission_text(name: &str, key: &str, types: &[String], status: &str, repo: Option<&str>, about: Option<&str>) -> String {
     let mut s = format!("---\nname: {}\nkey: {key}\nstatus: {status}\n", one_line(name));
     if !types.is_empty() { s += &format!("types: [{}]\n", types.join(", ")) }
     if let Some(r) = repo { s += &format!("repo: {}\n", one_line(r)) }
@@ -152,15 +152,15 @@ fn card_text(name: &str, key: &str, types: &[String], status: &str, repo: Option
     if let Some(a) = about { s += &format!("## What\n{}\n\n", one_line(a)) }
     s + "## Work\n"
 }
-fn share(items: &[&Work]) -> f64 {
+fn share(glories: &[&Glory]) -> f64 {
     // Declined work doesn't count either way: it's neither progress nor something still owed.
-    let items: Vec<&&Work> = items.iter().filter(|w| w.declined.is_none()).collect();
-    let done: f64 = items.iter().map(|w| if w.done.is_some() { 1.0 } else {
+    let glories: Vec<&&Glory> = glories.iter().filter(|w| w.declined.is_none()).collect();
+    let done: f64 = glories.iter().map(|w| if w.done.is_some() { 1.0 } else {
         0.9 * w.steps.iter().filter(|s| s.1).count() as f64 / w.steps.len().max(1) as f64
     }).sum();
-    done / items.len().max(1) as f64
+    done / glories.len().max(1) as f64
 }
-/// The word a card uses for a status on screen. Cards tell `parked` from `stalled`; the screen doesn't.
+/// The word a mission uses for a status on screen. Missions tell `parked` from `stalled`; the screen doesn't.
 fn word(status: &str) -> &str {
     match status { "waiting" => "blocked", "resting" => "parked", "someday" => "idea", other => other }
 }
@@ -200,46 +200,114 @@ fn swap(a: &Path, b: &Path) -> std::io::Result<()> {
 #[cfg(not(target_os = "macos"))]
 fn swap(a: &Path, b: &Path) -> std::io::Result<()> { fs::rename(a, b) }
 
+/// Before 0.3.0 missions were projects or cards, and glories were items. Give what's stored the new names, all of it
+/// or nothing, after a copy of the database and the files to `backups/before-0.3.0`.
+fn rename(dir: &Path, missions: &Path) -> Res<()> {
+    let (old, file) = (dir.join("cards"), dir.join("glories.db"));
+    let version = |db: &Connection| db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+    let moved = || -> Res<bool> {
+        if !old.is_dir() { return Ok(false) }
+        // Only an empty folder may be in the way.
+        if missions.exists() { fs::remove_dir(missions).map_err(|_| format!("there are files in both {} and {}; put them together in the second", old.display(), missions.display()))? }
+        fs::rename(&old, missions).map(|_| true).map_err(disk)
+    };
+    if !file.exists() { return moved().map(|_| ()) }
+    let db = Connection::open(&file).map_err(say)?;
+    db.busy_timeout(Duration::from_secs(5)).map_err(say)?;
+    if version(&db).map_err(say)? != 1 { return Ok(()) }
+    // Nobody else can write from here on, so the copy and what gets renamed are the same.
+    db.execute_batch("BEGIN IMMEDIATE").map_err(say)?;
+    let work = || -> Res<bool> {
+        // Another glories may have been first.
+        if version(&db).map_err(say)? != 1 { return Ok(false) }
+        copy(dir, &file, if old.is_dir() { &old } else { missions })?;
+        let count = |tables: [&str; 6]| tables.iter().map(|t| db.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0))).collect::<rusqlite::Result<Vec<_>>>().map_err(say);
+        // The first versions had no sessions yet.
+        db.execute_batch("CREATE TABLE IF NOT EXISTS sessions (project INTEGER NOT NULL, n INTEGER NOT NULL, agent TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL,
+            PRIMARY KEY (project, n, agent, id))").map_err(say)?;
+        let before = count(["projects", "items", "steps", "history", "hidden", "sessions"])?;
+        db.execute_batch("
+            ALTER TABLE projects RENAME TO missions;
+            ALTER TABLE missions RENAME COLUMN last_item TO last_glory;
+            ALTER TABLE items RENAME TO glories;
+            ALTER TABLE glories RENAME COLUMN project TO mission;
+            ALTER TABLE steps RENAME COLUMN item TO glory;
+            ALTER TABLE history RENAME COLUMN project TO mission;
+            ALTER TABLE hidden RENAME COLUMN project TO mission;
+            ALTER TABLE sessions RENAME COLUMN project TO mission;
+            DROP INDEX IF EXISTS history_project;
+            CREATE INDEX history_mission ON history (mission, n);
+            UPDATE history SET who = 'file' WHERE who = 'card';
+            UPDATE missions SET dirty = 1;
+            PRAGMA user_version = 2;").map_err(say)?;
+        let sound: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0)).map_err(say)?;
+        let loose: i64 = db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).map_err(say)?;
+        if before != count(["missions", "glories", "steps", "history", "hidden", "sessions"])? || sound != "ok" || loose > 0 { return Err("the new names didn't fit the database".into()) }
+        moved()
+    };
+    let done = work().and_then(|m| db.execute_batch("COMMIT").map(|_| ()).map_err(|e| { if m { let _ = fs::rename(missions, &old); } say(e) }));
+    if done.is_err() { let _ = db.execute_batch("ROLLBACK"); }
+    done.map_err(|e| format!("couldn't move to the new names, so nothing was changed: {e}"))
+}
+/// The database and the mission files as they are now, in `backups/before-0.3.0`.
+fn copy(dir: &Path, file: &Path, files: &Path) -> Res<()> {
+    let to = dir.join("backups/before-0.3.0");
+    let half = dir.join("backups/.before-0.3.0");
+    for d in [&to, &half] { if d.exists() { fs::remove_dir_all(d).map_err(disk)? } }
+    fs::create_dir_all(half.join("cards")).map_err(disk)?;
+    // A second connection: copying isn't possible inside the change that waits for it.
+    let db = Connection::open(file).map_err(say)?;
+    db.execute("VACUUM INTO ?", [half.join("glories.db").to_string_lossy()]).map_err(say)?;
+    if files.is_dir() {
+        for f in fs::read_dir(files).map_err(disk)? {
+            let f = f.map_err(disk)?;
+            if f.path().is_file() { fs::copy(f.path(), half.join("cards").join(f.file_name())).map_err(disk)?; }
+        }
+    }
+    fs::rename(&half, &to).map_err(disk)
+}
+
 impl Store {
-    /// `dir` holds `glories.db`; the cards are in `cards`.
-    pub fn open(dir: &Path, cards: &Path, who: &str) -> Res<Store> {
-        if !cards.is_dir() { return Err(format!("there are no cards at {}", cards.display())) }
+    /// `dir` holds `glories.db`; the missions are in `missions`.
+    pub fn open(dir: &Path, missions: &Path, who: &str) -> Res<Store> {
+        rename(dir, missions)?;
+        if !missions.is_dir() { return Err(format!("there are no mission files at {}", missions.display())) }
         fs::create_dir_all(dir).map_err(disk)?;
         trouble::keep_in(dir);
         let db = Connection::open(dir.join("glories.db")).map_err(say)?;
         db.busy_timeout(Duration::from_secs(5)).map_err(say)?;
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;").map_err(say)?;
         let store = Store {
-            db, cards: cards.into(), who: who.into(), seen: Cell::new((0, day_of(Local::now()))), more: Cell::new(false),
+            db, missions: missions.into(), who: who.into(), seen: Cell::new((0, day_of(Local::now()))), more: Cell::new(false),
             trouble: RefCell::default(), unsaid: RefCell::default(), notes: RefCell::default(),
         };
         store.whole(|| {
             match store.one::<i64>("PRAGMA user_version", [])? {
                 0 => store.db.execute_batch(SCHEMA).map_err(say),
-                1 => Ok(()),
+                2 => Ok(()),
                 n => Err(format!("this database is from a newer glories (version {n})")),
             }?;
             // The local model's answer for each of the last days.
             store.db.execute_batch("CREATE TABLE IF NOT EXISTS words (day TEXT PRIMARY KEY, text TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS sessions (project INTEGER NOT NULL, n INTEGER NOT NULL, agent TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL,
-                    PRIMARY KEY (project, n, agent, id))").map_err(say)?;
-            // The day a project was added. For one from before this was kept, the first day in its history.
-            if store.one::<i64>("SELECT count(*) FROM pragma_table_info('projects') WHERE name = 'created'", [])? == 0 {
-                store.db.execute_batch("ALTER TABLE projects ADD COLUMN created TEXT").map_err(say)?;
-                let mut q = store.db.prepare("SELECT p.id, min(h.at) FROM projects p LEFT JOIN history h ON h.project = p.id GROUP BY p.id").map_err(say)?;
+                CREATE TABLE IF NOT EXISTS sessions (mission INTEGER NOT NULL, n INTEGER NOT NULL, agent TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL,
+                    PRIMARY KEY (mission, n, agent, id))").map_err(say)?;
+            // The day a mission was added. For one from before this was kept, the first day in its history.
+            if store.one::<i64>("SELECT count(*) FROM pragma_table_info('missions') WHERE name = 'created'", [])? == 0 {
+                store.db.execute_batch("ALTER TABLE missions ADD COLUMN created TEXT").map_err(say)?;
+                let mut q = store.db.prepare("SELECT p.id, min(h.at) FROM missions p LEFT JOIN history h ON h.mission = p.id GROUP BY p.id").map_err(say)?;
                 let first: Vec<(i64, Option<i64>)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).and_then(Iterator::collect).map_err(say)?;
                 for (id, at) in first {
                     let day = day_of(at.and_then(|a| Local.timestamp_opt(a, 0).single()).unwrap_or_else(Local::now));
-                    store.run("UPDATE projects SET created = ? WHERE id = ?", params![day.to_string(), id])?;
+                    store.run("UPDATE missions SET created = ? WHERE id = ?", params![day.to_string(), id])?;
                 }
             }
-            // How big an item was when it was finished, and whose: changing the item later doesn't change what was done.
+            // How big a glory was when it was finished, and whose: changing the glory later doesn't change what was done.
             if store.one::<i64>("SELECT count(*) FROM pragma_table_info('history') WHERE name = 'mins'", [])? == 0 {
                 store.db.execute_batch("ALTER TABLE history ADD COLUMN mins INTEGER; ALTER TABLE history ADD COLUMN agent INTEGER;").map_err(say)?;
             }
-            // Whether an item was declined instead of finished, and when.
-            if store.one::<i64>("SELECT count(*) FROM pragma_table_info('items') WHERE name = 'declined_at'", [])? == 0 {
-                store.db.execute_batch("ALTER TABLE items ADD COLUMN declined_at INTEGER;").map_err(say)?;
+            // Whether a glory was declined instead of finished, and when.
+            if store.one::<i64>("SELECT count(*) FROM pragma_table_info('glories') WHERE name = 'declined_at'", [])? == 0 {
+                store.db.execute_batch("ALTER TABLE glories ADD COLUMN declined_at INTEGER;").map_err(say)?;
             }
             store.weigh()
         })?;
@@ -251,13 +319,13 @@ impl Store {
 
     /// Note the size and the owner of whatever was finished, on its line in the history.
     fn weigh(&self) -> Res<()> {
-        self.run("UPDATE history SET (mins, agent) = (SELECT coalesce(i.mins, 0), i.agent FROM items i WHERE i.project = history.project AND i.n = history.n)
+        self.run("UPDATE history SET (mins, agent) = (SELECT coalesce(i.mins, 0), i.agent FROM glories i WHERE i.mission = history.mission AND i.n = history.n)
             WHERE what = 'finished' AND agent IS NULL", []).map(|_| ())
     }
 
     /// A copy of the database from the start of each day it's opened, for two weeks.
     fn back_up(&self, dir: &Path) -> Res<()> {
-        if self.one::<i64>("SELECT count(*) FROM projects", [])? == 0 { return Ok(()) }
+        if self.one::<i64>("SELECT count(*) FROM missions", [])? == 0 { return Ok(()) }
         let dir = dir.join("backups");
         let to = dir.join(format!("glories-{}.db", day_of(Local::now())));
         if to.exists() { return Ok(()) }
@@ -284,42 +352,42 @@ impl Store {
     fn run(&self, sql: &str, p: impl rusqlite::Params) -> Res<usize> { self.db.execute(sql, p).map_err(say) }
     fn version(&self) -> Res<i64> { self.one("PRAGMA data_version", []) }
 
-    fn log(&self, who: &str, project: i64, n: Option<u32>, what: &str, before: Option<&str>, after: Option<&str>) -> Res<()> {
-        self.run("INSERT INTO history (at, who, project, n, what, before, after) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            params![Local::now().timestamp(), who, project, n, what, before, after]).map(|_| ())
+    fn log(&self, who: &str, mission: i64, n: Option<u32>, what: &str, before: Option<&str>, after: Option<&str>) -> Res<()> {
+        self.run("INSERT INTO history (at, who, mission, n, what, before, after) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            params![Local::now().timestamp(), who, mission, n, what, before, after]).map(|_| ())
     }
 
-    fn row(&self, key: &str) -> Res<Option<Row>> {
-        self.db.query_row("SELECT id, key, name, status, now, about, types, worked, last_item, changed_at, file, base FROM projects WHERE key = ?", [key], |r| Ok(Row {
+    fn row(&self, key: &str) -> Res<Option<MissionRow>> {
+        self.db.query_row("SELECT id, key, name, status, now, about, types, worked, last_glory, changed_at, file, base FROM missions WHERE key = ?", [key], |r| Ok(MissionRow {
             id: r.get(0)?, key: r.get(1)?, name: r.get(2)?, status: r.get(3)?, now: r.get(4)?, about: r.get(5)?, types: r.get(6)?,
-            worked: r.get(7)?, last_item: r.get(8)?, changed: r.get(9)?, file: r.get(10)?, base: r.get(11)?,
+            worked: r.get(7)?, last_glory: r.get(8)?, changed: r.get(9)?, file: r.get(10)?, base: r.get(11)?,
         })).optional().map_err(say)
     }
-    fn project(&self, key: &str) -> Res<Row> { self.row(key)?.ok_or_else(|| format!("there's no mission called {key}. Make one with glories new mission \"{key}\".")) }
+    fn mission(&self, key: &str) -> Res<MissionRow> { self.row(key)?.ok_or_else(|| format!("there's no mission called {key}. Make one with glories new mission \"{key}\".")) }
 
-    /// Every item a project ever had, in card order.
-    fn kept(&self, project: i64) -> Res<Vec<Kept>> {
-        let mut q = self.db.prepare_cached("SELECT id, n, text, detail, mins, agent, due, done_at, gone, changed_at, declined_at FROM items WHERE project = ? ORDER BY rank, n").map_err(say)?;
-        let mut out = q.query_map([project], |r| {
+    /// Every glory a mission ever had, in mission order.
+    fn kept(&self, mission: i64) -> Res<Vec<KeptGlory>> {
+        let mut q = self.db.prepare_cached("SELECT id, n, text, detail, mins, agent, due, done_at, gone, changed_at, declined_at FROM glories WHERE mission = ? ORDER BY rank, n").map_err(say)?;
+        let mut out = q.query_map([mission], |r| {
             let at: Option<i64> = r.get(7)?;
             let dat: Option<i64> = r.get(10)?;
-            Ok(Kept {
+            Ok(KeptGlory {
                 id: r.get(0)?, at, declined_at: dat, gone: r.get::<_, Option<String>>(8)?.is_some(), changed: r.get(9)?,
-                work: Work {
+                glory: Glory {
                     n: r.get(1)?, text: r.get(2)?, detail: r.get::<_, String>(3)?.lines().map(String::from).collect(), mins: r.get(4)?,
                     agent: r.get(5)?, due: r.get::<_, Option<String>>(6)?.and_then(|d| d.parse().ok()), done: at.map(date), declined: dat.map(date), steps: vec![],
                 },
             })
         }).and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>).map_err(say)?;
-        let mut q = self.db.prepare_cached("SELECT text, done_at IS NOT NULL FROM steps WHERE item = ? ORDER BY rank, id").map_err(say)?;
+        let mut q = self.db.prepare_cached("SELECT text, done_at IS NOT NULL FROM steps WHERE glory = ? ORDER BY rank, id").map_err(say)?;
         for k in &mut out {
-            k.work.steps = q.query_map([k.id], |r| Ok((r.get(0)?, r.get(1)?))).and_then(Iterator::collect).map_err(say)?;
+            k.glory.steps = q.query_map([k.id], |r| Ok((r.get(0)?, r.get(1)?))).and_then(Iterator::collect).map_err(say)?;
         }
         Ok(out)
     }
 
-    /// Write one item, keeping the times of what was already done. Says whether anything was different.
-    fn put(&self, who: &str, project: i64, was: Option<&Kept>, w: &Work, at: i64, rank: usize) -> Res<bool> {
+    /// Write one glory, keeping the times of what was already done. Says whether anything was different.
+    fn put(&self, who: &str, mission: i64, was: Option<&KeptGlory>, w: &Glory, at: i64, rank: usize) -> Res<bool> {
         let keep = |d: Option<NaiveDate>, t: Option<i64>| match (d, t) {
             (None, _) => None,
             (Some(d), Some(t)) if date(t) == d => Some(t),
@@ -329,39 +397,39 @@ impl Store {
         };
         let done_at = keep(w.done, was.and_then(|k| k.at));
         let declined_at = keep(w.declined, was.and_then(|k| k.declined_at));
-        let same = was.is_some_and(|k| !k.gone && k.work == *w);
+        let same = was.is_some_and(|k| !k.gone && k.glory == *w);
         let detail = w.detail.join("\n");
-        self.run("INSERT INTO items (project, n, text, detail, mins, agent, due, done_at, rank, changed_at, declined_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?12)
-            ON CONFLICT (project, n) DO UPDATE SET text = ?3, detail = ?4, mins = ?5, agent = ?6, due = ?7, done_at = ?8, rank = ?9, gone = NULL, declined_at = ?12,
+        self.run("INSERT INTO glories (mission, n, text, detail, mins, agent, due, done_at, rank, changed_at, declined_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?12)
+            ON CONFLICT (mission, n) DO UPDATE SET text = ?3, detail = ?4, mins = ?5, agent = ?6, due = ?7, done_at = ?8, rank = ?9, gone = NULL, declined_at = ?12,
             changed_at = CASE WHEN ?11 THEN changed_at ELSE ?10 END",
-            params![project, w.n, w.text, detail, w.mins, w.agent, w.due.map(|d| d.to_string()), done_at, rank as i64, at * 1000, same, declined_at])?;
+            params![mission, w.n, w.text, detail, w.mins, w.agent, w.due.map(|d| d.to_string()), done_at, rank as i64, at * 1000, same, declined_at])?;
         if same { return Ok(false) }
-        let id: i64 = self.one("SELECT id FROM items WHERE project = ? AND n = ?", params![project, w.n])?;
-        if was.is_none_or(|k| k.work.steps != w.steps) {
-            let mut q = self.db.prepare("SELECT text, done_at FROM steps WHERE item = ?").map_err(say)?;
+        let id: i64 = self.one("SELECT id FROM glories WHERE mission = ? AND n = ?", params![mission, w.n])?;
+        if was.is_none_or(|k| k.glory.steps != w.steps) {
+            let mut q = self.db.prepare("SELECT text, done_at FROM steps WHERE glory = ?").map_err(say)?;
             let times: Vec<(String, Option<i64>)> = q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?))).and_then(Iterator::collect).map_err(say)?;
-            self.run("DELETE FROM steps WHERE item = ?", [id])?;
+            self.run("DELETE FROM steps WHERE glory = ?", [id])?;
             for (rank, (text, done)) in w.steps.iter().enumerate() {
                 let t = times.iter().find(|t| t.0 == *text).and_then(|t| t.1);
-                self.run("INSERT INTO steps (item, text, done_at, rank) VALUES (?, ?, ?, ?)", params![id, text, done.then(|| t.unwrap_or(at)), rank as i64])?;
+                self.run("INSERT INTO steps (glory, text, done_at, rank) VALUES (?, ?, ?, ?)", params![id, text, done.then(|| t.unwrap_or(at)), rank as i64])?;
             }
         }
         match was {
-            None => self.log(who, project, Some(w.n), "added", None, Some(&w.text))?,
+            None => self.log(who, mission, Some(w.n), "added", None, Some(&w.text))?,
             Some(k) => {
-                let o = &k.work;
-                if k.gone { self.log(who, project, Some(w.n), "came back", None, Some(&w.text))? }
-                if o.text != w.text { self.log(who, project, Some(w.n), "reworded", Some(&o.text), Some(&w.text))? }
+                let o = &k.glory;
+                if k.gone { self.log(who, mission, Some(w.n), "came back", None, Some(&w.text))? }
+                if o.text != w.text { self.log(who, mission, Some(w.n), "reworded", Some(&o.text), Some(&w.text))? }
                 match (o.done, w.done) {
-                    (None, Some(_)) => { self.log(who, project, Some(w.n), "finished", None, Some(&w.text))?; self.weigh()? }
-                    // Declining a finished item already logged "declined"; don't also say "reopened".
-                    (Some(_), None) if w.declined.is_none() => self.log(who, project, Some(w.n), "reopened", None, Some(&w.text))?,
+                    (None, Some(_)) => { self.log(who, mission, Some(w.n), "finished", None, Some(&w.text))?; self.weigh()? }
+                    // Declining a finished glory already logged "declined"; don't also say "reopened".
+                    (Some(_), None) if w.declined.is_none() => self.log(who, mission, Some(w.n), "reopened", None, Some(&w.text))?,
                     _ => {}
                 }
                 match (o.declined, w.declined) {
-                    (None, Some(_)) => self.log(who, project, Some(w.n), "declined", None, Some(&w.text))?,
-                    // Finishing a declined item already logged "finished"; don't also say "reopened".
-                    (Some(_), None) if w.done.is_none() => self.log(who, project, Some(w.n), "reopened", None, Some(&w.text))?,
+                    (None, Some(_)) => self.log(who, mission, Some(w.n), "declined", None, Some(&w.text))?,
+                    // Finishing a declined glory already logged "finished"; don't also say "reopened".
+                    (Some(_), None) if w.done.is_none() => self.log(who, mission, Some(w.n), "reopened", None, Some(&w.text))?,
                     _ => {}
                 }
                 let has = |l: &[(String, bool)], t: &str| l.iter().find(|s| s.0 == t).map(|s| s.1);
@@ -369,26 +437,26 @@ impl Store {
                     let what = match (has(&o.steps, t), done) {
                         (None, _) => "step added", (Some(false), true) => "step finished", (Some(true), false) => "step reopened", _ => continue,
                     };
-                    self.log(who, project, Some(w.n), what, None, Some(t))?;
+                    self.log(who, mission, Some(w.n), what, None, Some(t))?;
                 }
-                for (t, _) in &o.steps { if has(&w.steps, t).is_none() { self.log(who, project, Some(w.n), "step removed", Some(t), None)? } }
-                let facts = |w: &Work| Work { n: 1, due: w.due, mins: w.mins, agent: w.agent, ..Work::default() }.lines("")[0].split_once("-1 ").map_or(String::new(), |l| l.1.trim().to_string());
-                if facts(o) != facts(w) { self.log(who, project, Some(w.n), "changed", Some(&facts(o)), Some(&facts(w)))? }
-                if o.detail != w.detail { self.log(who, project, Some(w.n), "detail", Some(&o.detail.join(" ")), Some(&w.detail.join(" ")))? }
+                for (t, _) in &o.steps { if has(&w.steps, t).is_none() { self.log(who, mission, Some(w.n), "step removed", Some(t), None)? } }
+                let facts = |w: &Glory| Glory { n: 1, due: w.due, mins: w.mins, agent: w.agent, ..Glory::default() }.lines("")[0].split_once("-1 ").map_or(String::new(), |l| l.1.trim().to_string());
+                if facts(o) != facts(w) { self.log(who, mission, Some(w.n), "changed", Some(&facts(o)), Some(&facts(w)))? }
+                if o.detail != w.detail { self.log(who, mission, Some(w.n), "detail", Some(&o.detail.join(" ")), Some(&w.detail.join(" ")))? }
             }
         }
         Ok(true)
     }
 
     /// Keep the furthest a top line got today. Only taking something back lets it shorten.
-    fn hold(&self, project: i64, back: bool) -> Res<()> {
-        let kept = self.kept(project)?;
-        let now = share(&kept.iter().filter(|k| !k.gone).map(|k| &k.work).collect::<Vec<_>>());
+    fn hold(&self, mission: i64, back: bool) -> Res<()> {
+        let kept = self.kept(mission)?;
+        let now = share(&kept.iter().filter(|k| !k.gone).map(|k| &k.glory).collect::<Vec<_>>());
         let today = day_of(Local::now()).to_string();
-        self.run("UPDATE projects SET held = CASE WHEN held_day = ?2 AND NOT ?4 THEN max(held, ?3) ELSE ?3 END, held_day = ?2 WHERE id = ?1", params![project, today, now, back]).map(|_| ())
+        self.run("UPDATE missions SET held = CASE WHEN held_day = ?2 AND NOT ?4 THEN max(held, ?3) ELSE ?3 END, held_day = ?2 WHERE id = ?1", params![mission, today, now, back]).map(|_| ())
     }
 
-    /// A new mission from nothing. Its card is written as a new file and read in like any other card, so the
+    /// A new mission from nothing. It's written as a new file and read in like any other mission, so the
     /// database row comes from the same place. Nothing is overwritten: a key or a file name already in use is refused.
     pub fn new_mission(&self, name: &str, key: &str, types: &[String], status: &str, repo: Option<&str>, about: Option<&str>) -> Res<()> {
         let name = one_line(name);
@@ -398,13 +466,13 @@ impl Store {
         if types.iter().any(|t| t.is_empty() || t.contains([',', '[', ']'])) { return Err("types are single words, like dev or music".into()) }
         if self.row(key)?.is_some() { return Err(format!("there's already a mission called {key} (open, closed or missing); nothing was changed")) }
         let file = format!("{key}.md");
-        let path = self.cards.join(&file);
+        let path = self.missions.join(&file);
         // Creating the file is the claim: of two at once, only one gets it.
         let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => format!("there's already a card called {file}; nothing was changed"),
+            std::io::ErrorKind::AlreadyExists => format!("there's already a mission called {file}; nothing was changed"),
             _ => disk(e),
         })?;
-        if let Err(e) = f.write_all(card_text(&name, key, types, status, repo, about).as_bytes()) {
+        if let Err(e) = f.write_all(mission_text(&name, key, types, status, repo, about).as_bytes()) {
             drop(f);
             let _ = fs::remove_file(&path);
             return Err(disk(e));
@@ -417,47 +485,47 @@ impl Store {
         let day = NaiveDate::parse_from_str(day, "%Y-%m-%d").map_err(|_| format!("“{day}” isn't a date like 2026-09-14"))?;
         if day > day_of(Local::now()) { return Err(format!("{day} is still to come")) }
         self.whole(|| {
-            let id = self.project(key)?.id;
-            let old = self.one::<Option<String>>("SELECT created FROM projects WHERE id = ?", [id])?;
-            self.run("UPDATE projects SET created = ? WHERE id = ?", params![day.to_string(), id])?;
+            let id = self.mission(key)?.id;
+            let old = self.one::<Option<String>>("SELECT created FROM missions WHERE id = ?", [id])?;
+            self.run("UPDATE missions SET created = ? WHERE id = ?", params![day.to_string(), id])?;
             Ok(format!("{key} is from {day}{}", old.map_or(String::new(), |o| format!(", it was {o}"))))
         })
     }
 
-    // ── Cards ──────────────────────────────────────────────────────────────
+    // ── Missions ──────────────────────────────────────────────────────────────
 
-    /// Bring every card and the database in step. Says whether anything here changed.
+    /// Bring every mission and the database in step. Says whether anything here changed.
     pub fn sync(&self) -> Res<bool> {
-        let mut files: Vec<String> = fs::read_dir(&self.cards).map_err(disk)?.filter_map(|f| f.ok()?.file_name().into_string().ok())
+        let mut files: Vec<String> = fs::read_dir(&self.missions).map_err(disk)?.filter_map(|f| f.ok()?.file_name().into_string().ok())
             .filter(|f| f.ends_with(".md") && f != "README.md" && !f.starts_with('.')).collect();
         files.sort();
         let mut changed = false;
         let mut trouble = vec![];
         for f in &files {
-            match self.sync_card(f) {
+            match self.sync_mission(f) {
                 Ok((c, t)) => { changed |= c; trouble.extend(t.map(|t| (f.clone(), t))) }
                 Err(e) => trouble.push((f.clone(), e)),
             }
         }
-        // A card that isn't there takes its project off the screen, but nothing is thrown away.
-        let mut q = self.db.prepare_cached("SELECT id, file, missing FROM projects").map_err(say)?;
+        // A mission whose file isn't there leaves the screen, but nothing is thrown away.
+        let mut q = self.db.prepare_cached("SELECT id, file, missing FROM missions").map_err(say)?;
         let rows: Vec<(i64, String, bool)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).and_then(Iterator::collect).map_err(say)?;
         for (id, file, was) in rows {
             let missing = !files.contains(&file);
-            if missing != was { self.run("UPDATE projects SET missing = ? WHERE id = ?", params![missing, id])?; changed = true }
+            if missing != was { self.run("UPDATE missions SET missing = ? WHERE id = ?", params![missing, id])?; changed = true }
         }
         let old = self.trouble.replace(trouble.clone());
-        for t in trouble { if !old.contains(&t) { let t = format!("{}: {}", t.0, t.1); trouble::note("card", &t); self.unsaid.borrow_mut().push(t) } }
+        for t in trouble { if !old.contains(&t) { let t = format!("{}: {}", t.0, t.1); trouble::note("mission", &t); self.unsaid.borrow_mut().push(t) } }
         Ok(changed)
     }
 
-    fn sync_card(&self, file: &str) -> Res<(bool, Option<String>)> {
-        let path = self.cards.join(file);
+    fn sync_mission(&self, file: &str) -> Res<(bool, Option<String>)> {
+        let path = self.missions.join(file);
         for _ in 0..5 {
             let Some((mark, at)) = stamp(&path) else { return Ok((false, None)) };
-            let known: Option<(Option<String>, bool)> = self.db.query_row("SELECT stamp, dirty FROM projects WHERE file = ?", [file],
+            let known: Option<(Option<String>, bool)> = self.db.query_row("SELECT stamp, dirty FROM missions WHERE file = ?", [file],
                 |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(say)?;
-            // Trouble is worked out again each time, so it goes away as soon as the card is fixed.
+            // Trouble is worked out again each time, so it goes away as soon as the mission is fixed.
             let had = self.trouble.borrow().iter().any(|t| t.0 == file);
             let ours = known.as_ref().is_some_and(|k| k.0.as_deref() == Some(&mark));
             if ours && known.is_some_and(|k| !k.1) && !had { return Ok((false, None)) }
@@ -468,14 +536,14 @@ impl Store {
             if stamp(&path).is_none_or(|s| s.0 != mark) { continue }
             let mut retry = false;
             let out = self.whole(|| {
-                let (new, changed, trouble) = self.merge_card(file, &text, at)?;
+                let (new, changed, trouble) = self.merge_mission(file, &text, at)?;
                 if new != text && !replace(&path, &text, &new).map_err(|e| format!("couldn't save it: {e}"))? {
                     retry = true;
                     return Err(String::new());
                 }
                 let now = stamp(&path).map(|s| s.0);
                 // The file goes first. If we stop between the two, the next look finds the same change in it.
-                self.run("UPDATE projects SET stamp = ? WHERE file = ?", params![now, file])?;
+                self.run("UPDATE missions SET stamp = ? WHERE file = ?", params![now, file])?;
                 Ok((changed, trouble))
             });
             if !retry { return out }
@@ -483,74 +551,74 @@ impl Store {
         Err("someone keeps writing to it; I'll try again".into())
     }
 
-    /// Merge a card's text into the database. Returns the text the card should have.
-    fn merge_card(&self, file: &str, text: &str, at: SystemTime) -> Res<(String, bool, Option<String>)> {
+    /// Merge a mission's text into the database. Returns the text the mission should have.
+    fn merge_mission(&self, file: &str, text: &str, at: SystemTime) -> Res<(String, bool, Option<String>)> {
         let slug = file.trim_end_matches(".md");
         let mtime = ms(at);
-        let mut card = Card::parse(text, slug, date(mtime / 1000))?;
-        let key = card.head.key.clone();
+        let mut mission = Mission::parse(text, slug, date(mtime / 1000))?;
+        let key = mission.head.key.clone();
         let old = self.row(&key)?;
-        if let Some(r) = &old && r.file != file && self.cards.join(&r.file).exists() {
+        if let Some(r) = &old && r.file != file && self.missions.join(&r.file).exists() {
             return Err(format!("{} already uses the name {key}", r.file));
         }
         let fresh = old.is_none();
         let row = match old {
             Some(r) => r,
             None => {
-                let h = &card.head;
-                self.run("INSERT INTO projects (key, name, types, status, now, about, file, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                let h = &mission.head;
+                self.run("INSERT INTO missions (key, name, types, status, now, about, file, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     params![key, h.name, h.types.join(","), h.status, h.now, h.about, file, day_of(Local::now()).to_string()])?;
-                self.project(&key)?
+                self.mission(&key)?
             }
         };
-        let base = row.base.as_deref().and_then(|b| Card::parse(b, slug, date(mtime / 1000)).ok());
-        if !card.has_work && base.as_ref().is_some_and(|b| b.has_work) { return Err("its Work section is gone, so I left everything as it was".into()) }
+        let base = row.base.as_deref().and_then(|b| Mission::parse(b, slug, date(mtime / 1000)).ok());
+        if !mission.has_work && base.as_ref().is_some_and(|b| b.has_work) { return Err("its Work section is gone, so I left everything as it was".into()) }
         let mut changed = fresh;
 
-        // Items finished a while ago leave the card. The database keeps them.
-        self.run("UPDATE items SET gone = 'old' WHERE project = ? AND gone IS NULL AND (done_at < ?2 OR declined_at < ?2)",
+        // Glories finished a while ago leave the mission. The database keeps them.
+        self.run("UPDATE glories SET gone = 'old' WHERE mission = ? AND gone IS NULL AND (done_at < ?2 OR declined_at < ?2)",
             params![row.id, Local::now().timestamp() - KEEP_DAYS * 86400])?;
         let kept = self.kept(row.id)?;
-        let in_base = |n: u32| base.as_ref().and_then(|b| b.items().find(|w| w.n == n));
+        let in_base = |n: u32| base.as_ref().and_then(|b| b.glories().find(|w| w.n == n));
 
         // Number what has none, and what took a number that belongs to something else.
-        let mut last = card.head.last_item.max(row.last_item).max(kept.iter().map(|k| k.work.n).max().unwrap_or(0));
-        let numbers: Vec<(u32, String)> = card.items().map(|w| (w.n, w.text.clone())).collect();
+        let mut last = mission.head.last_glory.max(row.last_glory).max(kept.iter().map(|k| k.glory.n).max().unwrap_or(0));
+        let numbers: Vec<(u32, String)> = mission.glories().map(|w| (w.n, w.text.clone())).collect();
         let mut taken = BTreeSet::new();
-        for p in &mut card.parts {
-            let Part::Item(w, _, tidy) = p else { continue };
+        for p in &mut mission.parts {
+            let Part::Glory(w, _, tidy) = p else { continue };
             let known = in_base(w.n).map(|b| b.text.clone());
             let twin = numbers.iter().filter(|o| o.0 == w.n).count() > 1 && known.as_ref().is_some_and(|t| *t != w.text && numbers.contains(&(w.n, t.clone())));
-            let clash = known.is_none() && kept.iter().any(|k| !k.gone && k.work.n == w.n && k.work.text != w.text);
-            if w.n == 0 || taken.contains(&w.n) || twin || (clash && card.problems.is_empty()) { last += 1; w.n = last; *tidy = false }
+            let clash = known.is_none() && kept.iter().any(|k| !k.gone && k.glory.n == w.n && k.glory.text != w.text);
+            if w.n == 0 || taken.contains(&w.n) || twin || (clash && mission.problems.is_empty()) { last += 1; w.n = last; *tidy = false }
             taken.insert(w.n);
         }
 
-        // An item we can't find while there's a line we can't read is probably that line. Leave it be.
-        let numbered = |l: &str| kept.iter().map(|k| k.work.n).find(|n| l.contains(&format!("#{key}-{n} ")));
-        let vague = card.problems.iter().any(|l| numbered(l).is_none());
-        let frozen = |n: u32| !taken.contains(&n) && (vague || card.problems.iter().any(|l| numbered(l) == Some(n)));
+        // A glory we can't find while there's a line we can't read is probably that line. Leave it be.
+        let numbered = |l: &str| kept.iter().map(|k| k.glory.n).find(|n| l.contains(&format!("#{key}-{n} ")));
+        let vague = mission.problems.iter().any(|l| numbered(l).is_none());
+        let frozen = |n: u32| !taken.contains(&n) && (vague || mission.problems.iter().any(|l| numbered(l) == Some(n)));
 
-        let mut order: Vec<u32> = card.items().map(|w| w.n).collect();
-        order.extend(kept.iter().map(|k| k.work.n).filter(|n| !taken.contains(n)));
-        let mut items: Vec<Work> = vec![];
+        let mut order: Vec<u32> = mission.glories().map(|w| w.n).collect();
+        order.extend(kept.iter().map(|k| k.glory.n).filter(|n| !taken.contains(n)));
+        let mut glories: Vec<Glory> = vec![];
         let mut said = vec![];
         for n in order {
             if frozen(n) { continue }
-            let was = kept.iter().find(|k| k.work.n == n);
-            let live = was.filter(|k| !k.gone).map(|k| &k.work);
-            let in_file = card.items().find(|w| w.n == n);
+            let was = kept.iter().find(|k| k.glory.n == n);
+            let live = was.filter(|k| !k.gone).map(|k| &k.glory);
+            let in_file = mission.glories().find(|w| w.n == n);
             let mut lost: Vec<Lost> = vec![];
             match merge(in_base(n), in_file, live, was.is_none_or(|k| mtime > k.changed), &mut lost) {
                 Some(w) => {
-                    // The first time a card is read isn't news.
-                    let who = if fresh { "import" } else { "card" };
-                    changed |= self.put(who, row.id, was, &w, mtime / 1000, items.len())?;
-                    items.push(w);
+                    // The first time a mission is read isn't news.
+                    let who = if fresh { "import" } else { "file" };
+                    changed |= self.put(who, row.id, was, &w, mtime / 1000, glories.len())?;
+                    glories.push(w);
                 }
                 None => if let Some(k) = was && !k.gone {
-                    self.run("UPDATE items SET gone = 'removed', changed_at = ? WHERE id = ?", params![mtime, k.id])?;
-                    self.log("card", row.id, Some(n), "removed", Some(&k.work.text), None)?;
+                    self.run("UPDATE glories SET gone = 'removed', changed_at = ? WHERE id = ?", params![mtime, k.id])?;
+                    self.log("file", row.id, Some(n), "removed", Some(&k.glory.text), None)?;
                     changed = true;
                 },
             }
@@ -560,47 +628,47 @@ impl Store {
             }
         }
 
-        // The project itself.
-        let f = &card.head;
+        // The mission itself.
+        let f = &mission.head;
         let b = base.as_ref().map(|b| &b.head);
         let newer = mtime > row.changed;
         let mut lost = vec![];
-        let mut head = Head {
+        let mut head = MissionHead {
             status: pick("status", b.map(|b| &b.status), &f.status, &row.status, newer, &mut lost),
             now: pick("now", b.map(|b| &b.now), &f.now, &row.now, newer, &mut lost),
             about: pick("about", b.map(|b| &b.about), &f.about, &row.about, newer, &mut lost),
-            last_item: last, ..f.clone()
+            last_glory: last, ..f.clone()
         };
         for (what, text) in lost { self.log("both", row.id, None, &format!("{what} set aside"), Some(&text), None)? }
-        // A card with open work isn't done, whichever of the two came first. Declined work doesn't hold it back.
-        if head.status == "done" && let Some(w) = items.iter().find(|w| w.done.is_none() && w.declined.is_none()) {
+        // A mission with open work isn't done, whichever of the two came first. Declined work doesn't hold it back.
+        if head.status == "done" && let Some(w) = glories.iter().find(|w| w.done.is_none() && w.declined.is_none()) {
             head.status = b.map(|b| b.status.clone()).filter(|s| s != "done").unwrap_or("active".into());
             said.push(format!("{} stays open: “{}” isn't done", f.name, w.text));
         }
-        // `next` follows the top item, unless whoever wrote the card set it themselves.
-        let top = |i: &[Work]| i.iter().find(|w| w.done.is_none() && w.declined.is_none()).map(|w| w.text.clone());
+        // `next` follows the top glory, unless whoever wrote the mission set it themselves.
+        let top = |i: &[Glory]| i.iter().find(|w| w.done.is_none() && w.declined.is_none()).map(|w| w.text.clone());
         if let Some(b) = &base && !f.next.is_empty() && f.next == b.head.next {
-            let (was, now) = (top(&b.items().cloned().collect::<Vec<_>>()), top(&items));
+            let (was, now) = (top(&b.glories().cloned().collect::<Vec<_>>()), top(&glories));
             if let Some(now) = now && Some(&now) != was.as_ref() {
                 let from_next = head.now == head.next;
                 head.next = now;
                 if from_next { head.now = head.next.clone() }
             }
         }
-        let new = card.render(&head, &items);
+        let new = mission.render(&head, &glories);
         let types = head.types.join(",");
         let worked = head.worked.map(|d| d.to_string());
         let differs = head.status != row.status || head.now != row.now || head.about != row.about || head.name != row.name || types != row.types || worked != row.worked;
-        if head.status != row.status { self.log("card", row.id, None, "status", Some(&row.status), Some(&head.status))? }
-        if head.now != row.now { self.log("card", row.id, None, "now", Some(&row.now), Some(&head.now))? }
-        self.run("UPDATE projects SET name = ?, types = ?, status = ?, now = ?, about = ?, worked = ?, last_item = ?, base = ?, file = ?, dirty = 0, missing = 0,
+        if head.status != row.status { self.log("file", row.id, None, "status", Some(&row.status), Some(&head.status))? }
+        if head.now != row.now { self.log("file", row.id, None, "now", Some(&row.now), Some(&head.now))? }
+        self.run("UPDATE missions SET name = ?, types = ?, status = ?, now = ?, about = ?, worked = ?, last_glory = ?, base = ?, file = ?, dirty = 0, missing = 0,
             closed_at = CASE WHEN ?3 = 'done' THEN coalesce(closed_at, ?10) END WHERE id = ?11",
             params![head.name, types, head.status, head.now, head.about, worked, last, new, file, mtime / 1000, row.id])?;
         changed |= differs;
         if changed { self.hold(row.id, false)? }
-        let trouble = match card.problems.len() {
+        let trouble = match mission.problems.len() {
             0 => None,
-            n => Some(format!("I can't read {}: {}", if n == 1 { "a line".into() } else { format!("{n} lines") }, card.problems[0].trim())),
+            n => Some(format!("I can't read {}: {}", if n == 1 { "a line".into() } else { format!("{n} lines") }, mission.problems[0].trim())),
         };
         self.unsaid.borrow_mut().extend(said);
         Ok((new, changed, trouble))
@@ -608,86 +676,86 @@ impl Store {
 
     // ── Changes ────────────────────────────────────────────────────────────
 
-    /// Make one change, then bring its card up to date. Returns the number of an item that was added.
+    /// Make one change, then bring its mission up to date. Returns the number of a glory that was added.
     pub fn change(&self, c: &Change) -> Res<Option<u32>> {
         let out = self.whole(|| self.apply(c))?;
         if self.sync()? { self.more.set(true) }
         Ok(out)
     }
 
-    /// Remember which agent session works on what: an item like `radio-1`, or a whole project.
+    /// Remember which agent session works on what: a glory like `radio-1`, or a whole mission.
     pub fn link(&self, what: &str, agent: &str, id: &str, on: bool) -> Res<()> {
         let what = what.trim_start_matches('#');
         let (key, n) = match self.row(what)? { Some(_) => (what.to_string(), 0), None => reference(what)? };
-        let p = self.project(&key)?;
-        if n > 0 && !self.kept(p.id)?.iter().any(|k| k.work.n == n) { return Err(format!("there's no #{key}-{n}")) }
+        let p = self.mission(&key)?;
+        if n > 0 && !self.kept(p.id)?.iter().any(|k| k.glory.n == n) { return Err(format!("there's no #{key}-{n}")) }
         if on { self.run("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?)", params![p.id, n, agent, id, Local::now().timestamp()])?; }
-        else { self.run("DELETE FROM sessions WHERE project = ? AND n = ? AND agent = ? AND id = ?", params![p.id, n, agent, id])?; }
+        else { self.run("DELETE FROM sessions WHERE mission = ? AND n = ? AND agent = ? AND id = ?", params![p.id, n, agent, id])?; }
         Ok(())
     }
-    /// Every session glories remembers, with its project; the latest first.
+    /// Every session glories remembers, with its mission; the latest first.
     pub fn linked(&self) -> Res<Vec<(String, Known)>> {
-        let mut q = self.db.prepare_cached("SELECT p.key, s.n, s.agent, s.id FROM sessions s JOIN projects p ON p.id = s.project ORDER BY s.at DESC, s.rowid DESC").map_err(say)?;
+        let mut q = self.db.prepare_cached("SELECT p.key, s.n, s.agent, s.id FROM sessions s JOIN missions p ON p.id = s.mission ORDER BY s.at DESC, s.rowid DESC").map_err(say)?;
         q.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))).and_then(Iterator::collect).map_err(say)
     }
-    /// What a session is on, the latest first: which item, whether it's done, and what it says. For work that
-    /// isn't an item, it's the project's name and no text.
+    /// What a session is on, the latest first: which glory, whether it's done, and what it says. For glory that
+    /// isn't a glory, it's the mission's name and no text.
     pub fn on(&self, agent: &str, id: &str) -> Res<Vec<(String, bool, String)>> {
         let mut out = vec![];
         for (key, (n, a, i)) in self.linked()? {
             if a != agent || i != id { continue }
             if n == 0 { out.push((key, false, String::new())); continue }
-            let p = self.project(&key)?;
-            out.extend(self.kept(p.id)?.into_iter().find(|k| k.work.n == n).map(|k| (format!("{key}-{n}"), k.work.done.is_some(), k.work.text)));
+            let p = self.mission(&key)?;
+            out.extend(self.kept(p.id)?.into_iter().find(|k| k.glory.n == n).map(|k| (format!("{key}-{n}"), k.glory.done.is_some(), k.glory.text)));
         }
         Ok(out)
     }
-    /// What a session should be called: the last item it went to work on.
+    /// What a session should be called: the last glory it went to work on.
     pub fn title(&self, agent: &str, id: &str) -> Res<Option<String>> {
         let Some((key, (n, ..))) = self.linked()?.into_iter().find(|(_, (n, a, i))| *n > 0 && a == agent && i == id) else { return Ok(None) };
-        let p = self.project(&key)?;
-        Ok(self.kept(p.id)?.into_iter().find(|k| k.work.n == n).map(|k| name(&key, n, &k.work.text)))
+        let p = self.mission(&key)?;
+        Ok(self.kept(p.id)?.into_iter().find(|k| k.glory.n == n).map(|k| name(&key, n, &k.glory.text)))
     }
 
-    /// Change an item in place, whether or not someone took it off the card meanwhile.
-    fn item(&self, r: &str, f: impl FnOnce(&mut Work) -> Res<()>) -> Res<()> {
+    /// Change a glory in place, whether or not someone took it off the mission meanwhile.
+    fn glory(&self, r: &str, f: impl FnOnce(&mut Glory) -> Res<()>) -> Res<()> {
         let (key, n) = reference(r)?;
-        let p = self.project(&key)?;
+        let p = self.mission(&key)?;
         let kept = self.kept(p.id)?;
-        let (rank, was) = kept.iter().enumerate().find(|(_, k)| k.work.n == n).ok_or_else(|| format!("there's no #{key}-{n}"))?;
-        let mut w = was.work.clone();
+        let (rank, was) = kept.iter().enumerate().find(|(_, k)| k.glory.n == n).ok_or_else(|| format!("there's no #{key}-{n}"))?;
+        let mut w = was.glory.clone();
         f(&mut w)?;
-        let back = (was.work.done.is_some() && w.done.is_none()) || (was.work.declined.is_some() && w.declined.is_none())
-            || was.work.steps.iter().any(|s| s.1 && w.steps.contains(&(s.0.clone(), false)));
+        let back = (was.glory.done.is_some() && w.done.is_none()) || (was.glory.declined.is_some() && w.declined.is_none())
+            || was.glory.steps.iter().any(|s| s.1 && w.steps.contains(&(s.0.clone(), false)));
         if self.put(&self.who, p.id, Some(was), &w, Local::now().timestamp(), rank)? { self.touch(&p, w.done.is_none() && w.declined.is_none(), back)? }
         Ok(())
     }
-    /// A project changed. Open work on a closed card opens it again.
-    fn touch(&self, p: &Row, open: bool, back: bool) -> Res<()> {
-        self.run("UPDATE projects SET dirty = 1 WHERE id = ?", [p.id])?;
+    /// A mission changed. An open glory on a closed mission opens it again.
+    fn touch(&self, p: &MissionRow, open: bool, back: bool) -> Res<()> {
+        self.run("UPDATE missions SET dirty = 1 WHERE id = ?", [p.id])?;
         if open && p.status == "done" { self.set_status(p, "active")? }
         self.hold(p.id, back)
     }
-    fn set_status(&self, p: &Row, to: &str) -> Res<()> {
+    fn set_status(&self, p: &MissionRow, to: &str) -> Res<()> {
         // `resting` covers two words; don't turn one into the other.
         if p.status == to || (status(&p.status) == status(to) && status(to) != 0) { return Ok(()) }
         let now = Local::now();
         self.log(&self.who, p.id, None, "status", Some(&p.status), Some(to))?;
-        self.run("UPDATE projects SET status = ?1, changed_at = ?2, dirty = 1, closed_at = CASE WHEN ?1 = 'done' THEN ?3 END WHERE id = ?4",
+        self.run("UPDATE missions SET status = ?1, changed_at = ?2, dirty = 1, closed_at = CASE WHEN ?1 = 'done' THEN ?3 END WHERE id = ?4",
             params![to, now.timestamp_millis(), now.timestamp(), p.id]).map(|_| ())
     }
     fn set_text(&self, key: &str, what: &'static str, to: &str) -> Res<()> {
-        let p = self.project(key)?;
+        let p = self.mission(key)?;
         let (was, to) = (if what == "now" { &p.now } else { &p.about }, one_line(to));
         if *was == to { return Ok(()) }
         self.log(&self.who, p.id, None, what, Some(was), Some(&to))?;
-        self.run(&format!("UPDATE projects SET {what} = ?, changed_at = ?, dirty = 1 WHERE id = ?"), params![to, Local::now().timestamp_millis(), p.id]).map(|_| ())
+        self.run(&format!("UPDATE missions SET {what} = ?, changed_at = ?, dirty = 1 WHERE id = ?"), params![to, Local::now().timestamp_millis(), p.id]).map(|_| ())
     }
 
     fn apply(&self, c: &Change) -> Res<Option<u32>> {
         let today = Local::now().date_naive();
         match c {
-            Change::Closed(r, seen) => self.item(r, |w| {
+            Change::Closed(r, seen) => self.glory(r, |w| {
                 // Finishing covers the steps you could see, not one that arrived a moment ago.
                 if let (Some(seen), None) = (seen, w.done) && let Some(s) = w.steps.iter().find(|s| !s.1 && !seen.contains(&s.0)) {
                     return Err(format!("#{r} just got a new step: “{}”.", s.0));
@@ -697,24 +765,24 @@ impl Store {
                 w.steps.iter_mut().for_each(|s| s.1 = true);
                 Ok(())
             })?,
-            Change::Reopened(r, open) => self.item(r, |w| {
+            Change::Reopened(r, open) => self.glory(r, |w| {
                 w.done = None;
                 w.declined = None;
                 w.steps.iter_mut().filter(|s| open.contains(&s.0)).for_each(|s| s.1 = false);
                 Ok(())
             })?,
             // Declining leaves the steps as they are: it isn't finishing.
-            Change::Declined(r) => self.item(r, |w| { w.declined.get_or_insert(today); w.done = None; Ok(()) })?,
-            Change::Reworded(r, text) => self.item(r, |w| { w.text = one_line(text); Ok(()) })?,
-            Change::Sized(r, mins) => self.item(r, |w| { w.mins = Some(*mins); Ok(()) })?,
-            Change::StepAdded(r, text) => self.item(r, |w| {
+            Change::Declined(r) => self.glory(r, |w| { w.declined.get_or_insert(today); w.done = None; Ok(()) })?,
+            Change::Reworded(r, text) => self.glory(r, |w| { w.text = one_line(text); Ok(()) })?,
+            Change::Sized(r, mins) => self.glory(r, |w| { w.mins = Some(*mins); Ok(()) })?,
+            Change::StepAdded(r, text) => self.glory(r, |w| {
                 let text = one_line(text);
                 if w.steps.iter().any(|s| s.0 == text) { return Err(format!("#{r} already has that step.")) }
                 w.steps.push((text, false));
                 w.done = None;
                 Ok(())
             })?,
-            Change::StepDone(r, text, done) => self.item(r, |w| {
+            Change::StepDone(r, text, done) => self.glory(r, |w| {
                 match w.steps.iter_mut().find(|s| s.0 == *text) {
                     Some(s) => s.1 = *done,
                     None if *done => w.steps.push((text.clone(), true)),
@@ -723,7 +791,7 @@ impl Store {
                 if !done { w.done = None }
                 Ok(())
             })?,
-            Change::StepReworded(r, was, text) => self.item(r, |w| {
+            Change::StepReworded(r, was, text) => self.glory(r, |w| {
                 let text = one_line(text);
                 if w.steps.iter().any(|s| s.0 == text && s.0 != *was) { return Err(format!("#{r} already has that step.")) }
                 match w.steps.iter_mut().find(|s| s.0 == *was) { Some(s) => s.0 = text, None => w.steps.push((text, false)) }
@@ -731,32 +799,32 @@ impl Store {
             })?,
             Change::Removed(r) => {
                 let (key, n) = reference(r)?;
-                let p = self.project(&key)?;
+                let p = self.mission(&key)?;
                 let now = Local::now().timestamp_millis();
-                if self.run("UPDATE items SET gone = 'removed', changed_at = ? WHERE project = ? AND n = ? AND gone IS NULL", params![now, p.id, n])? == 0 { return Err(format!("there's no #{key}-{n}")) }
+                if self.run("UPDATE glories SET gone = 'removed', changed_at = ? WHERE mission = ? AND n = ? AND gone IS NULL", params![now, p.id, n])? == 0 { return Err(format!("there's no #{key}-{n}")) }
                 self.log(&self.who, p.id, Some(n), "removed", None, None)?;
                 self.touch(&p, false, false)?;
             }
-            Change::Restored(r) => self.item(r, |_| Ok(()))?,
-            Change::Added { project, text, mins, agent } => {
-                let p = self.project(project)?;
+            Change::Restored(r) => self.glory(r, |_| Ok(()))?,
+            Change::Added { mission, text, mins, agent } => {
+                let p = self.mission(mission)?;
                 let kept = self.kept(p.id)?;
-                let n = p.last_item.max(kept.iter().map(|k| k.work.n).max().unwrap_or(0)) + 1;
-                let w = Work { n, text: one_line(text), mins: *mins, agent: *agent, ..Work::default() };
+                let n = p.last_glory.max(kept.iter().map(|k| k.glory.n).max().unwrap_or(0)) + 1;
+                let w = Glory { n, text: one_line(text), mins: *mins, agent: *agent, ..Glory::default() };
                 if w.text.is_empty() { return Err("it needs a few words".into()) }
                 self.put(&self.who, p.id, None, &w, Local::now().timestamp(), kept.len())?;
-                self.run("UPDATE projects SET last_item = ? WHERE id = ?", params![n, p.id])?;
+                self.run("UPDATE missions SET last_glory = ? WHERE id = ?", params![n, p.id])?;
                 self.touch(&p, true, false)?;
                 return Ok(Some(n));
             }
             Change::Now(key, text) => self.set_text(key, "now", text)?,
             Change::About(key, text) => self.set_text(key, "about", text)?,
             Change::Status(key, to) => {
-                let p = self.project(key)?;
+                let p = self.mission(key)?;
                 let to = word(to);
                 if !["active", "blocked", "parked", "stalled", "idea", "done"].contains(&to) { return Err(format!("“{to}” isn't a status")) }
                 if to == "done" {
-                    let open: Vec<Work> = self.kept(p.id)?.into_iter().filter(|k| !k.gone && k.work.done.is_none() && k.work.declined.is_none()).map(|k| k.work).collect();
+                    let open: Vec<Glory> = self.kept(p.id)?.into_iter().filter(|k| !k.gone && k.glory.done.is_none() && k.glory.declined.is_none()).map(|k| k.glory).collect();
                     if let Some(w) = open.first() {
                         let rest = match open.len() { 1 => " is open".into(), n => format!(" and {} more are open", n - 1) };
                         return Err(format!("{} can't close yet: “{}”{rest}.", p.name, w.text));
@@ -765,9 +833,9 @@ impl Store {
                 self.set_status(&p, to)?;
             }
             Change::Hidden(key, yes) => {
-                let p = self.project(key)?;
+                let p = self.mission(key)?;
                 let day = day_of(Local::now()).to_string();
-                self.run("DELETE FROM hidden WHERE day < ? OR (project = ? AND day = ?)", params![day, p.id, day])?;
+                self.run("DELETE FROM hidden WHERE day < ? OR (mission = ? AND day = ?)", params![day, p.id, day])?;
                 if *yes { self.run("INSERT INTO hidden VALUES (?, ?)", params![p.id, day])?; }
             }
             Change::Notes(lines) => {
@@ -790,29 +858,29 @@ impl Store {
     // ── For the command ────────────────────────────────────────────────────
 
     pub fn keys(&self) -> Res<Vec<(String, String, String)>> {
-        let mut q = self.db.prepare("SELECT key, status, name FROM projects WHERE NOT missing ORDER BY key").map_err(say)?;
+        let mut q = self.db.prepare("SELECT key, status, name FROM missions WHERE NOT missing ORDER BY key").map_err(say)?;
         q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).and_then(Iterator::collect).map_err(say)
     }
-    /// A project's items as they stand on its card.
+    /// A mission's glories as they stand in its file.
     pub fn show(&self, key: &str) -> Res<String> {
-        let p = self.project(key)?;
-        let lines: Vec<String> = self.kept(p.id)?.iter().filter(|k| !k.gone).flat_map(|k| k.work.lines(&p.key)).collect();
+        let p = self.mission(key)?;
+        let lines: Vec<String> = self.kept(p.id)?.iter().filter(|k| !k.gone).flat_map(|k| k.glory.lines(&p.key)).collect();
         Ok(format!("{} ({})\n{}\n\n{}", p.name, p.status, p.now, lines.join("\n")))
     }
-    /// The steps of an item, for picking one by its place.
+    /// The steps of a glory, for picking one by its place.
     pub fn steps(&self, r: &str) -> Res<Vec<(String, bool)>> {
         let (key, n) = reference(r)?;
-        let p = self.project(&key)?;
-        self.kept(p.id)?.into_iter().find(|k| k.work.n == n).map(|k| k.work.steps).ok_or_else(|| format!("there's no #{key}-{n}"))
+        let p = self.mission(&key)?;
+        self.kept(p.id)?.into_iter().find(|k| k.glory.n == n).map(|k| k.glory.steps).ok_or_else(|| format!("there's no #{key}-{n}"))
     }
-    /// What happened, oldest first. `about` is a project, an item, or empty for everything. Notes are private and left out.
+    /// What happened, oldest first. `about` is a mission, a glory, or empty for everything. Notes are private and left out.
     pub fn history(&self, about: &str) -> Res<Vec<String>> {
         let (key, n) = match reference(about) {
             Ok((k, n)) if self.row(about)?.is_none() => (k, Some(n)),
             _ => (about.to_string(), None),
         };
-        if !key.is_empty() { self.project(&key)?; }
-        let mut q = self.db.prepare("SELECT h.at, h.who, p.key, h.n, h.what, h.before, h.after FROM history h JOIN projects p ON p.id = h.project
+        if !key.is_empty() { self.mission(&key)?; }
+        let mut q = self.db.prepare("SELECT h.at, h.who, p.key, h.n, h.what, h.before, h.after FROM history h JOIN missions p ON p.id = h.mission
             WHERE (?1 = '' OR p.key = ?1) AND (?2 IS NULL OR h.n = ?2) ORDER BY h.id").map_err(say)?;
         q.query_map(params![key, n], |r| {
             let at = Local.timestamp_opt(r.get(0)?, 0).single().map_or(String::new(), |t| t.format("%Y-%m-%d %H:%M").to_string());
@@ -823,11 +891,11 @@ impl Store {
             Ok(format!("{at}  {who:8} {which} {what}  {text}").trim_end().to_string())
         }).and_then(Iterator::collect).map_err(say)
     }
-    /// Sync, waiting for cards that were saved a moment ago.
+    /// Sync, waiting for missions that were saved a moment ago.
     pub fn settle(&self) -> Res<()> {
         for _ in 0..10 {
             self.sync()?;
-            let young = fs::read_dir(&self.cards).map_err(disk)?.filter_map(|f| f.ok()?.metadata().ok()?.modified().ok()).any(|t| t.elapsed().is_ok_and(|e| e < SETTLE));
+            let young = fs::read_dir(&self.missions).map_err(disk)?.filter_map(|f| f.ok()?.metadata().ok()?.modified().ok()).any(|t| t.elapsed().is_ok_and(|e| e < SETTLE));
             if !young { break }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -839,8 +907,8 @@ impl Store {
         let today = day_of(now);
         let ago = |at: i64| (at - now.timestamp()) as f32;
         let mut q = self.db.prepare("SELECT id, key, name, types, status, now, about, worked, closed_at, held, held_day,
-            (SELECT max(at) FROM history h WHERE h.project = p.id AND who <> 'import'), EXISTS (SELECT 1 FROM hidden WHERE project = p.id AND day = ?), created
-            FROM projects p WHERE NOT missing").map_err(say)?;
+            (SELECT max(at) FROM history h WHERE h.mission = p.id AND who <> 'import'), EXISTS (SELECT 1 FROM hidden WHERE mission = p.id AND day = ?), created
+            FROM missions p WHERE NOT missing").map_err(say)?;
         let mut rows = q.query_map([today.to_string()], |r| {
             let word: String = r.get(4)?;
             let last = r.get::<_, Option<i64>>(11)?.and_then(|t| Local.timestamp_opt(t, 0).single()).map(day_of);
@@ -855,7 +923,7 @@ impl Store {
                 (_, Some(1)) => "moved yesterday".into(),
                 (_, Some(n)) => format!("moved {n} days ago"),
             };
-            Ok((r.get::<_, i64>(0)?, last, data::Project {
+            Ok((r.get::<_, i64>(0)?, last, data::Mission {
                 key: r.get(1)?, name: r.get(2)?, types: r.get::<_, String>(3)?.split(',').filter(|t| !t.is_empty()).map(String::from).collect(),
                 status, moved, now: r.get(5)?, about: r.get(6)?, hidden: r.get(12)?, closed: r.get::<_, Option<i64>>(8)?.map(ago),
                 held: if r.get::<_, Option<String>>(10)? == Some(today.to_string()) { r.get::<_, f64>(9)? as f32 } else { 0.0 },
@@ -864,18 +932,18 @@ impl Store {
         }).and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>).map_err(say)?;
         // What's moving first, then what moved last.
         rows.sort_by(|a, b| (a.2.status, std::cmp::Reverse(a.1), &a.2.key).cmp(&(b.2.status, std::cmp::Reverse(b.1), &b.2.key)));
-        let mut items = vec![];
+        let mut glories = vec![];
         let ending = crate::jump::ending(&self.linked()?);
-        for (project, (id, _, about)) in rows.iter().enumerate() {
+        for (mission, (id, _, about)) in rows.iter().enumerate() {
             for k in self.kept(*id)?.into_iter().filter(|k| !k.gone) {
                 let done = k.at.map(ago);
-                let w = k.work;
+                let w = k.glory;
                 let declined = w.declined.is_some();
                 // The last session on it is worth picking up before it's gone, so that counts as a date too.
                 let fades = ending.iter().find(|e| e.0 == about.key && e.1 == w.n).map(|e| e.2);
                 let left = if done.is_some() || declined { None } else { w.due.map(|d| (d - today).num_days()).into_iter().chain(fades).min() };
-                items.push(data::Item {
-                    project, n: w.n, text: w.text, detail: w.detail, done_name: None, mins: w.mins.unwrap_or(0), yours: !w.agent,
+                glories.push(data::Glory {
+                    mission, n: w.n, text: w.text, detail: w.detail, done_name: None, mins: w.mins.unwrap_or(0), yours: !w.agent,
                     quick: w.agent || w.mins.is_some_and(|m| m <= crate::QUICK), done, declined,
                     steps: w.steps.into_iter().map(|(text, d)| data::Step { text, done: d.then_some(done.unwrap_or(-60.0)) }).collect(), left,
                 });
@@ -884,7 +952,7 @@ impl Store {
         let notes: Vec<String> = self.one::<String>("SELECT text FROM outline", [])?.lines().map(String::from).collect();
         *self.notes.borrow_mut() = notes.clone();
         let mut day = Day {
-            projects: rows.into_iter().map(|r| r.2).collect(), items, notes, week: vec![(vec![], String::new()); 7], ..Day::default()
+            missions: rows.into_iter().map(|r| r.2).collect(), glories, notes, week: vec![(vec![], String::new()); 7], ..Day::default()
         };
         if let Some(answer) = self.words(today)? { words::apply(&answer, &mut day, today) }
         Ok(day)
@@ -897,7 +965,7 @@ impl Store {
         let today = day_of(Local::now());
         if self.words(today)?.is_some() { return Ok(None) }
         let mut lately = vec![];
-        for n in 1..=4 { if let Some(w) = self.words(today - chrono::Days::new(n))? { lately.extend(words::items(&w)) } }
+        for n in 1..=4 { if let Some(w) = self.words(today - chrono::Days::new(n))? { lately.extend(words::glories(&w)) } }
         Ok(words::question(&self.day()?, today, &lately))
     }
 }
@@ -912,7 +980,7 @@ impl Source for Store {
     fn send(&self, c: &Change) -> Res<Option<u32>> { self.change(c) }
     fn live(&self) -> bool { true }
     fn news(&self) -> (bool, bool) {
-        let synced = self.sync().unwrap_or_else(|e| { let e = format!("couldn't read the cards: {e}"); if !self.unsaid.borrow().contains(&e) { self.unsaid.borrow_mut().push(e) } false });
+        let synced = self.sync().unwrap_or_else(|e| { let e = format!("couldn't read the mission files: {e}"); if !self.unsaid.borrow().contains(&e) { self.unsaid.borrow_mut().push(e) } false });
         let now = (self.version().unwrap_or(0), day_of(Local::now()));
         let was = self.seen.replace(now);
         if was.1 != now.1 && let Some(dir) = self.db.path().and_then(|p| Path::new(p).parent()) && let Err(e) = self.back_up(dir) { trouble::note("backup", &e); self.unsaid.borrow_mut().push(format!("no backup today: {e}")) }
@@ -938,20 +1006,20 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    const CARD: &str = "---\ntitle: Radio\nslug: radio\nstatus: active\ntypes: [dev, music]\nnext: Sign in\nlast_item: 2\n---\n## What\nA player.\n\n## Work\n- [ ] #radio-1 Sign in (3h)\n  - [ ] Warn first\n- [ ] #radio-2 Index errors (agent)\n\n## Links\n- here\n";
+    const MISSION_TEXT: &str = "---\ntitle: Radio\nslug: radio\nstatus: active\ntypes: [dev, music]\nnext: Sign in\nlast_glory: 2\n---\n## What\nA player.\n\n## Work\n- [ ] #radio-1 Sign in (3h)\n  - [ ] Warn first\n- [ ] #radio-2 Index errors (agent)\n\n## Links\n- here\n";
 
     struct Place(PathBuf);
     impl Place {
         fn new() -> Place {
             static N: AtomicU32 = AtomicU32::new(0);
             let p = std::env::temp_dir().join(format!("glories-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-            fs::create_dir_all(p.join("cards")).unwrap();
+            fs::create_dir_all(p.join("missions")).unwrap();
             let p = Place(p);
-            p.write(CARD);
+            p.write(MISSION_TEXT);
             p
         }
-        fn path(&self) -> PathBuf { self.0.join("cards/radio.md") }
-        /// Save the card as if a second ago, so it counts as settled.
+        fn path(&self) -> PathBuf { self.0.join("missions/radio.md") }
+        /// Save the mission as if a second ago, so it counts as settled.
         fn write(&self, s: &str) { self.write_at(s, SystemTime::now() - Duration::from_secs(1)) }
         fn write_at(&self, s: &str, t: SystemTime) {
             fs::write(self.path(), s).unwrap();
@@ -963,23 +1031,80 @@ mod tests {
             assert!(s.contains(a), "{a} isn't in:\n{s}");
             self.write(&s.replace(a, b));
         }
-        fn open(&self, who: &str) -> Store { Store::open(&self.0, &self.0.join("cards"), who).unwrap() }
+        fn open(&self, who: &str) -> Store { Store::open(&self.0, &self.0.join("missions"), who).unwrap() }
     }
     impl Drop for Place { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
+    /// A planner as 0.2.0 left it, with some of everything in it.
+    fn before(p: &Place) {
+        let s = p.open("you");
+        s.change(&done("radio-1")).unwrap();
+        s.link("radio-2", "omp", "aa-1", true).unwrap();
+        s.change(&Change::Hidden("radio".into(), true)).unwrap();
+        drop(s);
+        p.edit("last_glory:", "last_item:");
+        fs::rename(p.0.join("missions"), p.0.join("cards")).unwrap();
+        let _ = fs::remove_dir_all(p.0.join("backups"));
+        let db = Connection::open(p.0.join("glories.db")).unwrap();
+        db.execute_batch("ALTER TABLE missions RENAME TO projects; ALTER TABLE projects RENAME COLUMN last_glory TO last_item;
+            ALTER TABLE glories RENAME TO items; ALTER TABLE items RENAME COLUMN mission TO project; ALTER TABLE items DROP COLUMN declined_at; ALTER TABLE steps RENAME COLUMN glory TO item;
+            ALTER TABLE history RENAME COLUMN mission TO project; ALTER TABLE hidden RENAME COLUMN mission TO project; ALTER TABLE sessions RENAME COLUMN mission TO project;
+            DROP INDEX history_mission; CREATE INDEX history_project ON history (project, n); INSERT INTO history (at, who, project, n, what) VALUES (1, 'card', 1, 2, 'reworded');
+            PRAGMA user_version = 1;").unwrap();
+    }
+    #[test]
+    fn an_older_planner_gets_the_new_names() {
+        let p = Place::new();
+        before(&p);
+        let s = p.open("you");
+        assert!(!p.0.join("cards").exists() && p.read().contains("last_glory: 2\n") && !p.read().contains("last_item"), "{}", p.read());
+        assert!(p.read().contains("- [x] #radio-1 Sign in"));
+        assert_eq!(s.on("omp", "aa-1").unwrap(), [("radio-2".to_string(), false, "Index errors".to_string())]);
+        assert!(s.history("").unwrap().iter().any(|l| l.contains("file") && l.contains("reworded")));
+        assert_eq!(s.one::<i64>("SELECT count(*) FROM hidden WHERE mission = 1", []).unwrap(), 1);
+        s.change(&add("Buy a knob")).unwrap();
+        assert!(p.read().contains("#radio-3 Buy a knob"));
+        // The copy is the old one, whole.
+        let kept = p.0.join("backups/before-0.3.0");
+        assert!(fs::read_to_string(kept.join("cards/radio.md")).unwrap().contains("last_item: 2"));
+        let db = Connection::open(kept.join("glories.db")).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        drop(s);
+        p.open("you");
+    }
+    #[test]
+    fn new_names_come_all_at_once_or_not_at_all() {
+        let p = Place::new();
+        before(&p);
+        // Files in both folders: it can't tell which ones count.
+        fs::create_dir(p.0.join("missions")).unwrap();
+        fs::write(p.0.join("missions/tv.md"), "---\nkey: tv\n---\n").unwrap();
+        let e = Store::open(&p.0, &p.0.join("missions"), "you").err().unwrap();
+        assert!(e.contains("nothing was changed"), "{e}");
+        let db = Connection::open(p.0.join("glories.db")).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM projects WHERE dirty", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert!(p.0.join("cards/radio.md").exists());
+        // Stopped between moving the files and the database: the next time finishes it.
+        fs::remove_dir_all(p.0.join("missions")).unwrap();
+        fs::rename(p.0.join("cards"), p.0.join("missions")).unwrap();
+        let s = p.open("you");
+        assert_eq!(s.keys().unwrap().len(), 1);
+        assert!(p.read().contains("last_glory: 2"));
+    }
+
     fn done(r: &str) -> Change { Change::Closed(r.into(), None) }
-    fn add(text: &str) -> Change { Change::Added { project: "radio".into(), text: text.into(), mins: Some(10), agent: false } }
-    /// Pretend the last look at the card was a while ago, as after our own write.
+    fn add(text: &str) -> Change { Change::Added { mission: "radio".into(), text: text.into(), mins: Some(10), agent: false } }
+    /// Pretend the last look at the mission was a while ago, as after our own write.
     fn age(p: &Place) { let s = p.read(); p.write(&s) }
 
     #[test]
-    fn reading_a_card_leaves_it_alone() {
+    fn reading_a_mission_leaves_it_alone() {
         let p = Place::new();
         let s = p.open("you");
-        assert_eq!(p.read(), CARD);
+        assert_eq!(p.read(), MISSION_TEXT);
         assert!(!s.sync().unwrap());
         let d = s.load();
-        assert_eq!((d.projects.len(), d.items.len(), d.items[0].mins, d.items[1].quick), (1, 2, 180, true));
+        assert_eq!((d.missions.len(), d.glories.len(), d.glories[0].mins, d.glories[1].quick), (1, 2, 180, true));
         assert!(s.history("").unwrap().iter().all(|l| l.contains("import")));
     }
 
@@ -988,11 +1113,11 @@ mod tests {
         let p = Place::new();
         let s = p.open("you");
         assert!(s.wants_words().unwrap().contains("radio-1: Sign in"));
-        s.keep_words("{\"evening\":\"The owls are early.\",\"reminder\":{\"item\":\"radio-2\",\"text\":\"Those index errors are still around.\"}}");
+        s.keep_words("{\"evening\":\"The owls are early.\",\"reminder\":{\"glory\":\"radio-2\",\"text\":\"Those index errors are still around.\"}}");
         assert!(s.wants_words().is_none() && p.open("me").wants_words().is_none());
         let d = s.load();
         assert_eq!((d.hellos[2].as_deref(), d.reminder.map(|r| r.0)), (Some("The owls are early."), Some(1)));
-        assert_eq!(p.read(), CARD);
+        assert_eq!(p.read(), MISSION_TEXT);
         // What came up yesterday rests today.
         s.run("UPDATE words SET day = ?", [(day_of(Local::now()) - chrono::Days::new(1)).to_string()]).unwrap();
         let q = s.wants_words().unwrap();
@@ -1000,7 +1125,7 @@ mod tests {
     }
 
     #[test]
-    fn sessions_belong_to_items() {
+    fn sessions_belong_to_glories() {
         let p = Place::new();
         let s = p.open("you");
         assert_eq!(s.title("omp", "a").unwrap(), None);
@@ -1009,12 +1134,12 @@ mod tests {
         assert!(s.link("radio-9", "omp", "a", true).is_err() && s.link("tv-1", "omp", "a", true).is_err());
         assert_eq!(s.title("omp", "a").unwrap().unwrap(), "radio-1 Sign in");
         assert_eq!(s.title("claude", "b").unwrap(), None);
-        // Going to work on something else changes the name; the first item keeps its session.
+        // Going to glory on something else changes the name; the first glory keeps its session.
         s.link("radio-2", "omp", "a", true).unwrap();
         assert_eq!(s.title("omp", "a").unwrap().unwrap(), "radio-2 Index errors");
         assert_eq!(s.on("omp", "a").unwrap()[0], ("radio-2".into(), false, "Index errors".into()));
         assert!(s.on("omp", "nobody").unwrap().is_empty());
-        assert_eq!(s.on("claude", "b").unwrap(), [("radio".into(), false, String::new())], "work that isn't an item");
+        assert_eq!(s.on("claude", "b").unwrap(), [("radio".into(), false, String::new())], "work that isn't a glory");
         let mut known = Source::sessions(&s, "radio");
         known.sort();
         assert_eq!(known, [(0, "claude".into(), "b".into()), (1, "omp".into(), "a".into()), (2, "omp".into(), "a".into())]);
@@ -1030,8 +1155,8 @@ mod tests {
         s.change(&done("radio-2")).unwrap();
         assert!(p.read().contains("- [x] #radio-2 Index errors (agent, done "));
         assert_eq!(s.change(&add("Buy a hub")).unwrap(), Some(3));
-        assert!(p.read().contains(")\n- [ ] #radio-3 Buy a hub (10m)\n\n## Links") && p.read().contains("last_item: 3"));
-        // Someone writes a new item without a number, and finishes the first.
+        assert!(p.read().contains(")\n- [ ] #radio-3 Buy a hub (10m)\n\n## Links") && p.read().contains("last_glory: 3"));
+        // Someone writes a new glory without a number, and finishes the first.
         p.edit("- [ ] #radio-1 Sign in (3h)", "- [ ] Think about playlists\n- [x] #radio-1 Sign in (3h)");
         assert!(s.sync().unwrap());
         let now = p.read();
@@ -1039,22 +1164,22 @@ mod tests {
         assert!(now.contains("next: Think about playlists\n"));
         assert!(!s.sync().unwrap(), "once is enough");
         let h = s.history("radio-1").unwrap();
-        assert!(h.iter().any(|l| l.contains("card") && l.contains("-1 finished")) && h.iter().any(|l| l.ends_with("step finished  Warn first")), "{h:?}");
+        assert!(h.iter().any(|l| l.contains("file") && l.contains("-1 finished")) && h.iter().any(|l| l.ends_with("step finished  Warn first")), "{h:?}");
         s.change(&Change::Sized("radio-1".into(), 60)).unwrap();
         assert!(s.history("radio-1").unwrap().last().unwrap().ends_with("changed  (3h) → (1h)"));
     }
 
     #[test]
-    fn finishing_removed_work_brings_it_back() {
+    fn finishing_removed_glories_brings_it_back() {
         let p = Place::new();
         let (you, agent) = (p.open("you"), p.open("agent"));
         agent.change(&Change::Removed("radio-2".into())).unwrap();
         assert!(!p.read().contains("radio-2"));
         assert!(you.news().0, "the app hears about it");
-        assert_eq!(you.load().items.len(), 1);
+        assert_eq!(you.load().glories.len(), 1);
         you.change(&done("radio-2")).unwrap();
         assert!(p.read().contains("- [x] #radio-2"));
-        // The same when the line is deleted from the card while you finish it.
+        // The same when the line is deleted from the mission while you finish it.
         p.edit("- [ ] #radio-1 Sign in (3h)\n  - [ ] Warn first\n", "");
         you.whole(|| you.apply(&done("radio-1"))).unwrap();
         you.sync().unwrap();
@@ -1062,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn a_card_with_new_work_does_not_close() {
+    fn a_mission_with_new_glories_does_not_close() {
         let p = Place::new();
         let (you, agent) = (p.open("you"), p.open("agent"));
         let close = Change::Status("radio".into(), "done".into());
@@ -1073,7 +1198,7 @@ mod tests {
         agent.change(&done("radio-3")).unwrap();
         you.change(&close).unwrap();
         assert!(p.read().contains("status: done"));
-        // Work added after it closed opens it again, from the command or from the card.
+        // Glory added after it closed opens it again, from the command or from the mission.
         agent.change(&add("Late")).unwrap();
         assert!(p.read().contains("status: active"));
         you.change(&done("radio-4")).unwrap();
@@ -1084,7 +1209,7 @@ mod tests {
     }
 
     #[test]
-    fn declined_work_does_not_count_as_finished_but_still_lets_a_card_close() {
+    fn declined_work_does_not_count_as_finished_but_still_lets_a_mission_close() {
         let p = Place::new();
         let s = p.open("you");
         s.change(&Change::Declined("radio-1".into())).unwrap();
@@ -1092,7 +1217,7 @@ mod tests {
         assert!(s.history("radio-1").unwrap().last().unwrap().contains("declined"));
         // It's neither open nor finished: the step underneath is left exactly as it was.
         assert!(p.read().contains("  - [ ] Warn first"));
-        // A card can close once what's left is done or declined.
+        // A mission can close once what's left is done or declined.
         let close = Change::Status("radio".into(), "done".into());
         assert!(s.change(&close).unwrap_err().contains("Index errors"));
         s.change(&done("radio-2")).unwrap();
@@ -1127,7 +1252,7 @@ mod tests {
         p.edit("#radio-4 From the agent\n", "#radio-4 From the agent\n- [ ] #radio-4 Copied line\n");
         s.sync().unwrap();
         assert!(p.read().contains("#radio-4 From the agent\n- [ ] #radio-5 Copied line"));
-        assert_eq!(s.load().items.len(), 5);
+        assert_eq!(s.load().glories.len(), 5);
     }
 
     #[test]
@@ -1135,11 +1260,11 @@ mod tests {
         let p = Place::new();
         let s = p.open("you");
         s.whole(|| s.apply(&Change::Reworded("radio-2".into(), "From the app".into()))).unwrap();
-        let old = p.read().replace("Index errors", "Older, from the card");
+        let old = p.read().replace("Index errors", "Older, from the mission");
         p.write_at(&old, SystemTime::now() - Duration::from_secs(60));
         s.sync().unwrap();
         assert!(p.read().contains("#radio-2 From the app"));
-        assert!(s.history("radio-2").unwrap().iter().any(|l| l.contains("set aside") && l.contains("Older, from the card")));
+        assert!(s.history("radio-2").unwrap().iter().any(|l| l.contains("set aside") && l.contains("Older, from the mission")));
     }
 
     #[test]
@@ -1153,33 +1278,33 @@ mod tests {
             s.change(&Change::Sized("radio-1".into(), 60)).unwrap();
             assert!(s.trouble().unwrap().contains(broken));
             assert!(p.read().contains(broken) && !p.read().contains("- [ ] #radio-2"));
-            assert_eq!(s.load().items.len(), 2, "nothing is lost");
+            assert_eq!(s.load().glories.len(), 2, "nothing is lost");
             p.edit(broken, "- [ ] #radio-2 Index errors (agent)");
             s.sync().unwrap();
             s.change(&Change::Sized("radio-1".into(), 180)).unwrap();
-            assert!(s.trouble().is_none() && s.load().items.len() == 2);
+            assert!(s.trouble().is_none() && s.load().glories.len() == 2);
             assert_eq!(p.read().matches("#radio-2").count(), 1);
         }
-        // Nor does a card that lost its work, or everything, take the work with it.
+        // Nor does a mission that lost its glory, or everything, take the glory with it.
         for gone in ["", "---\nslug: radio\n---\nnothing\n"] {
             p.write(gone);
             s.sync().unwrap();
-            assert_eq!((p.read().as_str(), s.load().items.len()), (gone, 2));
+            assert_eq!((p.read().as_str(), s.load().glories.len()), (gone, 2));
         }
         fs::remove_file(p.path()).unwrap();
         s.sync().unwrap();
-        assert!(s.load().projects.is_empty());
-        p.write(CARD);
+        assert!(s.load().missions.is_empty());
+        p.write(MISSION_TEXT);
         s.sync().unwrap();
-        assert_eq!(s.load().items.len(), 2);
+        assert_eq!(s.load().glories.len(), 2);
     }
 
     #[test]
-    fn a_card_still_being_written_waits() {
+    fn a_mission_still_being_written_waits() {
         let p = Place::new();
         let s = p.open("you");
         p.write_at("---\nslug: radio\n---\n## Work\n- [ ] #rad", SystemTime::now());
-        assert!(!s.sync().unwrap() && s.load().items.len() == 2);
+        assert!(!s.sync().unwrap() && s.load().glories.len() == 2);
         assert!(s.trouble().is_none());
     }
 
@@ -1187,10 +1312,10 @@ mod tests {
     fn a_write_that_slips_in_is_not_lost() {
         let p = Place::new();
         assert!(!replace(&p.path(), "something else", "new").unwrap());
-        assert_eq!(p.read(), CARD);
-        assert!(replace(&p.path(), CARD, "new").unwrap());
+        assert_eq!(p.read(), MISSION_TEXT);
+        assert!(replace(&p.path(), MISSION_TEXT, "new").unwrap());
         assert_eq!(p.read(), "new");
-        assert_eq!(fs::read_dir(p.0.join("cards")).unwrap().count(), 1, "no leftovers");
+        assert_eq!(fs::read_dir(p.0.join("missions")).unwrap().count(), 1, "no leftovers");
     }
 
     #[test]
@@ -1205,7 +1330,7 @@ mod tests {
                     for i in 0..15 { s.change(&add(&format!("thing {a}.{i}"))).unwrap(); }
                 });
             }
-            // And someone editing the card by hand, the way an agent's edit tool does.
+            // And someone editing the mission by hand, the way an agent's edit tool does.
             t.spawn(|| for i in 0..10 {
                 let s = p.read();
                 fs::write(p.path(), s.replace("- here\n", &format!("- here\n- link {i}\n"))).unwrap();
@@ -1215,22 +1340,22 @@ mod tests {
         age(&p);
         let s = p.open("you");
         s.settle().unwrap();
-        let (day, card) = (s.load(), p.read());
-        assert_eq!(day.items.len(), 62);
-        let numbers: BTreeSet<u32> = day.items.iter().map(|i| i.n).collect();
+        let (day, mission) = (s.load(), p.read());
+        assert_eq!(day.glories.len(), 62);
+        let numbers: BTreeSet<u32> = day.glories.iter().map(|i| i.n).collect();
         assert_eq!(numbers.len(), 62);
-        assert_eq!(card.matches("- [ ] #radio-").count(), 62);
+        assert_eq!(mission.matches("- [ ] #radio-").count(), 62);
         assert!(s.trouble().is_none());
     }
 
     #[test]
-    fn old_finished_work_leaves_the_card() {
+    fn old_finished_glories_leave_the_mission() {
         let p = Place::new();
         p.edit("- [ ] #radio-2 Index errors (agent)", "- [x] #radio-2 Index errors (agent, done 2026-01-02)");
         let s = p.open("you");
         s.change(&Change::Sized("radio-1".into(), 60)).unwrap();
         s.sync().unwrap();
-        assert!(!p.read().contains("radio-2") && s.load().items.len() == 1);
+        assert!(!p.read().contains("radio-2") && s.load().glories.len() == 1);
         assert!(s.steps("radio-2").is_ok(), "the database still has it");
         assert_eq!(s.change(&add("Next")).unwrap(), Some(3));
     }
@@ -1241,9 +1366,9 @@ mod tests {
         let s = p.open("you");
         s.change(&done("radio-2")).unwrap();
         s.change(&add("More")).unwrap();
-        assert_eq!(s.load().projects[0].held, 0.5);
+        assert_eq!(s.load().missions[0].held, 0.5);
         s.change(&Change::Reopened("radio-2".into(), vec![])).unwrap();
-        assert_eq!(s.load().projects[0].held, 0.0);
+        assert_eq!(s.load().missions[0].held, 0.0);
     }
 
     #[test]
@@ -1268,7 +1393,7 @@ mod tests {
         s.change(&done("radio-1")).unwrap();
         let today = backups.join(format!("glories-{}.db", day_of(Local::now())));
         let copy = Connection::open(&today).unwrap();
-        assert_eq!(copy.query_row("SELECT count(*) FROM items WHERE done_at IS NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert_eq!(copy.query_row("SELECT count(*) FROM glories WHERE done_at IS NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
         assert_eq!(fs::read_dir(&backups).unwrap().count(), 14);
         assert!(backups.join("glories-2026-01-20.db").exists() && !backups.join("glories-2026-01-02.db").exists());
     }
@@ -1314,21 +1439,21 @@ mod tests {
         let p = Place::new();
         let s = p.open("you");
         s.change(&Change::Hidden("radio".into(), true)).unwrap();
-        assert!(s.load().projects[0].hidden);
+        assert!(s.load().missions[0].hidden);
         s.change(&Change::Hidden("radio".into(), false)).unwrap();
-        assert!(!s.load().projects[0].hidden);
+        assert!(!s.load().missions[0].hidden);
     }
 
     #[test]
-    fn a_new_project_gets_todays_date() {
+    fn a_new_mission_gets_todays_date() {
         let p = Place::new();
         let s = p.open("you");
         let today = day_of(Local::now()).to_string();
-        assert_eq!(s.load().projects[0].created.as_deref(), Some(today.as_str()));
+        assert_eq!(s.load().missions[0].created.as_deref(), Some(today.as_str()));
         s.change(&done("radio-2")).unwrap();
-        assert_eq!(s.load().projects[0].created.as_deref(), Some(today.as_str()));
+        assert_eq!(s.load().missions[0].created.as_deref(), Some(today.as_str()));
         drop(s);
-        assert_eq!(p.open("you").load().projects[0].created.as_deref(), Some(today.as_str()));
+        assert_eq!(p.open("you").load().missions[0].created.as_deref(), Some(today.as_str()));
     }
 
     #[test]
@@ -1337,14 +1462,14 @@ mod tests {
         let s = p.open("you");
         let today = day_of(Local::now());
         let old = today - chrono::Days::new(5);
-        s.run("INSERT INTO history (at, who, project, n, what) VALUES (?, 'you', 1, 1, 'added')",
+        s.run("INSERT INTO history (at, who, mission, n, what) VALUES (?, 'you', 1, 1, 'added')",
             [old.and_hms_opt(12, 0, 0).unwrap().and_local_timezone(Local).single().unwrap().timestamp()]).unwrap();
         drop(s);
-        Connection::open(p.0.join("glories.db")).unwrap().execute_batch("ALTER TABLE projects DROP COLUMN created").unwrap();
+        Connection::open(p.0.join("glories.db")).unwrap().execute_batch("ALTER TABLE missions DROP COLUMN created").unwrap();
         let s = p.open("you");
         let d = s.load();
-        assert_eq!(d.projects.len(), 1);
-        assert_eq!(d.projects[0].created.as_deref(), Some(old.to_string().as_str()));
+        assert_eq!(d.missions.len(), 1);
+        assert_eq!(d.missions[0].created.as_deref(), Some(old.to_string().as_str()));
         assert!(s.history("").unwrap().iter().any(|l| l.contains("added")));
     }
 
@@ -1354,23 +1479,23 @@ mod tests {
         let s = p.open("you");
         s.run("DELETE FROM history", []).unwrap();
         drop(s);
-        Connection::open(p.0.join("glories.db")).unwrap().execute_batch("ALTER TABLE projects DROP COLUMN created").unwrap();
+        Connection::open(p.0.join("glories.db")).unwrap().execute_batch("ALTER TABLE missions DROP COLUMN created").unwrap();
         let today = day_of(Local::now()).to_string();
-        assert_eq!(p.open("you").load().projects[0].created.as_deref(), Some(today.as_str()));
+        assert_eq!(p.open("you").load().missions[0].created.as_deref(), Some(today.as_str()));
     }
 
     #[test]
-    fn a_mission_can_be_older_than_its_card() {
+    fn a_mission_can_be_older_than_its_file() {
         let p = Place::new();
         let s = p.open("you");
-        let moved = s.load().projects[0].moved.clone();
+        let moved = s.load().missions[0].moved.clone();
         assert!(s.since("radio", "2026-01-05").unwrap().starts_with("radio is from 2026-01-05, it was "));
         let now = s.load();
-        assert_eq!((now.projects[0].created.as_deref(), &now.projects[0].moved), (Some("2026-01-05"), &moved));
+        assert_eq!((now.missions[0].created.as_deref(), &now.missions[0].moved), (Some("2026-01-05"), &moved));
         for bad in ["soon", "2026-13-01", "9999-01-01"] { assert!(s.since("radio", bad).is_err(), "{bad}") }
         assert!(s.since("nope", "2026-01-05").is_err());
         drop(s);
-        assert_eq!(p.open("you").load().projects[0].created.as_deref(), Some("2026-01-05"));
+        assert_eq!(p.open("you").load().missions[0].created.as_deref(), Some("2026-01-05"));
     }
 
     fn keys(name: &str) -> String { key_for(name).unwrap_or_default() }
@@ -1423,18 +1548,18 @@ mod tests {
         let s = p.open("you");
         // The key is taken, open.
         assert!(s.new_mission("Radio again", "radio", &[], "active", None, None).unwrap_err().contains("already a mission called radio"));
-        // Closed, and the card still says so.
+        // Closed, and the mission still says so.
         p.edit("status: active", "status: done");
         s.settle().unwrap();
         assert!(s.new_mission("Radio again", "radio", &[], "active", None, None).unwrap_err().contains("already a mission called radio"));
-        // Missing: the card is gone but the database still has it.
+        // Missing: the mission is gone but the database still has it.
         fs::remove_file(p.path()).unwrap();
         s.settle().unwrap();
         assert!(s.new_mission("Radio again", "radio", &[], "active", None, None).unwrap_err().contains("already a mission called radio"));
         // A file of that name, under another key.
-        fs::write(p.0.join("cards/spare.md"), "---\nkey: other\n---\n## Work\n").unwrap();
-        assert!(s.new_mission("Spare", "spare", &[], "active", None, None).unwrap_err().contains("already a card called spare.md"));
-        assert_eq!(fs::read_to_string(p.0.join("cards/spare.md")).unwrap(), "---\nkey: other\n---\n## Work\n");
+        fs::write(p.0.join("missions/spare.md"), "---\nkey: other\n---\n## Work\n").unwrap();
+        assert!(s.new_mission("Spare", "spare", &[], "active", None, None).unwrap_err().contains("already a mission called spare.md"));
+        assert_eq!(fs::read_to_string(p.0.join("missions/spare.md")).unwrap(), "---\nkey: other\n---\n## Work\n");
     }
     #[test]
     fn two_creating_the_same_mission_at_once() {
@@ -1455,7 +1580,7 @@ mod tests {
     fn an_unknown_mission_says_how_to_make_one() {
         let p = Place::new();
         let s = p.open("you");
-        let e = s.change(&Change::Added { project: "nope".into(), text: "Thing".into(), mins: None, agent: false }).unwrap_err();
+        let e = s.change(&Change::Added { mission: "nope".into(), text: "Thing".into(), mins: None, agent: false }).unwrap_err();
         assert!(e.contains("glories new mission"), "{e}");
     }
 }

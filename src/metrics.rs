@@ -1,5 +1,5 @@
 //! `glories metrics`: what got done, what's open and how the database is, as text that Prometheus and
-//! VictoriaMetrics read. Only numbers and names of projects; what items say never leaves the database.
+//! VictoriaMetrics read. Only numbers and names of missions; what glories say never leaves the database.
 //!
 //! It opens the database for reading only, each time anew, so it can't get in the way of glories.
 
@@ -43,30 +43,30 @@ const BY: &str = "CASE WHEN instr(who, ':') > 0 THEN substr(who, 1, instr(who, '
 const OWNER: &str = "CASE WHEN agent THEN 'agent' ELSE 'you' END";
 
 fn work(page: &mut Page, db: &Connection) -> rusqlite::Result<()> {
-    page.rows(db, ("glories_changes_total", "counter", "Lines in the history: finished, added, reopened and so on."), &["project", "what", "by"],
-        &format!("SELECT coalesce(p.key, ''), h.what, {BY} AS name, count(*) FROM history h LEFT JOIN projects p ON p.id = h.project GROUP BY 1, 2, 3"))?;
+    page.rows(db, ("glories_changes_total", "counter", "Lines in the history: finished, added, reopened and so on."), &["mission", "what", "by"],
+        &format!("SELECT coalesce(p.key, ''), h.what, {BY} AS name, count(*) FROM history h LEFT JOIN missions p ON p.id = h.mission GROUP BY 1, 2, 3"))?;
     for (name, what, help) in [
-        ("glories_finished_total", "count(*)", "Items finished. One that was reopened and finished again counts twice."),
-        ("glories_finished_minutes_total", "sum(coalesce(mins, 0))", "Sizes of the finished items, as they were when they got finished."),
+        ("glories_finished_total", "count(*)", "Glories finished. One that was reopened and finished again counts twice."),
+        ("glories_finished_minutes_total", "sum(coalesce(mins, 0))", "Sizes of the finished glories, as they were when they got finished."),
     ] {
         // Lines without an owner are from an older glories, and get one the next time this one opens the database.
-        page.rows(db, (name, "counter", help), &["project", "owner", "by"],
-            &format!("SELECT p.key, {OWNER}, {BY} AS name, {what} FROM history h JOIN projects p ON p.id = h.project WHERE h.what = 'finished' AND h.agent IS NOT NULL GROUP BY 1, 2, 3"))?;
+        page.rows(db, (name, "counter", help), &["mission", "owner", "by"],
+            &format!("SELECT p.key, {OWNER}, {BY} AS name, {what} FROM history h JOIN missions p ON p.id = h.mission WHERE h.what = 'finished' AND h.agent IS NOT NULL GROUP BY 1, 2, 3"))?;
     }
-    // Every project has a line here, also with nothing open, so a finished one goes to 0 and doesn't just stop.
-    // Declined items are neither open nor finished: left out here as well as the finished counters above.
-    let open = |what: &str| format!("WITH owners (agent) AS (VALUES (0), (1)) SELECT p.key, CASE WHEN o.agent THEN 'agent' ELSE 'you' END, {what} FROM projects p JOIN owners o
-        LEFT JOIN items i ON i.project = p.id AND i.agent = o.agent AND i.done_at IS NULL AND i.declined_at IS NULL AND i.gone IS NULL WHERE NOT p.missing GROUP BY 1, 2");
-    page.rows(db, ("glories_open_items", "gauge", "Items still open."), &["project", "owner"], &open("count(i.id)"))?;
-    page.rows(db, ("glories_open_minutes", "gauge", "Sizes of the open items, where they have one."), &["project", "owner"], &open("coalesce(sum(i.mins), 0)"))?;
-    page.rows(db, ("glories_project_info", "gauge", "Always 1, for joining a project's status and types."), &["project", "status", "types"],
-        "SELECT key, status, types, 1 FROM projects WHERE NOT missing")?;
-    page.rows(db, ("glories_project_changed_timestamp_seconds", "gauge", "When something last happened on a project."), &["project"],
-        "SELECT p.key, max(h.at) FROM history h JOIN projects p ON p.id = h.project WHERE h.who <> 'import' GROUP BY 1")?;
-    page.rows(db, ("glories_sessions", "gauge", "Agent sessions linked to a project's items."), &["project", "agent"],
-        "SELECT p.key, s.agent, count(DISTINCT s.id) FROM sessions s JOIN projects p ON p.id = s.project GROUP BY 1, 2")?;
-    page.rows(db, ("glories_cards_missing", "gauge", "Projects whose card file is gone."), &[], "SELECT count(*) FROM projects WHERE missing")?;
-    page.rows(db, ("glories_cards_unsaved", "gauge", "Projects with changes that aren't on their card yet."), &[], "SELECT count(*) FROM projects WHERE dirty AND NOT missing")
+    // Every mission has a line here, also with nothing open, so a finished one goes to 0 and doesn't just stop.
+    // Declined glories are neither open nor finished: left out here as well as the finished counters above.
+    let open = |what: &str| format!("WITH owners (agent) AS (VALUES (0), (1)) SELECT p.key, CASE WHEN o.agent THEN 'agent' ELSE 'you' END, {what} FROM missions p JOIN owners o
+        LEFT JOIN glories i ON i.mission = p.id AND i.agent = o.agent AND i.done_at IS NULL AND i.declined_at IS NULL AND i.gone IS NULL WHERE NOT p.missing GROUP BY 1, 2");
+    page.rows(db, ("glories_open_glories", "gauge", "Glories still open."), &["mission", "owner"], &open("count(i.id)"))?;
+    page.rows(db, ("glories_open_minutes", "gauge", "Sizes of the open glories, where they have one."), &["mission", "owner"], &open("coalesce(sum(i.mins), 0)"))?;
+    page.rows(db, ("glories_mission_info", "gauge", "Always 1, for joining a mission's status and types."), &["mission", "status", "types"],
+        "SELECT key, status, types, 1 FROM missions WHERE NOT missing")?;
+    page.rows(db, ("glories_mission_changed_timestamp_seconds", "gauge", "When something last happened on a mission."), &["mission"],
+        "SELECT p.key, max(h.at) FROM history h JOIN missions p ON p.id = h.mission WHERE h.who <> 'import' GROUP BY 1")?;
+    page.rows(db, ("glories_sessions", "gauge", "Agent sessions linked to a mission's glories."), &["mission", "agent"],
+        "SELECT p.key, s.agent, count(DISTINCT s.id) FROM sessions s JOIN missions p ON p.id = s.mission GROUP BY 1, 2")?;
+    page.rows(db, ("glories_missions_missing", "gauge", "Missions whose file is gone."), &[], "SELECT count(*) FROM missions WHERE missing")?;
+    page.rows(db, ("glories_missions_unsaved", "gauge", "Missions with changes that aren't on their file yet."), &[], "SELECT count(*) FROM missions WHERE dirty AND NOT missing")
 }
 
 /// The whole page. Trouble with the database shows as `glories_up 0`; everything else is still there.
@@ -206,10 +206,10 @@ mod tests {
     fn planner(name: &str) -> (PathBuf, Store) {
         let dir = std::env::temp_dir().join(format!("glories-metrics-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("cards")).unwrap();
-        std::fs::write(dir.join("cards/radio.md"), "---\nname: Radio\nslug: radio\nstatus: active\ntypes: [dev, music]\n---\n## Work\n- [ ] #radio-1 Secret plan (30m)\n- [ ] #radio-2 Dead links (2h, agent)\n").unwrap();
+        std::fs::create_dir_all(dir.join("missions")).unwrap();
+        std::fs::write(dir.join("missions/radio.md"), "---\nname: Radio\nslug: radio\nstatus: active\ntypes: [dev, music]\n---\n## Work\n- [ ] #radio-1 Secret plan (30m)\n- [ ] #radio-2 Dead links (2h, agent)\n").unwrap();
         std::thread::sleep(Duration::from_millis(350));
-        let s = Store::open(&dir, &dir.join("cards"), "claude:1a2b").unwrap();
+        let s = Store::open(&dir, &dir.join("missions"), "claude:1a2b").unwrap();
         (dir, s)
     }
 
@@ -219,17 +219,17 @@ mod tests {
         let has = |l: &str| { let page = read(&dir); assert!(page.lines().any(|o| o == l), "{l}\n{page}") };
         has("glories_up 1");
         has("glories_database_ok 1");
-        has("glories_open_minutes{project=\"radio\",owner=\"agent\"} 120");
+        has("glories_open_minutes{mission=\"radio\",owner=\"agent\"} 120");
         s.change(&Change::Closed("radio-1".into(), None)).unwrap();
-        has("glories_open_items{project=\"radio\",owner=\"you\"} 0");
-        has("glories_finished_total{project=\"radio\",owner=\"you\",by=\"claude\"} 1");
-        has("glories_finished_minutes_total{project=\"radio\",owner=\"you\",by=\"claude\"} 30");
+        has("glories_open_glories{mission=\"radio\",owner=\"you\"} 0");
+        has("glories_finished_total{mission=\"radio\",owner=\"you\",by=\"claude\"} 1");
+        has("glories_finished_minutes_total{mission=\"radio\",owner=\"you\",by=\"claude\"} 30");
         // Resizing or reopening it later doesn't change what was done.
         s.change(&Change::Sized("radio-1".into(), 90)).unwrap();
         s.change(&Change::Reopened("radio-1".into(), vec![])).unwrap();
-        has("glories_finished_minutes_total{project=\"radio\",owner=\"you\",by=\"claude\"} 30");
+        has("glories_finished_minutes_total{mission=\"radio\",owner=\"you\",by=\"claude\"} 30");
         s.change(&Change::Closed("radio-1".into(), None)).unwrap();
-        has("glories_finished_minutes_total{project=\"radio\",owner=\"you\",by=\"claude\"} 120");
+        has("glories_finished_minutes_total{mission=\"radio\",owner=\"you\",by=\"claude\"} 120");
         assert!(!read(&dir).contains("Secret"));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -254,10 +254,10 @@ mod tests {
         let (dir, s) = planner("no");
         assert!(s.change(&Change::Closed("radio-9".into(), None)).is_err());
         assert!(!dir.join("errors.jsonl").exists());
-        std::fs::write(dir.join("cards/tv.md"), " ").unwrap();
+        std::fs::write(dir.join("missions/tv.md"), " ").unwrap();
         std::thread::sleep(Duration::from_millis(350));
         s.sync().unwrap();
-        assert!(read(&dir).contains("glories_errors_total{kind=\"card\"} 1\n"));
+        assert!(read(&dir).contains("glories_errors_total{kind=\"mission\"} 1\n"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

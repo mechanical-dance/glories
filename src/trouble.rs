@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const KINDS: [&str; 8] = ["database", "files", "card", "backup", "calendar", "words", "metrics", "crash"];
+pub const KINDS: [&str; 8] = ["database", "files", "mission", "backup", "calendar", "words", "metrics", "crash"];
 /// The file starts over at this size, and the one before it is kept.
 const FULL: u64 = 1 << 20;
 
@@ -35,9 +35,9 @@ pub fn note(kind: &str, what: &str) {
     let _ = fs::OpenOptions::new().create(true).append(true).open(file).and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
 }
 
-/// How many of each kind are on record.
+/// How many of each kind are on record. Lines from before 0.3.0 call a mission a card.
 pub fn count(dir: &Path) -> Vec<(&'static str, usize)> {
     let text = ["errors.old.jsonl", "errors.jsonl"].map(|f| fs::read(dir.join(f)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()).concat();
     let kinds: Vec<String> = text.lines().filter_map(|l| Some(serde_json::from_str::<serde_json::Value>(l).ok()?["kind"].as_str()?.to_string())).collect();
-    KINDS.iter().map(|k| (*k, kinds.iter().filter(|o| o == k).count())).collect()
+    KINDS.iter().map(|k| (*k, kinds.iter().filter(|o| o == k || (*k == "mission" && *o == "card")).count())).collect()
 }
