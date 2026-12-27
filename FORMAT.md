@@ -99,7 +99,7 @@ One copy of the database a day in `backups/`, the newest 14 kept. To go back, qu
 
 ## People
 
-`contacts/people` reads the names in the Mac's contacts for the `@` list: names only, kept in memory, and only when glories itself started it. macOS asks once, the first time glories opens. Build it with `contacts/build.sh`; after a rebuild macOS asks again. Projects win when a name is the same, and people who share a first name get part of their last name (`@ana`, `@ana-s`).
+`contacts/people` reads the names in the Mac's contacts for the `@` list: names only, kept in memory, and only when glories itself started it. macOS asks once, the first time glories opens. Build it with `contacts/build.sh`; after a rebuild macOS asks again. Missions win when a name is the same, and people who share a first name get part of their last name (`@ana`, `@ana-s`).
 
 ## The day's text
 
