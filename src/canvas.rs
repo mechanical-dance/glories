@@ -11,6 +11,12 @@ pub type C = [f32; 3];
 pub const BOLD: u8 = 1;
 pub const ITAL: u8 = 2;
 pub const STRIKE: u8 = 4;
+/// Bits 3..7 of the style byte carry a (hyper)link's id for this frame (0 is no link; `App::link_id`
+/// hands them out, up to 31), so a wrapped link stays one id across the rows it lands on once drawn,
+/// underlined, and opened on command+click.
+const LINK_MASK: u8 = 0b1111_1000;
+pub fn link_id(style: u8) -> u8 { style >> 3 }
+pub fn with_link(style: u8, id: u8) -> u8 { (style & !LINK_MASK) | (id.min(31) << 3) }
 
 /// Letters that each have their own colour and style.
 pub type Ink = Vec<(char, C, u8)>;
@@ -44,6 +50,8 @@ pub struct Canvas {
     pub w: i32,
     pub h: i32,
     pub px: Vec<Px>,
+    /// (Hyper)links drawn this frame, by id (1-based; index 0 is id 1). `App::link_id` hands out the ids.
+    pub hrefs: Vec<String>,
 }
 
 /// Letters of a card, laid out flat before the card is posed.
@@ -91,7 +99,7 @@ pub fn round_box(u: f32, v: f32, hw: f32, hh: f32, r: f32) -> f32 {
 impl Canvas {
     pub fn new(w: i32, h: i32) -> Self {
         let px = Px { half: [[0.0; 3]; 2], ch: ' ', fg: [255.0; 3], style: 0 };
-        Self { w, h, px: vec![px; (w * h) as usize] }
+        Self { w, h, px: vec![px; (w * h) as usize], hrefs: vec![] }
     }
 
     /// Repaint every pixel from its position (x, y in pixels; a row is two pixels tall).
@@ -240,6 +248,7 @@ impl Canvas {
                     m.set(Modifier::BOLD, p.style & BOLD != 0);
                     m.set(Modifier::ITALIC, p.style & ITAL != 0);
                     m.set(Modifier::CROSSED_OUT, p.style & STRIKE != 0);
+                    m.set(Modifier::UNDERLINED, link_id(p.style) != 0);
                     let bg = mix(p.half[0], p.half[1], 0.5);
                     cell.set_char(p.ch).set_style(Style::new().fg(rgb(p.fg, 0)).bg(rgb(bg, 0)).add_modifier(m));
                 }
