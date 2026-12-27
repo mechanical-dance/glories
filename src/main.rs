@@ -4,6 +4,7 @@ mod canvas;
 mod card;
 mod command;
 mod data;
+mod input;
 mod jump;
 mod metrics;
 mod outside;
@@ -55,7 +56,7 @@ const RISE: f32 = 1.5;
 enum Target { Now(usize), About(usize), Item(usize), Step(usize, usize), Note(usize), NewItem(usize), NewStep(usize) }
 use Target::*;
 
-struct Edit { target: Target, text: Vec<char>, cur: usize, pick: usize }
+struct Edit { target: Target, text: Vec<char>, cur: usize, pick: usize, wrap: std::cell::Cell<usize> }
 
 /// One line of the notes: a note, or a point under one. A note and its points share a hue.
 struct Line { text: String, depth: usize, hue: usize }
@@ -841,14 +842,14 @@ impl App {
             Note(n) => self.notes[n].text.chars().collect(),
             _ => vec![],
         };
-        self.edit = Some(Edit { cur: text.len(), target, text, pick: 0 });
+        self.edit = Some(Edit { cur: text.len(), target, text, pick: 0, wrap: Default::default() });
     }
 
-    /// Keep what was typed. Anything left empty stays as it was.
+    /// Keep what was typed. Anything left empty stays as it was, except a tagline or about, which can be cleared.
     fn keep(&mut self) {
         let Some(e) = self.edit.take() else { return };
         let typed = e.text.iter().collect::<String>().trim().to_string();
-        if typed.is_empty() { return }
+        if typed.is_empty() && !matches!(e.target, Now(_) | About(_)) { return }
         match e.target {
             Now(p) => { self.projects[p].now = typed.clone(); self.send(Change::Now(self.projects[p].key.clone(), typed)); }
             About(p) => { self.projects[p].about = typed.clone(); self.send(Change::About(self.projects[p].key.clone(), typed)); }
@@ -1022,26 +1023,15 @@ impl App {
 
     // ── Keys ───────────────────────────────────────────────────────────────
 
-    fn type_key(&mut self, k: KeyCode, ctrl: bool) {
+    fn type_key(&mut self, k: KeyCode, m: KeyModifiers) {
         use KeyCode::*;
         let (from, hints) = self.suggest();
         let e = self.edit.as_mut().unwrap();
+        let wrap = e.wrap.get();
+        if input::edit(&mut e.text, &mut e.cur, k, m) { e.pick = 0; return }
+        // Up and Down move through wrapped text first; only past its top or bottom do they cycle hints or change note.
+        if matches!(k, Up | Down) && hints.is_empty() && input::vertical(&e.text, &mut e.cur, k == Down, wrap) { return }
         match k {
-            Char('a') if ctrl => e.cur = 0,
-            Char('e') if ctrl => e.cur = e.text.len(),
-            Char('u') if ctrl => { e.text.drain(..e.cur); e.cur = 0 }
-            Char('w') if ctrl => {
-                let end = e.cur;
-                while e.cur > 0 && e.text[e.cur - 1] == ' ' { e.cur -= 1 }
-                while e.cur > 0 && e.text[e.cur - 1] != ' ' { e.cur -= 1 }
-                e.text.drain(e.cur..end);
-            }
-            Char(c) if !ctrl => { e.text.insert(e.cur, c); e.cur += 1; e.pick = 0 }
-            Backspace if e.cur > 0 => { e.cur -= 1; e.text.remove(e.cur); e.pick = 0 }
-            Left => e.cur = e.cur.saturating_sub(1),
-            Right => e.cur = (e.cur + 1).min(e.text.len()),
-            Home => e.cur = 0,
-            End => e.cur = e.text.len(),
             Down if !hints.is_empty() => e.pick = (e.pick + 1) % hints.len(),
             Up if !hints.is_empty() => e.pick = (e.pick + hints.len() - 1) % hints.len(),
             Tab | Enter if !hints.is_empty() => {
@@ -1060,7 +1050,16 @@ impl App {
         }
     }
 
-    fn key(&mut self, k: KeyCode, ctrl: bool) {
+    fn key(&mut self, k: KeyCode, ctrl: bool) { self.press(k, if ctrl { KeyModifiers::CONTROL } else { KeyModifiers::NONE }) }
+
+    /// Pasted text goes into whatever is being typed, as text.
+    fn paste(&mut self, s: &str) {
+        if let Some(e) = &mut self.edit { input::insert(&mut e.text, &mut e.cur, s); e.pick = 0 }
+        else if let Some(search) = &mut self.search { search.paste(s) }
+    }
+
+    /// A key with the modifiers the terminal sent with it.
+    fn press(&mut self, k: KeyCode, m: KeyModifiers) {
         use KeyCode::*;
         if self.bye.is_some() { self.quit = true; return }
         // Typing cuts the hello short.
@@ -1071,8 +1070,8 @@ impl App {
         // While typing, a question mark is just a question mark, unless a note is still empty.
         let asks = match &self.edit { None => self.search.is_none(), Some(e) => matches!(e.target, Note(_)) && e.text.is_empty() };
         if k == F(1) || (k == Char('?') && asks) { self.help = Some(self.now); return }
-        if self.edit.is_some() { return self.type_key(k, ctrl) }
-        if self.search.is_some() { return self.search_key(k, ctrl) }
+        if self.edit.is_some() { return self.type_key(k, m) }
+        if self.search.is_some() { return self.search_key(k, m) }
         if let Some(o) = &self.offer {
             let item = o.item;
             match k {
@@ -1293,6 +1292,7 @@ impl App {
     /// Draw the open editor into a card; returns the next free row.
     fn typed_into(&self, f: &mut Face, m: &mut Marks, x: i32, y: i32, w: usize) -> i32 {
         let mut y = y;
+        if let Some(e) = &self.edit { e.wrap.set(w) }
         for l in chunks(&self.typed(), w) {
             if let Some(at) = l.iter().position(|c| c.0 == '▏') {
                 m.caret = Some((x + l[..at].iter().map(|c| wide(c.0)).sum::<i32>(), y));
@@ -1315,12 +1315,18 @@ impl App {
         f.right(1, &moved, faint);
         f.put(3, 3, &project.name, text, true);
         let mut y = 5;
-        if big && self.editing(Now(p)) { y = self.typed_into(&mut f, &mut m, 3, y, inner) } else {
+        // Without a tagline there's no row for it, only a hint while the cursor is there.
+        if big && self.editing(Now(p)) { y = self.typed_into(&mut f, &mut m, 3, y, inner) } else if project.now.is_empty() {
+            if big && self.cursor == Now(p) { f.put(3, y, "no tagline", faint, false); y += 1 }
+        } else {
             for l in flow(&self.rich(&project.now, if big && self.cursor == Now(p) { text } else { soft }), inner).iter().take(3) { f.ink(3, y, l, false); y += 1 }
         }
-        y += 1;
-        if big && (h > 22 || self.cursor == About(p)) {
-            if self.editing(About(p)) { y = self.typed_into(&mut f, &mut m, 3, y, inner.min(72)) } else {
+        if y > 5 { y += 1 }
+        if big && (h > 22 || self.cursor == About(p)) && (!project.about.is_empty() || self.cursor == About(p)) {
+            if self.editing(About(p)) { y = self.typed_into(&mut f, &mut m, 3, y, inner.min(72)) } else if project.about.is_empty() {
+                f.put(3, y, "nothing about it yet", faint, false);
+                y += 1;
+            } else {
                 for l in flow(&self.rich(&project.about, if self.cursor == About(p) { text } else { faint }), inner.min(72)) { f.ink(3, y, &l, false); y += 1 }
             }
             y += 1;
@@ -1442,6 +1448,7 @@ impl App {
             let room = (lw - x - 2).max(6) as usize;
             let hue = note_hue(line.hue);
             let typing = self.editing(Note(n));
+            if typing { if let Some(e) = &self.edit { e.wrap.set(room) } }
             let lines = if typing { chunks(&self.typed(), room) } else {
                 flow(&self.rich(&line.text, if line.depth == 0 { soft } else { mix(soft, faint, 0.3) }), room)
             };
@@ -1521,11 +1528,12 @@ impl App {
         if self.notes_open {
             ("notes", vec![
                 ("enter", "new line"), ("tab", "sub-point, at the start of a line"), ("shift+tab", "back out a level"),
-                ("↑ ↓", "other lines"), ("@", "mention a project or a person"), ("#", "link a work item"), ("tab  esc", "put the notes away"), ("", ""),
+                ("↑ ↓", "other lines"), ("@", "mention a project or a person"), ("#", "link a work item"), ("tab  esc", "put the notes away"),
+                ("alt ← →", "word by word; alt ⌫ deletes a word"), ("ctrl a e k u w", "line start, end, cut to end, clear to start, delete word"), ("", ""),
                 ("**bold**", ""), ("_slanted_", "or *slanted*"), ("`code`", ""), ("~~gone~~", ""),
             ])
         } else if self.search.is_some() {
-            ("Search", vec![("a-z", "words, or parts of them, in any order"), ("↑ ↓", "choose"), ("enter", "go there"), ("esc", "never mind")])
+            ("Search", vec![("a-z", "words, or parts of them, in any order"), ("↑ ↓", "choose"), ("enter", "go there"), ("alt ← →  alt ⌫", "word by word; alt ⌫ deletes a word"), ("esc", "never mind")])
         } else if self.offer.is_some() {
             ("Gimme: a short putt, 15 minutes or less", vec![("← →", "other small things"), ("space", "done"), ("esc", "not now")])
         } else if self.open {
@@ -2019,9 +2027,15 @@ fn main() -> std::io::Result<()> {
     }
     let chosen = profile(name).unwrap_or_else(|e| fail(e));
     let mut term = ratatui::init();
+    // Pasted text arrives as one event, not as keys.
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::EnableBracketedPaste);
     // A crash goes on record too, and then as usual.
     let usual = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |p| { trouble::note("crash", &p.to_string()); usual(p) }));
+    std::panic::set_hook(Box::new(move |p| {
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::DisableBracketedPaste);
+        trouble::note("crash", &p.to_string());
+        usual(p)
+    }));
     let mut app = App::new(chosen);
     if let Some((dir, _)) = source::places(name) {
         app.outside = Some(outside::watch(&dir.join("settings")));
@@ -2054,16 +2068,18 @@ fn main() -> std::io::Result<()> {
             last = Instant::now();
             app.tick(if moving { dt.min(0.06) } else { 0.0 });
             if ready {
-                if let Event::Key(k) = event::read()? {
-                    if k.kind != KeyEventKind::Release {
-                        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-                        if ctrl && k.code == KeyCode::Char('c') { app.quit = true } else { app.key(k.code, ctrl) }
+                match event::read()? {
+                    Event::Key(k) if k.kind != KeyEventKind::Release => {
+                        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') { app.quit = true } else { app.press(k.code, k.modifiers) }
                     }
+                    Event::Paste(s) => app.paste(&s),
+                    _ => {}
                 }
             }
         }
         Ok(())
     })();
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -2079,6 +2095,28 @@ mod tests {
             app.key(match c { '\t' => KeyCode::Tab, '\n' => KeyCode::Enter, '\x1b' => KeyCode::Esc, '↓' => KeyCode::Down, '↑' => KeyCode::Up, c => KeyCode::Char(c) }, false);
             app.draw(120, 40);
         }
+    }
+
+    #[test]
+    fn a_tagline_can_be_cleared_and_added_again() {
+        let mut app = app("demo");
+        app.start(Now(0));
+        app.press(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        play(&mut app, "\n");
+        assert_eq!(app.projects[0].now, "");
+        // Its row is gone from the card, too; the first glory moves up.
+        let top = |app: &App, big| app.face(0, 80, 40, big).1.spots.iter().map(|s| s.2).min().unwrap();
+        app.cursor = NewItem(0);
+        let cleared = (top(&app, true), top(&app, false));
+        app.projects[0].now = "words".into();
+        assert_eq!((top(&app, true), top(&app, false)), (cleared.0 + 2, cleared.1 + 2));
+        app.projects[0].now.clear();
+        app.start(Now(0));
+        assert_eq!(app.edit.as_ref().unwrap().text.len(), 0);
+        // A pasted line break becomes a space, and the text is kept when enter is pressed.
+        app.paste("radio\ncheck");
+        play(&mut app, "\n");
+        assert_eq!(app.projects[0].now, "radio check");
     }
 
     #[test]

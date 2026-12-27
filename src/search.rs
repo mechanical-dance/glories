@@ -4,8 +4,12 @@ use super::*;
 
 const ROWS: usize = 10;
 
-pub struct Search { text: String, pick: usize, pub at: f32 }
-impl Search { pub fn new(at: f32) -> Self { Self { text: String::new(), pick: 0, at } } }
+pub struct Search { text: Vec<char>, cur: usize, pick: usize, pub at: f32 }
+impl Search {
+    pub fn new(at: f32) -> Self { Self { text: vec![], cur: 0, pick: 0, at } }
+    /// Pasted text is typed in at the cursor, as text.
+    pub fn paste(&mut self, s: &str) { input::insert(&mut self.text, &mut self.cur, s); self.pick = 0 }
+}
 
 /// How well one typed word fits: 0 starts a word, 1 is inside one, 2 has its letters in order within one.
 fn fit(q: &str, text: &str) -> Option<usize> {
@@ -54,17 +58,13 @@ impl App {
         hits.into_iter().map(|h| h.1).collect()
     }
 
-    pub fn search_key(&mut self, k: KeyCode, ctrl: bool) {
+    pub fn search_key(&mut self, k: KeyCode, m: KeyModifiers) {
         use KeyCode::*;
         let Some(s) = &mut self.search else { return };
         match k {
             Esc => return self.search = None,
-            Char('u') if ctrl => s.text.clear(),
-            Char('w') if ctrl => { let keep = s.text.trim_end().rfind(' ').map_or(0, |i| i + 1); s.text.truncate(keep) }
-            Char(c) if !ctrl => s.text.push(c),
-            Backspace => { s.text.pop(); }
             Up | Down | Enter => {
-                let (typed, pick) = (s.text.clone(), s.pick);
+                let (typed, pick) = (s.text.iter().collect::<String>(), s.pick);
                 let hits = self.hits(&typed);
                 let n = hits.len();
                 if n == 0 { return }
@@ -73,9 +73,8 @@ impl App {
                 if let Some(s) = &mut self.search { s.pick = (pick + if k == Down { 1 } else { n - 1 }) % n }
                 return;
             }
-            _ => return,
+            _ => { if input::edit(&mut s.text, &mut s.cur, k, m) { s.pick = 0 } }
         }
-        s.pick = 0;
     }
 
     /// Open the card something is on, with the cursor there, whatever was filtered out or put away.
@@ -105,18 +104,20 @@ impl App {
         let t = ease((self.now - s.at) / 0.45);
         cv.dim(hex(0x10171C), 0.72 * t);
         let (text, soft, faint) = (hex(TEXT), hex(SOFT), hex(FAINT));
-        let hits = self.hits(&s.text);
+        let typed: String = s.text.iter().collect();
+        let hits = self.hits(&typed);
         let rows = ROWS.min((h - 7).max(1) as usize);
         let (sw, sh) = (72.min(w - 4), rows as i32 + 5);
         let inner = (sw - 6).max(8) as usize;
         let mut f = Face::new(sw, sh);
-        // The end of a long line is where you're typing.
-        let over = s.text.chars().count().saturating_sub(inner.saturating_sub(8));
-        let mut line: Ink = s.text.chars().skip(over).map(|c| (c, text, 0)).collect();
-        line.push(('▏', hex(GOLD), 0));
+        // The caret is where you're typing; a long line scrolls to keep it on show.
+        let mut shown = s.text.clone();
+        shown.insert(s.cur, '▏');
+        let over = (s.cur + 1).saturating_sub(inner.saturating_sub(8));
+        let mut line: Ink = shown.iter().skip(over).map(|&c| (c, if c == '▏' { hex(GOLD) } else { text }, 0)).collect();
         if s.text.is_empty() { line.extend(plain("search", faint)) }
         f.ink(3, 1, &line, false);
-        if !s.text.trim().is_empty() { f.right(1, &hits.len().to_string(), faint) }
+        if !typed.trim().is_empty() { f.right(1, &hits.len().to_string(), faint) }
         let pick = s.pick.min(hits.len().saturating_sub(1));
         let from = (pick + 1).saturating_sub(rows);
         let name = |t: &Target| match *t { Item(i) | Step(i, _) => self.id(i), Now(p) => self.projects[p].key.clone(), _ => String::new() };
