@@ -1334,7 +1334,13 @@ impl App {
         let tall = |i: usize| if big && self.unfolded(i) {
             let it = &self.items[i];
             let words: usize = it.detail.iter().map(|d| flow(&self.rich(d, faint), inner.saturating_sub(4).clamp(10, 72)).len()).sum();
-            gap + (words + it.steps.len() + self.editing(NewStep(i)) as usize) as i32
+            let steps: usize = it.steps.iter().enumerate().map(|(k, s)| if self.editing(Step(i, k)) {
+                chunks(&self.typed(), inner - 6).len()
+            } else {
+                flow(&self.rich(&s.text, faint), inner - 6).len()
+            }).sum();
+            let new_step = if self.editing(NewStep(i)) { chunks(&self.typed(), inner - 6).len() } else { 0 };
+            gap + (words + steps + new_step) as i32
         } else { gap };
         let adding = if big && self.editing(NewItem(p)) { 2 } else { 0 };
         let whole = items.iter().map(|&i| tall(i)).sum::<i32>() - (gap - 1) + adding <= room;
@@ -1383,12 +1389,21 @@ impl App {
                 for (k, s) in it.steps.iter().enumerate() {
                     if y >= h - 2 { break }
                     let on = self.cursor == Step(i, k);
-                    f.put(5, y, self.mark(s.done, true, on), a, on);
-                    m.spots.push((Step(i, k), 5, y));
-                    if self.editing(Step(i, k)) { y = self.typed_into(&mut f, &mut m, 7, y, inner - 6) } else {
-                        let ink = clip(self.rich(&s.text, if on { text } else { mix(soft, faint, 0.4) }), inner - 6);
-                        f.ink(7, y, &self.swept(ink, s.done), on);
-                        y += 1;
+                    if self.editing(Step(i, k)) {
+                        f.put(5, y, self.mark(s.done, true, on), a, on);
+                        m.spots.push((Step(i, k), 5, y));
+                        y = self.typed_into(&mut f, &mut m, 7, y, inner - 6);
+                    } else {
+                        let lines = flow(&self.rich(&s.text, if on { text } else { mix(soft, faint, 0.4) }), inner - 6);
+                        for (li, l) in lines.iter().enumerate() {
+                            if y >= h - 2 { break }
+                            if li == 0 {
+                                f.put(5, y, self.mark(s.done, true, on), a, on);
+                                m.spots.push((Step(i, k), 5, y));
+                            }
+                            f.ink(7, y, &self.swept(l.clone(), s.done), on);
+                            y += 1;
+                        }
                     }
                 }
                 if self.editing(NewStep(i)) {
@@ -2677,5 +2692,99 @@ mod tests {
             app.draw(w, h);
             for k in "\n\t#c\x1b\x1bgq".chars() { play(&mut app, &k.to_string()); app.tick(0.1); app.draw(w, h); }
         }
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+    fn app(name: &str) -> App { App::new(profile(name).unwrap()) }
+
+    fn rows(f: &Face) -> Vec<String> {
+        let mut out = vec![vec![' '; f.w as usize]; f.h as usize];
+        for l in &f.letters { out[l.1 as usize][l.0 as usize] = l.2; }
+        out.into_iter().map(|r| r.into_iter().collect::<String>()).collect()
+    }
+
+    fn face_rows(app: &App, p: usize, w: i32, h: i32) -> Vec<String> { rows(&app.face(p, w, h, true).0) }
+
+    #[test]
+    fn a_long_step_shows_all_its_words_over_several_rows() {
+        let mut app = app("demo");
+        let i = app.items.iter().position(|it| {
+            if it.done.is_some() || !it.steps.is_empty() { return false }
+            let order = app.project_items(it.project);
+            let pos = order.iter().position(|&j| j == app.items.iter().position(|x| std::ptr::eq(x, it)).unwrap()).unwrap();
+            order[pos + 1..].iter().any(|&j| app.items[j].done.is_none())
+        }).unwrap();
+        app.items[i].steps.push(data::Step { text: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".into(), done: None });
+        app.cursor = Item(i);
+        let rs = face_rows(&app, app.items[i].project, 70, 30);
+        let text: String = rs.join("\n");
+        for w in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima"] {
+            assert!(text.contains(w), "{w}");
+        }
+        let first = rs.iter().position(|r| r.contains("alpha")).unwrap();
+        let last = rs.iter().position(|r| r.contains("lima")).unwrap();
+        assert!(last > first, "one row: {rs:?}");
+    }
+
+    #[test]
+    fn a_finished_long_step_is_struck_through_on_each_row() {
+        let mut app = app("demo");
+        let i = app.items.iter().position(|it| {
+            if it.done.is_some() || !it.steps.is_empty() { return false }
+            let order = app.project_items(it.project);
+            let pos = order.iter().position(|&j| j == app.items.iter().position(|x| std::ptr::eq(x, it)).unwrap()).unwrap();
+            order[pos + 1..].iter().any(|&j| app.items[j].done.is_none())
+        }).unwrap();
+        app.items[i].steps.push(data::Step { text: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".into(), done: Some(app.now - 2.0) });
+        app.cursor = Item(i);
+        let (f, _) = app.face(app.items[i].project, 70, 30, true);
+        // Only the rows that carry the step's words.
+        let rs = rows(&f);
+        let first = rs.iter().position(|r| r.contains("alpha")).unwrap();
+        let last = rs.iter().rposition(|r| r.contains("lima")).unwrap();
+        for y in first..=last {
+            let struck = f.letters.iter().filter(|l| l.1 as usize == y && l.0 >= 7 && l.2 != ' ').all(|l| l.4 & STRIKE != 0);
+            assert!(struck, "row {y}");
+        }
+    }
+
+    #[test]
+    fn a_short_step_takes_one_row() {
+        let mut app = app("demo");
+        let i = app.items.iter().position(|it| {
+            if it.done.is_some() || !it.steps.is_empty() { return false }
+            let order = app.project_items(it.project);
+            let pos = order.iter().position(|&j| j == app.items.iter().position(|x| std::ptr::eq(x, it)).unwrap()).unwrap();
+            order[pos + 1..].iter().any(|&j| app.items[j].done.is_none())
+        }).unwrap();
+        app.items[i].steps.push(data::Step { text: "short".into(), done: None });
+        app.cursor = Item(i);
+        let rs = face_rows(&app, app.items[i].project, 70, 30);
+        let first = rs.iter().position(|r| r.contains("short")).unwrap();
+        assert!(!rs[first + 1].contains("short"));
+    }
+
+    #[test]
+    fn a_long_step_does_not_overlap_following_items() {
+        let mut app = app("demo");
+        let i = app.items.iter().position(|it| {
+            if it.done.is_some() || !it.steps.is_empty() { return false }
+            let order = app.project_items(it.project);
+            let pos = order.iter().position(|&j| j == app.items.iter().position(|x| std::ptr::eq(x, it)).unwrap()).unwrap();
+            order[pos + 1..].iter().any(|&j| app.items[j].done.is_none())
+        }).unwrap();
+        let p = app.items[i].project;
+        let order = app.project_items(p);
+        let pos = order.iter().position(|&j| j == i).unwrap();
+        let next = order[pos + 1..].iter().copied().find(|&j| app.items[j].done.is_none()).unwrap();
+        app.items[i].steps.push(data::Step { text: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".into(), done: None });
+        app.cursor = Item(i);
+        let rs = face_rows(&app, p, 70, 40);
+        let step_last = rs.iter().rposition(|r| r.contains("lima")).unwrap();
+        let next_row = rs.iter().position(|r| r.contains(app.items[next].text.split_whitespace().next().unwrap())).unwrap();
+        assert!(next_row > step_last, "step ends at {step_last}, next at {next_row}");
     }
 }
