@@ -5,9 +5,10 @@
 //! notes with the same file names, a `links: FOLDER` line in the settings says which.
 
 use crate::card::{field, front};
+use chrono::{Local, TimeZone};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Where a project's work is, and which agent starts on it.
 #[derive(Default, Debug, PartialEq)]
@@ -30,26 +31,41 @@ pub fn repo(dir: &Path, key: &str) -> Result<String, String> {
     let editor = ["VISUAL", "EDITOR"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.trim().is_empty())).ok_or("Set EDITOR first, so glories knows what to open it with.")?;
     let mut words: Vec<&str> = editor.split_whitespace().collect();
     words.push(".");
-    tab(&repo, &words)?;
+    let pane = tab(&repo)?;
+    run(&pane, &words)?;
     Ok("The repo is open in a new tab.".into())
 }
 
-/// Pick up the last of these sessions, unless it's still open somewhere.
-pub fn resume(known: &[Known]) -> Result<String, String> {
+/// Pick up the last of these sessions, unless it's still open somewhere. `history` is the whole mission's history,
+/// oldest first (`Store::history`), so the prefilled message can say what changed since this session last ran.
+pub fn resume(dir: &Path, known: &[Known], job: &Job, history: &[String]) -> Result<String, String> {
     let home = home();
     if known.is_empty() { return Err("No session on this yet. n starts one.".into()) }
     let s = last(on_disk(&home), known).ok_or("Its session isn't saved yet, or it's gone by now.")?;
     if open(&home, &s) { return Err("Its session is still open somewhere, so it's not opened twice.".into()) }
     let at = started_in(&s.file).filter(|d| d.is_dir()).ok_or("The folder its session worked in is gone.")?;
-    tab(&at, &[s.agent, "--resume", &s.id])?;
-    Ok("Your session is open in a new tab.".into())
+    let since: Vec<String> = history.iter().filter(|l| l.as_str() > s.stamp().as_str()).cloned().collect();
+    let notes = links(&home, dir, &job.key).notes;
+    let pane = tab(&at)?;
+    run(&pane, &[s.agent, "--resume", &s.id])?;
+    Ok(fill(&pane, &s.id, &message(job, notes.as_deref(), Some(&since)), "Your session is open in a new tab."))
+}
+/// Put the prompt in once the agent is ready for it. The session is open either way, so without it that's no failure.
+fn fill(pane: &str, id: &str, text: &str, said: &str) -> String {
+    match wait(pane, id, Duration::from_secs(20)).and_then(|_| offer(pane, text)) { Ok(()) => said.into(), Err(e) => e }
 }
 fn last(all: Vec<Session>, known: &[Known]) -> Option<Session> {
     all.into_iter().filter(|s| known.iter().any(|(_, a, id)| a == s.agent && *id == s.id)).max_by_key(|s| s.at)
 }
 
-/// What a new session is for: `name` like `radio-1 Design a dial`, the goal, and the project's card as it is now.
-pub struct Job { pub key: String, pub item: String, pub name: String, pub goal: String }
+/// A glory a session is on: its reference (`radio-1`), its own number, its text and detail, and its steps.
+#[derive(Clone, Debug)]
+pub struct Glory { pub item: String, pub n: u32, pub text: String, pub detail: Vec<String>, pub steps: Vec<(String, bool)> }
+
+/// What a session is for: the mission (name and what it's for), the glory it's on (or none for the mission as a whole),
+/// and the mission's open glories, so the agent has something to go by.
+#[derive(Clone, Debug)]
+pub struct Job { pub key: String, pub mission: String, pub about: String, pub name: String, pub glory: Option<Glory>, pub open: Vec<Glory> }
 
 /// Which agent a project starts with, and a new id for its session. An `agent:` line on the card says so, or one in the settings.
 pub fn plan(dir: &Path, key: &str) -> Result<(String, String), String> {
@@ -62,30 +78,62 @@ pub fn plan(dir: &Path, key: &str) -> Result<(String, String), String> {
     let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
     Ok((agent, [&hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]].join("-")))
 }
-/// Start it, with the item as its goal and the card to go by.
+/// Start it, opening in its input box, editable and not sent, so a model and other settings can still be chosen.
 pub fn start(dir: &Path, job: &Job, agent: &str, id: &str) -> Result<String, String> {
     let home = home();
     let links = links(&home, dir, &job.key);
     // Without a repo yet, the folder with the project's notes will do.
     let at = links.repo.clone().or_else(|| links.notes.as_ref()?.parent().map(PathBuf::from)).filter(|d| d.is_dir()).ok_or("This card doesn't say where its repo is. A `repo: ~/path` line at its top will do.")?;
-    let words = command(agent, id, job, &brief(dir, &links, job));
-    tab(&at, &words.iter().map(String::as_str).collect::<Vec<_>>())?;
-    Ok("It's started in a new tab.".into())
+    let pane = tab(&at)?;
+    run(&pane, &command(agent, id, job).iter().map(String::as_str).collect::<Vec<_>>())?;
+    Ok(fill(&pane, id, &message(job, links.notes.as_deref(), None), "It's open in a new tab. The prompt is yours to send."))
 }
-fn command(agent: &str, id: &str, job: &Job, brief: &str) -> Vec<String> {
+/// `--session-id` alone is enough for glories to find the session again later; no goal mode, no appended system
+/// prompt, so the model and the rest of the settings are still the agent's own to choose before anything runs.
+fn command(agent: &str, id: &str, job: &Job) -> Vec<String> {
     let mut words: Vec<String> = agent.split_whitespace().map(String::from).collect();
     let omp = words[0] == "omp";
     words.push(format!("--session-id={id}"));
-    words.push(format!("--append-system-prompt={brief}"));
-    if omp { words.push(format!("--goal={}", job.goal)) } else { words.extend([format!("--name={}", job.name), format!("/goal {}", job.goal)]) }
+    if !omp { words.push(format!("--name={}", job.name)) } // omp names its own sessions.
     words
 }
-fn brief(dir: &Path, links: &Links, job: &Job) -> String {
-    let card = card(dir, &job.key).map(|c| c.1).unwrap_or_default();
-    let notes = links.notes.as_ref().and_then(|f| Some(format!("\nMore about the project, from {}:\n\n{}\n", f.display(), std::fs::read_to_string(f).ok()?))).unwrap_or_default();
-    format!("The user started this session from glories, their planner, to work on #{item}. The project's card:\n\n{card}\n{notes}\n\
-        Stay with #{item}. If you move on to another item, run `glories on ITEM`, so this session is found under it. When something is finished and checked, \
-        run `glories done ITEM`, or `glories done ITEM STEP` for one step. Leave an item open if the user still has to do or check something.\n", item = job.item)
+/// The prompt a session opens with, or opens with again on resume, with `since` added at the top for what changed.
+fn message(job: &Job, notes: Option<&Path>, since: Option<&[String]>) -> String {
+    let mut out = String::new();
+    if let Some(lines) = since {
+        out += "Picking this session back up. Since it last ran:\n";
+        if lines.is_empty() { out += "- nothing yet\n" } else { for l in lines { out += &format!("- {l}\n") } }
+        out += "\n";
+    }
+    if job.about.trim().is_empty() {
+        out += &format!("Mission: {}\n", job.mission);
+    } else {
+        out += &format!("Mission: {} — {}\n", job.mission, job.about);
+    }
+    if job.glory.is_none() && !job.open.is_empty() {
+        out += "Open glories:\n";
+        for g in &job.open { out += &format!("- {} {}\n", g.item, g.text) }
+    }
+    match &job.glory {
+        Some(g) => {
+            out += &format!("Glory #{}: {}\n", g.item, g.text);
+            for d in &g.detail { out += &format!("{d}\n") }
+            if !g.steps.is_empty() {
+                out += "Steps:\n";
+                for (t, done) in &g.steps { out += &format!("- [{}] {t}\n", if *done { 'x' } else { ' ' }) }
+            }
+            let next = g.steps.iter().find(|(_, done)| !done).map(|(t, _)| t.as_str());
+            out += &format!("Next: {}\n", next.unwrap_or("the glory itself; no open steps are left"));
+        }
+        None => out += "No single glory is picked; this session is on the mission as a whole.\n",
+    }
+    out += &format!("Notes: {}\n", notes.map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()));
+    out += "Finished means it's done and checked, or only the user's part is left and they know what that is.\n";
+    match &job.glory {
+        Some(g) => out += &format!("Run `glories done {}`, or `glories done {} STEP` for one step, once that's so. If you move on to another glory, run `glories on GLORY`, so this session is found under it instead.\n", g.item, g.item),
+        None => out += &format!("Run `glories on {k}-N` when you start on a glory, so this session is found under it, and `glories done {k}-N` for each glory you finish, or `glories done {k}-N STEP` for one step.\n", k = job.key),
+    }
+    out
 }
 
 /// Days until each item's newest session is deleted. Claude Code does that after a while; omp keeps its sessions.
@@ -111,6 +159,11 @@ fn keep(home: &Path) -> i64 {
 impl Session {
     fn days(&self, keep: i64) -> Option<i64> {
         (self.agent == "claude").then(|| (keep - self.at.elapsed().map_or(0, |e| (e.as_secs() / 86400) as i64)).max(0))
+    }
+    /// When it was last written, in `Store::history`'s own format, so the two can be compared as plain strings.
+    fn stamp(&self) -> String {
+        Local.timestamp_opt(self.at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64), 0)
+            .single().map_or(String::new(), |t| t.format("%Y-%m-%d %H:%M").to_string())
     }
 }
 
@@ -185,18 +238,83 @@ fn open(home: &Path, s: &Session) -> bool {
     })
 }
 
-/// A new Zellij tab that goes away with its program, but stays to show what went wrong.
-fn tab(at: &Path, words: &[&str]) -> Result<(), String> {
-    if std::env::var_os("ZELLIJ").is_none() { return Err("That opens in a new Zellij tab, and glories isn't running in Zellij.".into()) }
-    let program = Path::new(words[0]).file_name().and_then(|n| n.to_str()).unwrap_or(words[0]);
-    // Zellij may have been started with another PATH, so give it the whole path.
-    let whole = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).map(|d| d.join(words[0])).find(|p| p.is_file())
-        .ok_or_else(|| format!("There's no program called {}.", words[0]))?;
-    let name = format!("{program}|{}", at.file_name().and_then(|n| n.to_str()).unwrap_or("~"));
-    let out = Command::new("zellij").args(["action", "new-tab", "--close-on-exit", "--name", &name, "--cwd"]).arg(at)
-        .args(["--", "/bin/sh", "-c", "\"$0\" \"$@\" || { printf '\\nIt stopped with an error. Enter closes this tab. '; read -r _; }"]).arg(whole).args(&words[1..])
-        .stdin(Stdio::null()).output().map_err(|e| format!("Zellij didn't answer: {e}"))?;
+/// A new Zellij tab with your own shell in `at`, same as opening one by hand: it picks PATH and the rest of the
+/// environment up itself (a `.envrc`, `nvm`, anything your shell's startup files do), and it stays once whatever
+/// runs in it quits. The old version resolved the program on glories' own PATH and ran it straight from the tab,
+/// which could pick the wrong binary (or miss one a per-directory tool only adds once the shell starts) and always
+/// made the tab close with it. Returns the new pane's id, for `run` and `offer` to act on.
+fn tab(at: &Path) -> Result<String, String> {
+    if std::env::var_os("ZELLIJ").is_none() && std::env::var_os("ZELLIJ_SESSION_NAME").is_none() { return Err("That opens in a new Zellij tab, and glories isn't running in Zellij.".into()) }
+    let name = at.file_name().and_then(|n| n.to_str()).unwrap_or("~");
+    let out = Command::new("zellij").args(["action", "new-tab", "--name", name, "--cwd"]).arg(at).stdin(Stdio::null()).output()
+        .map_err(|e| format!("Zellij didn't answer: {e}"))?;
+    if !out.status.success() { return Err(format!("Zellij said no: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("no reason given"))) }
+    // new-tab returns the TAB's id, not the pane's; find the pane that belongs to it.
+    let tab_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if tab_id.is_empty() { return Err("Zellij didn't say which tab it opened.".into()) }
+    let out = Command::new("zellij").args(["action", "list-panes", "--json"]).stdin(Stdio::null()).output()
+        .map_err(|e| format!("Zellij didn't answer: {e}"))?;
+    if !out.status.success() { return Err(format!("Zellij said no: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("no reason given"))) }
+    pick_pane(&String::from_utf8_lossy(&out.stdout), &tab_id).ok_or("Zellij didn't say which pane it opened.".into())
+}
+/// The one terminal pane of the tab `tab_id`, from `list-panes --json`. None if it can't be determined for certain.
+fn pick_pane(json: &str, tab_id: &str) -> Option<String> {
+    let tab_id: u64 = tab_id.parse().ok()?;
+    let panes = serde_json::from_str::<Vec<serde_json::Value>>(json).ok()?;
+    let mut found: Vec<String> = panes.iter().filter(|p| {
+        p["tab_id"].as_u64() == Some(tab_id)
+            && p["is_plugin"].as_bool() == Some(false)
+            && p["is_suppressed"].as_bool() == Some(false)
+    }).filter_map(|p| p["id"].as_u64().map(|i| i.to_string())).collect();
+    match found.len() { 1 => Some(found.remove(0)), _ => None }
+}
+/// Type a command at the shell prompt in `pane`, quoted the way you'd quote it by hand, and run it.
+fn run(pane: &str, words: &[&str]) -> Result<(), String> {
+    act(&["write-chars", "--pane-id", pane, &words.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ")])?;
+    act(&["send-keys", "--pane-id", pane, "Enter"])
+}
+/// Put `text` into the pane's input box, left for a person to read, edit and send: bracketed paste, so it's safe
+/// for anything a glory's text can hold (quotes, backticks, `$`, newlines, non-ASCII) and a multi-line prompt
+/// can't submit itself partway through the way separate keystrokes might.
+fn offer(pane: &str, text: &str) -> Result<(), String> { act(&["paste", "--pane-id", pane, text]) }
+/// Quoted for a POSIX shell: plain as it is if it's plain, single-quoted otherwise.
+fn quote(w: &str) -> String {
+    if !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@".contains(c)) { return w.into() }
+    format!("'{}'", w.replace('\'', "'\\''"))
+}
+fn act(args: &[&str]) -> Result<(), String> {
+    let out = Command::new("zellij").args(["action"]).args(args).stdin(Stdio::null()).output().map_err(|e| format!("Zellij didn't answer: {e}"))?;
     if out.status.success() { Ok(()) } else { Err(format!("Zellij said no: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("no reason given"))) }
+}
+/// Wait until the agent with this session id listens for keys and its screen has settled, so the prompt lands in its
+/// input box and not in the shell behind it. A quiet screen alone isn't enough: it's just as quiet while the agent
+/// is still loading. Errors if that doesn't happen before `timeout`.
+fn wait(pane: &str, id: &str, timeout: Duration) -> Result<(), String> {
+    let start = Instant::now();
+    let mut last = None;
+    loop {
+        let now = if listening(id) { dump(pane) } else { None };
+        if now.is_some() && now == last { return Ok(()) }
+        last = now;
+        if start.elapsed() > timeout { return Err("The session is open in a new tab, but the prompt wasn't filled in.".into()) }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+/// Whether the program started with this session id reads single keys from its terminal, which a program does once
+/// it has an input box. The shell hands the terminal over reading whole lines.
+fn listening(id: &str) -> bool {
+    let Ok(out) = Command::new("ps").args(["-Awwo", "tty=,command="]).stdin(Stdio::null()).output() else { return false };
+    String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains(id)).filter_map(|l| l.split_whitespace().next()).any(single_keys)
+}
+fn single_keys(tty: &str) -> bool {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let Ok(f) = std::fs::File::options().read(true).custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK).open(Path::new("/dev").join(tty)) else { return false };
+    let mut mode: libc::termios = unsafe { std::mem::zeroed() };
+    unsafe { libc::tcgetattr(f.as_raw_fd(), &mut mode) == 0 && mode.c_lflag & libc::ICANON == 0 }
+}
+fn dump(pane: &str) -> Option<String> {
+    let out = Command::new("zellij").args(["action", "dump-screen", "--pane-id", pane]).stdin(Stdio::null()).output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned()).filter(|s| !s.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -240,12 +358,15 @@ mod tests {
         s.at = SystemTime::now() - Duration::from_secs(5 * 86400 + 60);
         assert_eq!(s.days(keep(&h)), Some(2));
 
-        // Starting: the item is the goal, and the card and the notes come along.
-        let job = Job { key: "radio".into(), item: "radio-1".into(), name: "radio-1 Turn".into(), goal: "Turn \"it\"".into() };
-        let text = brief(&dir, &l, &job);
-        assert!(text.contains("key: radio") && text.contains("(the new one)") && text.contains("#radio-1"));
-        assert_eq!(command("omp --model x", "id", &job, "B"), ["omp", "--model", "x", "--session-id=id", "--append-system-prompt=B", "--goal=Turn \"it\""]);
-        assert_eq!(command("claude", "id", &job, "B"), ["claude", "--session-id=id", "--append-system-prompt=B", "--name=radio-1 Turn", "/goal Turn \"it\""]);
+        // Starting: just the session id, no goal mode and no appended system prompt; omp names its own sessions.
+        let job = Job {
+            key: "radio".into(), mission: "Radio".into(), about: "A kitchen radio".into(), name: "radio-1 Turn".into(),
+            glory: Some(Glory { item: "radio-1".into(), n: 1, text: "Turn \"it\"".into(), detail: vec!["It sticks.".into()],
+                steps: vec![("Find a dial".into(), true), ("Fit it".into(), false)] }),
+            open: vec![],
+        };
+        assert_eq!(command("omp --model x", "id", &job), ["omp", "--model", "x", "--session-id=id"]);
+        assert_eq!(command("claude", "id", &job), ["claude", "--session-id=id", "--name=radio-1 Turn"]);
 
         // Still running, and not running anymore.
         assert!(!open(&h, &s));
@@ -254,5 +375,158 @@ mod tests {
         put(h.join(".claude/sessions/1.json"), "{\"sessionId\":\"bb-2\",\"pid\":99999999}", 0);
         assert!(!open(&h, &s));
         std::fs::remove_dir_all(&h).unwrap();
+    }
+
+    fn job(glory: Option<Glory>) -> Job {
+        Job { key: "radio".into(), mission: "Radio".into(), about: "A kitchen radio".into(), name: "radio-1 Turn".into(), glory, open: vec![] }
+    }
+
+    #[test]
+    fn a_new_session_gets_the_mission_the_glory_and_the_next_step() {
+        let g = Glory { item: "radio-1".into(), n: 1, text: "Turn \"it\"".into(), detail: vec!["It sticks.".into()],
+            steps: vec![("Find a dial".into(), true), ("Fit it".into(), false)] };
+        let text = message(&job(Some(g)), Some(Path::new("/notes/radio.md")), None);
+        assert!(text.contains("Mission: Radio — A kitchen radio"));
+        assert!(text.contains("Glory #radio-1: Turn \"it\""));
+        assert!(text.contains("It sticks."));
+        assert!(text.contains("- [x] Find a dial") && text.contains("- [ ] Fit it"));
+        assert!(text.contains("Next: Fit it"));
+        assert!(text.contains("Notes: /notes/radio.md"));
+        assert!(text.contains("glories done radio-1") && text.contains("glories on GLORY"));
+        assert!(!text.contains("Since"));
+    }
+
+    #[test]
+    fn a_resumed_session_says_what_changed_since_and_is_on_the_mission_without_a_glory() {
+        let text = message(&job(None), None, Some(&["2026-01-02 09:00  you      #radio-1 done".into()]));
+        assert!(text.starts_with("Picking this session back up. Since it last ran:\n- 2026-01-02 09:00  you      #radio-1 done\n"));
+        assert!(text.contains("mission as a whole"));
+        assert!(text.contains("Notes: none"));
+        assert!(text.contains("glories done radio")); // the bare key: the whole mission, not one glory
+        let empty = message(&job(None), None, Some(&[]));
+        assert!(empty.contains("- nothing yet"));
+    }
+
+    #[test]
+    fn the_pane_is_picked_from_the_tab_id() {
+        let json = r#"[
+            {"id":0,"is_plugin":true,"is_suppressed":true,"tab_id":0},
+            {"id":1,"is_plugin":false,"is_suppressed":false,"tab_id":0},
+            {"id":2,"is_plugin":false,"is_suppressed":false,"tab_id":1},
+            {"id":3,"is_plugin":false,"is_suppressed":false,"tab_id":1}
+        ]"#;
+        assert_eq!(pick_pane(json, "0"), Some("1".into()));
+        assert_eq!(pick_pane(json, "1"), None); // two panes: not certain
+        assert_eq!(pick_pane(json, "7"), None);
+        assert_eq!(pick_pane("not json", "0"), None);
+        assert_eq!(pick_pane(json, "nope"), None);
+    }
+
+    #[test]
+    fn the_mission_prompt_lists_open_glories_and_skips_the_dash_when_about_is_empty() {
+        let open = vec![
+            Glory { item: "radio-1".into(), n: 1, text: "Turn it".into(), detail: vec![], steps: vec![] },
+            Glory { item: "radio-2".into(), n: 2, text: "Fit it".into(), detail: vec![], steps: vec![] },
+        ];
+        let mut j = job(None);
+        j.about = "  ".into();
+        j.open = open;
+        let text = message(&j, None, None);
+        assert!(text.contains("Mission: Radio\n"));
+        assert!(!text.contains("Radio —"));
+        assert!(text.contains("Open glories:\n- radio-1 Turn it\n- radio-2 Fit it\n"));
+        assert!(text.contains("`glories done radio-N` for each glory you finish"));
+        assert!(!text.contains("`glories done radio`"));
+    }
+
+    #[test]
+    fn quoting_is_safe_for_whatever_a_glory_holds() {
+        for w in ["plain", "two words", "with 'quote", "`backtick` and $var", "line one\nline two", "héllo 日本語", ""] {
+            let q = quote(w);
+            // What a shell reads back out of it is exactly what went in.
+            let out = std::process::Command::new("/bin/sh").arg("-c").arg(format!("printf %s {q}")).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), w, "quoting {w:?} as {q:?}");
+        }
+        // offer() hands the glory's text to `zellij action paste` as one argument of its own (no shell in between,
+        // so quote() never runs on it); a prompt can hold any of this unescaped and arrive byte for byte.
+    }
+
+    /// Only ever in a session called glories-try, with a terminal attached to it: without one, Zellij doesn't fill new
+    /// tabs. ZELLIJ_SESSION_ID goes before the name, so it has to be gone, or all of this lands in your own session.
+    fn try_session() {
+        unsafe { std::env::remove_var("ZELLIJ_SESSION_ID") };
+        unsafe { std::env::set_var("ZELLIJ_SESSION_NAME", "glories-try") };
+        unsafe { std::env::set_var("ZELLIJ", "0") };
+        let out = Command::new("zellij").args(["list-sessions", "--short"]).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).lines().any(|l| l == "glories-try"), "start a Zellij session called glories-try first");
+    }
+
+    #[test]
+    #[ignore]
+    fn a_real_tab_gets_the_prompt_after_the_agent_draws_it() {
+        try_session();
+        let dir = std::env::temp_dir();
+        let text = "multi\nline \"quoted\" `backtick` $var 日本語";
+        // A stand-in that says something, and then takes 3 s to get to its input box.
+        let pane = tab(&dir).unwrap();
+        run(&pane, &["sh", "-c", "echo loading; sleep 3; stty -icanon; printf \"input box\\n\"; cat; exit", "try-stand-in"]).unwrap();
+        let t0 = Instant::now();
+        wait(&pane, "try-stand-in", Duration::from_secs(20)).unwrap();
+        assert!(t0.elapsed() >= Duration::from_secs(3), "wait returned before the stand-in drew its box: {:?}", t0.elapsed());
+        offer(&pane, text).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let screen = dump(&pane).unwrap();
+        assert!(screen.contains("multi") && screen.contains("日本語"), "screen:\n{screen}");
+        // The shell is still there after the program quits.
+        act(&["send-keys", "--pane-id", &pane, "Ctrl c"]).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let screen = dump(&pane).unwrap();
+        assert!(!screen.trim().is_empty(), "shell gone:\n{screen}");
+        act(&["close-pane", "--pane-id", &pane]).unwrap();
+
+        // One that never listens: the error, and nothing pasted.
+        let pane = tab(&dir).unwrap();
+        run(&pane, &["sh", "-c", "echo stuck; sleep 9; exit", "try-stuck"]).unwrap();
+        let err = wait(&pane, "try-stuck", Duration::from_secs(3)).unwrap_err();
+        assert!(err.contains("prompt wasn't filled in"), "{err}");
+        assert!(dump(&pane).map(|s| !s.contains(text)).unwrap_or(true));
+        act(&["close-pane", "--pane-id", &pane]).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn the_real_omp_gets_the_prompt_in_its_input_box() {
+        try_session();
+        let dir = std::env::temp_dir();
+        let id = "11111111-2222-4333-8444-555555555555";
+        let pane = tab(&dir).unwrap();
+        run(&pane, &["omp", &format!("--session-id={id}")]).unwrap();
+        wait(&pane, id, Duration::from_secs(30)).unwrap();
+        let text = "Mission: radio — test\nOpen glories:\n- radio-1 Turn it";
+        offer(&pane, text).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let screen = dump(&pane).unwrap();
+        assert!(screen.contains("Mission: radio"), "screen:\n{screen}");
+        // Not submitted: the prompt is still in the input box, not above it.
+        act(&["close-pane", "--pane-id", &pane]).unwrap();
+        // Remove the session file this try created, if identifiable by the id.
+        let home = home();
+        for d in [".omp/agent/sessions"] {
+            for f in walk(&home.join(d)) {
+                let Ok(t) = std::fs::read_to_string(&f) else { continue };
+                if t.contains(id) { let _ = std::fs::remove_file(&f); }
+            }
+        }
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut out = vec![];
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
+            }
+        }
+        out
     }
 }

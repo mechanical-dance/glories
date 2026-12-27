@@ -86,12 +86,13 @@ repo: ~/code/radio
 agent: omp
 ```
 
-- **Starting:** the glory is the session's goal (`/goal` in Claude Code, `--goal` in omp), and the mission file goes along as context. `agent:` is `claude` or `omp`, with any options you like behind it. Without one, the `agent:` line in the profile's `settings` file counts, and without that it's `claude`.
+- **Starting:** the agent opens in your own shell with a prompt in its input box: the mission, the glory, its steps and what's next. Nothing is sent, so you can change it or pick a model first. With no glory under the cursor, the session is for the whole mission. Picking one up again fills in what changed since.
+- **Which agent:** `agent:` is `claude` or `omp`, with any options you like behind it. Without one, the `agent:` line in the profile's `settings` file counts, and without that it's `claude`.
 - **Which session belongs to what:** the database remembers it per glory, and a glory can have many. Sessions started with `n` are known from the start. Others say it themselves with `glories on radio-1`, or `glories on radio` for work that isn't a glory, and whoever finishes a glory with `glories done` worked on it. glories never guesses: without a session, it says so.
 - **Names:** `glories title` gives the name a session should have, like `radio-1 Design a station picker`. Sessions started with `n` in Claude Code get it right away.
 - **Dates:** Claude Code deletes a session 30 days after its last use, or after `cleanupPeriodDays`. For an open glory, that counts as a date like `due`. In the last week, glories say how many days are left, and the first one of each mission moves to the top of the little glories.
 - A session that's still open isn't opened twice.
-- If you keep the `repo:` and `agent:` lines in another folder of notes, with the same file names as the missions, put `links: ~/that/folder` in the `settings` file. The mission file's own lines go first, and the notes go along as context too.
+- If you keep the `repo:` and `agent:` lines in another folder of notes, with the same file names as the missions, put `links: ~/that/folder` in the `settings` file. The mission file's own lines go first, and the prompt says where the notes are.
 
 ## Backups
 

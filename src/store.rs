@@ -919,6 +919,7 @@ impl Source for Store {
         (self.more.take() || synced || was != now, was.1 != now.1)
     }
     fn sessions(&self, key: &str) -> Vec<Known> { self.linked().unwrap_or_default().into_iter().filter(|l| l.0 == key).map(|l| l.1).collect() }
+    fn history(&self, key: &str) -> Vec<String> { Store::history(self, key).unwrap_or_default() }
     fn link(&self, key: &str, n: u32, agent: &str, id: &str, on: bool) -> Res<()> { Store::link(self, &if n > 0 { format!("{key}-{n}") } else { key.into() }, agent, id, on) }
     fn wants_words(&self) -> Option<String> { self.question().ok().flatten() }
     fn keep_words(&self, answer: &str) {

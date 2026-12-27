@@ -48,8 +48,8 @@ Press `g` when you can't decide:
 | `tab` | notes; on an open card, add a step |
 | `a` | add a glory to the open card |
 | `s` | change the open card's status |
-| `n` | on a glory of an open card: start an agent session with that glory as its goal |
-| `r` / `p` | pick up the glory's last agent session, or open the repo, in a new tab |
+| `n` | on an open card: open an agent on the glory under the cursor, or on the whole mission if none is. The prompt is filled in for you to change and send |
+| `r` / `p` | pick up the glory's last agent session (or the mission's, if none is picked), or open the repo, in a new tab |
 | `o` | on an open card: open the first link under the cursor |
 | `t` | on an open card: go to the first `@mission` or `#glory` under the cursor |
 | `/` | search every card, glory and step |

@@ -46,6 +46,8 @@ pub trait Source {
     fn keep_words(&self, _answer: &str) {}
     /// The agent sessions that worked on a project.
     fn sessions(&self, _key: &str) -> Vec<Known> { vec![] }
+    /// What happened on a mission, oldest first: for a resumed session's "what changed since" message.
+    fn history(&self, _key: &str) -> Vec<String> { vec![] }
     /// Remember that a session works on an item (0 for the project as a whole), or forget it.
     fn link(&self, _key: &str, _n: u32, _agent: &str, _id: &str, _on: bool) -> Result<(), String> { Ok(()) }
     /// Something wrong that you should know about, once.

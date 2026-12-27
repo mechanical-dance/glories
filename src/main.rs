@@ -36,6 +36,7 @@ const LINK_COLOR: u32 = 0x7FB8E0;
 /// With this many days left, something moves up and says so.
 const SOON: i64 = 7;
 const NOWHERE: &str = "This one's made up, so there's nowhere to go.";
+const OPENING: &str = "One is still opening. Give it a moment.";
 fn days(left: i64) -> String { match left { ..0 => "past its date".into(), 0 => "last day".into(), 1 => "1 day left".into(), n => format!("{n} days left") } }
 
 /// The longest a quick win takes, in minutes.
@@ -143,6 +144,8 @@ struct App {
     notes_y: i32,
     /// The source has something newer; and a new day began.
     stale: bool,
+    /// A session start/resume in flight, and the link to undo if it fails.
+    pending: Option<(std::sync::mpsc::Receiver<Result<String, String>>, Option<(String, u32, String, String)>)>,
     /// The calendar couldn't be read, and you've been told.
     blind: bool,
     morning: bool,
@@ -272,7 +275,7 @@ impl App {
             now: 0.0, deck, projects: day.projects, at: 0, pos: -0.6,
             open: false, grow: 0.0, win: None, follow: None, cursor: Now(0), edit: None, undo: vec![], flight: None, blooms: vec![],
             said: None, offer: None, search: None, bye: None, lines: vec![], held: vec![], notes_y: 0, stale: false, blind: false, morning: false, size: (0, 0), spots: vec![],
-            link_hrefs: RefCell::new(vec![]), quit: false,
+            link_hrefs: RefCell::new(vec![]), quit: false, pending: None,
         };
         app.take_notes(&day.notes);
         app.held = (0..app.projects.len()).map(|p| app.share(p).max(app.projects[p].held)).collect();
@@ -619,6 +622,15 @@ impl App {
 
     fn tick(&mut self, dt: f32) {
         self.now += dt;
+        if let Some((rx, link)) = &self.pending {
+            if let Ok(to) = rx.try_recv() {
+                if to.is_err() && let Some((key, n, name, id)) = link {
+                    let _ = self.profile.source.link(&key, *n, &name, &id, false);
+                }
+                self.pending = None;
+                self.jumped(to);
+            }
+        }
         let go = |v: &mut f32, to: f32, speed: f32| {
             *v += (to - *v) * (1.0 - (-dt * speed).exp());
             if (to - *v).abs() < 0.004 { *v = to }
@@ -675,31 +687,54 @@ impl App {
     fn jumped(&mut self, to: Result<String, String>) { self.said = Some((to.unwrap_or_else(|e| e), self.now)) }
     /// The item the cursor is on, or the one its step belongs to.
     fn current(&self) -> Option<usize> { match self.cursor { Item(i) | Step(i, _) => Some(i), _ => None } }
-    /// Pick up the last session on the current item, or on the project if no item is picked.
-    fn pick_up(&mut self, p: usize) {
-        if self.dir.is_none() { return self.say(NOWHERE) }
-        let on = self.current().map(|i| self.items[i].n);
-        let mut known = self.profile.source.sessions(&self.projects[p].key);
-        known.retain(|k| on.is_none_or(|n| k.0 == n));
-        self.jumped(jump::resume(&known));
+    /// The job the current glory is for, or the mission as a whole if none is picked.
+    fn job(&self, p: usize) -> jump::Job {
+        let key = self.projects[p].key.clone();
+        let glory = |i: usize| {
+            let it = &self.items[i];
+            jump::Glory {
+                item: format!("{key}-{}", it.n), n: it.n, text: it.text.clone(), detail: it.detail.clone(),
+                steps: it.steps.iter().map(|s| (s.text.clone(), s.done.is_some())).collect(),
+            }
+        };
+        let open = self.left_on(p).into_iter().map(glory).collect();
+        let glory = self.current().map(glory);
+        let name = glory.as_ref().map_or_else(|| self.projects[p].name.clone(), |g| store::name(&key, g.n, &g.text));
+        jump::Job { key, mission: self.projects[p].name.clone(), about: self.projects[p].about.clone(), name, glory, open }
     }
-    /// Start an agent on the current item, with the item as its goal and the card to go by.
-    fn begin(&mut self) {
-        let Some(i) = self.current() else { return self.say("Pick an item first. Then n starts a session on it.") };
+    /// Pick up the last session on the current glory, or on the mission as a whole if no glory is picked.
+    fn pick_up(&mut self, p: usize) {
         let Some(dir) = &self.dir else { return self.say(NOWHERE) };
-        let it = &self.items[i];
-        if it.done.is_some() { return self.say("That one's done already.") }
-        let key = self.projects[it.project].key.clone();
-        let mut goal = format!("#{key}-{} is finished and checked, or only the user's part of it is left and they know what that is: {}", it.n, it.text);
-        for d in &it.detail { goal += &format!("\n{d}") }
-        for s in it.steps.iter().filter(|s| s.done.is_none()) { goal += &format!("\n- {}", s.text) }
-        let (n, job) = (it.n, jump::Job { item: format!("{key}-{}", it.n), name: store::name(&key, it.n, &it.text), goal, key: key.clone() });
-        let to = jump::plan(dir, &key).and_then(|(agent, id)| {
-            let name = agent.split(' ').next().unwrap_or("").to_string();
-            self.profile.source.link(&key, n, &name, &id, true)?;
-            jump::start(dir, &job, &agent, &id).inspect_err(|_| { let _ = self.profile.source.link(&key, n, &name, &id, false); })
-        });
-        self.jumped(to);
+        if self.pending.is_some() { return self.say(OPENING) }
+        let job = self.job(p);
+        let n = job.glory.as_ref().map_or(0, |g| g.n);
+        let mut known = self.profile.source.sessions(&job.key);
+        // A mission without a session of its own goes on with the last one on any of its glories.
+        if n > 0 || known.iter().any(|k| k.0 == 0) { known.retain(|k| k.0 == n) }
+        let history = self.profile.source.history(&job.key);
+        let dir = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(jump::resume(&dir, &known, &job, &history)); });
+        self.pending = Some((rx, None));
+    }
+    /// Start an agent on the current glory, or on the mission as a whole if none is picked, with the card to go by.
+    fn begin(&mut self, p: usize) {
+        let Some(dir) = &self.dir else { return self.say(NOWHERE) };
+        if self.pending.is_some() { return self.say(OPENING) }
+        if let Some(i) = self.current() {
+            if self.items[i].done.is_some() { return self.say("That one's done already.") }
+            if self.items[i].declined { return self.say("That one's declined. d takes it back.") }
+        }
+        let job = self.job(p);
+        let (key, n) = (job.key.clone(), job.glory.as_ref().map_or(0, |g| g.n));
+        let dir = dir.clone();
+        let (agent, id) = match jump::plan(&dir, &key) { Ok(to) => to, Err(e) => return self.jumped(Err(e)) };
+        let name = agent.split(' ').next().unwrap_or("").to_string();
+        if let Err(e) = self.profile.source.link(&key, n, &name, &id, true) { return self.jumped(Err(e)) }
+        let link = (key.clone(), n, name.clone(), id.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(jump::start(&dir, &job, &agent, &id)); });
+        self.pending = Some((rx, Some(link)));
     }
     fn say(&mut self, s: impl Into<String>) { self.said = Some((s.into(), self.now)) }
 
@@ -1190,7 +1225,7 @@ impl App {
                         self.send(Change::Status(self.projects[p].key.clone(), STATUS[self.projects[p].status].into()));
                     }
                     Char('r') => self.pick_up(p),
-                    Char('n') => self.begin(),
+                    Char('n') => self.begin(p),
                     Char('p') => { let to = self.dir.as_ref().map_or_else(|| Err(NOWHERE.into()), |dir| jump::repo(dir, &self.projects[p].key)); self.jumped(to) }
                     // `open` (never a shell) hands the address to macOS; a dead `#`/`@` does nothing.
                     Char('o') => if let Some(url) = self.target_text(self.cursor).and_then(|s| self.first_link(&s)) {
@@ -1691,8 +1726,8 @@ impl App {
                 ("↑ ↓", "move"), ("← →", "other cards"), ("space", "done, along with its steps"), ("enter", "edit in place"),
                 ("a", "add an item; 15m or 2h sets its size"), ("tab", "add a step"), ("s", "status"),
                 ("d", "declined: you've decided not to do it; d again takes it back"),
-                ("c", "close the card once all is done"), ("n", "new agent session, with this item as its goal"),
-                ("r", "resume the item's last session"), ("p", "open the repo in your editor"),
+                ("c", "close the card once all is done"), ("n", "new agent session on this glory, or the mission with none picked"),
+                ("r", "resume its last session, or the mission's with none picked"), ("p", "open the repo in your editor"),
                 ("o", "open its first link"), ("t", "go to what it mentions"),
                 ("/", "search"), ("u", "undo"), ("esc", "back"),
             ])
