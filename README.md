@@ -1,4 +1,4 @@
-# gl0ries
+# glories
 
 **a gentle task tracker, for when you don't want work to _feel_ like work**
 
