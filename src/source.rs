@@ -13,6 +13,8 @@ pub enum Change {
     Closed(String, Option<Vec<String>>),
     /// With the steps that open up again.
     Reopened(String, Vec<String>),
+    /// Declined instead of finished. Its steps are left as they are.
+    Declined(String),
     Reworded(String, String),
     Sized(String, u32),
     Added { project: String, text: String, mins: Option<u32>, agent: bool },

@@ -51,13 +51,15 @@ The items are under `## Work`. The top one is next.
   - [ ] See what one knob can do
 - [ ] #radio-2 Check the station list for dead links (agent)
 - [x] #radio-3 Order a knob (10m, agent, done 2026-12-25)
+- [-] #radio-4 Reskin the case in walnut (declined 2026-12-25)
 ```
 
 - **Number:** stays with the item when the list is reordered, and is never reused. A new item gets the highest number so far plus one, kept in the frontmatter as `last_item`.
 - **In the brackets, all optional:** a size (`10m`, `3h`), `agent` if it can be handed to one, `due 2026-12-30`, `done 2026-12-25`. No size means nobody has judged it yet.
 - **Little glories:** open items of 15 minutes or less, and `agent` items. Gimme only offers the 15-minute ones that aren't for an agent.
 - **Indented text** is detail, shown when the card is open. **Indented checkboxes** are steps.
-- **Finished items** stay for two weeks, so the top line has something to show. Then glories takes them out; the database keeps them.
+- **Declined (`[-]`, `declined DATE`):** decided against rather than finished. It doesn't count as done, doesn't show up as a little glory, and its steps are left as they were. `glories reopen` takes it back.
+- **Finished and declined items** stay for two weeks, so the top line has something to show. Then glories takes them out; the database keeps them.
 
 ## Only in the database
 

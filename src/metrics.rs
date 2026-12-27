@@ -54,8 +54,9 @@ fn work(page: &mut Page, db: &Connection) -> rusqlite::Result<()> {
             &format!("SELECT p.key, {OWNER}, {BY} AS name, {what} FROM history h JOIN projects p ON p.id = h.project WHERE h.what = 'finished' AND h.agent IS NOT NULL GROUP BY 1, 2, 3"))?;
     }
     // Every project has a line here, also with nothing open, so a finished one goes to 0 and doesn't just stop.
+    // Declined items are neither open nor finished: left out here as well as the finished counters above.
     let open = |what: &str| format!("WITH owners (agent) AS (VALUES (0), (1)) SELECT p.key, CASE WHEN o.agent THEN 'agent' ELSE 'you' END, {what} FROM projects p JOIN owners o
-        LEFT JOIN items i ON i.project = p.id AND i.agent = o.agent AND i.done_at IS NULL AND i.gone IS NULL WHERE NOT p.missing GROUP BY 1, 2");
+        LEFT JOIN items i ON i.project = p.id AND i.agent = o.agent AND i.done_at IS NULL AND i.declined_at IS NULL AND i.gone IS NULL WHERE NOT p.missing GROUP BY 1, 2");
     page.rows(db, ("glories_open_items", "gauge", "Items still open."), &["project", "owner"], &open("count(i.id)"))?;
     page.rows(db, ("glories_open_minutes", "gauge", "Sizes of the open items, where they have one."), &["project", "owner"], &open("coalesce(sum(i.mins), 0)"))?;
     page.rows(db, ("glories_project_info", "gauge", "Always 1, for joining a project's status and types."), &["project", "status", "types"],
