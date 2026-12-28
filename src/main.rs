@@ -1869,7 +1869,7 @@ impl App {
             let mut names: Vec<&str> = vec![];
             let mut used = 0usize;
             for (_, name) in &caught {
-                let add = if names.is_empty() { name.len() } else { 3 + name.len() };
+                let add = if names.is_empty() { name.width() } else { 3 + name.width() };
                 if used + add + 14 > room && !names.is_empty() { break }
                 names.push(name); used += add;
             }
