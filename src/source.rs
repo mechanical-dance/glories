@@ -48,8 +48,8 @@ pub trait Source {
     fn sessions(&self, _key: &str) -> Vec<Known> { vec![] }
     /// What happened on a mission, oldest first: for a resumed session's "what changed since" message.
     fn history(&self, _key: &str) -> Vec<String> { vec![] }
-    /// Remember that a session works on a glory (0 for the mission as a whole), or forget it.
-    fn link(&self, _key: &str, _n: u32, _agent: &str, _id: &str, _on: bool) -> Result<(), String> { Ok(()) }
+    /// Remember that a session works on a glory (0 for the mission as a whole), or one of its steps by its text, or forget it.
+    fn link(&self, _key: &str, _n: u32, _step: Option<&str>, _agent: &str, _id: &str, _on: bool) -> Result<(), String> { Ok(()) }
     /// Something wrong that you should know about, once.
     fn trouble(&self) -> Option<String> { None }
 }

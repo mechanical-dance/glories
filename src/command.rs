@@ -23,8 +23,8 @@ const HELP: &str = "glories [PROFILE] COMMAND
   now MISSION TEXT…         the sentence on the mission
   status MISSION WORD       active, blocked, parked, idea or done
   since MISSION 2026-09-14  the day it really began, if that was before glories knew it
-  on GLORY                  this agent session works on it now; off GLORY takes that back. on MISSION is for
-                            work that isn't a glory
+  on GLORY [STEP]           this agent session works on it, or one of its steps by its place (1, 2, …), now; off
+                            takes that back the same way. on MISSION is for work that isn't a glory
   title                     what this session should be called
   links                     what this session is on, the latest first, and whether each glory is open or done
   history [MISSION|GLORY]   what changed, when and by whom
@@ -33,7 +33,7 @@ const HELP: &str = "glories [PROFILE] COMMAND
                             now on, also after a restart; on PORT somewhere else; off stops it
 
 Glories look like radio-1. Set GLORIES_WHO to sign your changes. Claude Code and omp sessions are recognized;
-on, off, title and links also take one as claude:ID or omp:ID.";
+on, off, title and links also take one as claude:ID or omp:ID, after STEP on on and off.";
 
 /// The agent session this runs in, if any.
 fn session() -> Option<(String, String)> {
@@ -70,7 +70,7 @@ pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
         k.parse::<usize>().ok().and_then(|k| steps.get(k.checked_sub(1)?)).map(|s| s.0.clone()).ok_or_else(|| format!("{r} has {} steps, and {k} isn't one of them", steps.len()))
     };
     // Whoever finishes something worked on it.
-    let mine = |r: &str| -> Result<(), String> { if let Some((agent, id)) = session() { store.link(r, &agent, &id, true)? } Ok(()) };
+    let mine = |r: &str| -> Result<(), String> { if let Some((agent, id)) = session() { store.link(r, None, &agent, &id, true)? } Ok(()) };
     // Adding a glory, shared by add and new glory.
     let added = |key: &str, text: &[&str]| -> Result<String, String> {
         let agent = text.contains(&"--agent");
@@ -80,9 +80,18 @@ pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
         after(Change::Added { mission: key.into(), text: words.join(" "), mins, agent }, key.into())
     };
     let out = match a[..] {
-        ["on" | "off", what, ref who @ ..] if who.len() < 2 => {
-            let (agent, id) = named(who.first())?;
-            store.link(what, &agent, &id, a[0] == "on")?;
+        ["on" | "off", what, ref rest @ ..] if rest.len() <= 2 => {
+            // The place of a step, like `done` takes; a session always comes as claude:ID or omp:ID, never a bare number.
+            let (k, who): (Option<&str>, Option<&str>) = match *rest {
+                [] => (None, None),
+                [x] if x.parse::<usize>().is_ok() => (Some(x), None),
+                [x] => (None, Some(x)),
+                [x, y] if x.parse::<usize>().is_ok() => (Some(x), Some(y)),
+                _ => return Err(format!("{} GLORY [STEP] [SESSION]", a[0])),
+            };
+            let (agent, id) = named(who.as_ref())?;
+            let text = k.map(|k| step(what, k)).transpose()?;
+            store.link(what, text.as_deref(), &agent, &id, a[0] == "on")?;
             Ok(match store.title(&agent, &id)? { Some(t) if a[0] == "on" => format!("This session is found under {what} now. Its name: {t}"), _ => "noted".into() })
         }
         ["title", ref who @ ..] if who.len() < 2 => { let (agent, id) = named(who.first())?; Ok(store.title(&agent, &id)?.unwrap_or_default()) }

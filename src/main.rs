@@ -147,7 +147,7 @@ struct App {
     /// The source has something newer; and a new day began.
     stale: bool,
     /// A session start/resume in flight, and the link to undo if it fails.
-    pending: Option<(std::sync::mpsc::Receiver<Result<String, String>>, Option<(String, u32, String, String)>)>,
+    pending: Option<(std::sync::mpsc::Receiver<Result<String, String>>, Option<(String, u32, Option<String>, String, String)>)>,
     /// The calendar couldn't be read, and you've been told.
     blind: bool,
     morning: bool,
@@ -653,8 +653,8 @@ impl App {
         self.now += dt;
         if let Some((rx, link)) = &self.pending {
             if let Ok(to) = rx.try_recv() {
-                if to.is_err() && let Some((key, n, name, id)) = link {
-                    let _ = self.profile.source.link(&key, *n, &name, &id, false);
+                if to.is_err() && let Some((key, n, step, name, id)) = link {
+                    let _ = self.profile.source.link(&key, *n, step.as_deref(), &name, &id, false);
                 }
                 self.pending = None;
                 self.jumped(to);
@@ -728,8 +728,10 @@ impl App {
         };
         let open = self.left_on(p).into_iter().map(glory).collect();
         let glory = self.current().map(glory);
-        let name = glory.as_ref().map_or_else(|| self.missions[p].name.clone(), |g| store::name(&key, g.n, &g.text));
-        jump::Job { key, mission: self.missions[p].name.clone(), about: self.missions[p].about.clone(), name, glory, open }
+        // Only set when the cursor sits on a step, so a session can be pinned to it rather than the whole glory.
+        let step = if let Step(i, k) = self.cursor { self.glories[i].steps.get(k).map(|s| s.text.clone()) } else { None };
+        let name = glory.as_ref().map_or_else(|| self.missions[p].name.clone(), |g| store::name(&key, g.n, step.as_deref().unwrap_or(&g.text)));
+        jump::Job { key, mission: self.missions[p].name.clone(), about: self.missions[p].about.clone(), name, glory, open, step }
     }
     /// Pick up the last session on the current glory, or on the mission as a whole if no glory is picked.
     fn pick_up(&mut self, p: usize) {
@@ -740,6 +742,8 @@ impl App {
         let mut known = self.profile.source.sessions(&job.key);
         // A mission without a session of its own goes on with the last one on any of its glories.
         if n > 0 || known.iter().any(|k| k.0 == 0) { known.retain(|k| k.0 == n) }
+        // A glory without a session of its own goes on with the last one on any of its steps, and the other way round.
+        if job.step.is_some() || known.iter().any(|k| k.1.is_none()) { known.retain(|k| k.1 == job.step) }
         let history = self.profile.source.history(&job.key);
         let dir = dir.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -755,12 +759,12 @@ impl App {
             if self.glories[i].declined { return self.say("That one's declined. d takes it back.") }
         }
         let job = self.job(p);
-        let (key, n) = (job.key.clone(), job.glory.as_ref().map_or(0, |g| g.n));
+        let (key, n, step) = (job.key.clone(), job.glory.as_ref().map_or(0, |g| g.n), job.step.clone());
         let dir = dir.clone();
         let (agent, id) = match jump::plan(&dir, &key) { Ok(to) => to, Err(e) => return self.jumped(Err(e)) };
         let name = agent.split(' ').next().unwrap_or("").to_string();
-        if let Err(e) = self.profile.source.link(&key, n, &name, &id, true) { return self.jumped(Err(e)) }
-        let link = (key.clone(), n, name.clone(), id.clone());
+        if let Err(e) = self.profile.source.link(&key, n, step.as_deref(), &name, &id, true) { return self.jumped(Err(e)) }
+        let link = (key.clone(), n, step.clone(), name.clone(), id.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(jump::start(&dir, &job, &agent, &id)); });
         self.pending = Some((rx, Some(link)));
@@ -1783,7 +1787,7 @@ impl App {
                 ("↑ ↓", "move"), ("← →", "other missions"), ("space", "done, along with its steps"), ("enter", "edit in place"),
                 ("a", "add a glory; 15m or 2h sets its size"), ("tab  →", "show or hide steps"), ("+", "add a step"), ("s", "status"),
                 ("d", "declined: you've decided not to do it; d again takes it back"),
-                ("c", "close the mission once all is done"), ("n", "new agent session on this glory, or the mission with none picked"),
+                ("c", "close the mission once all is done"), ("n", "new agent session on this glory or step, or the mission with none picked"),
                 ("r", "resume its last session, or the mission's with none picked"), ("p", "open the repo in your editor"),
                 ("o", "open its first link"), ("t", "go to what it mentions"),
                 ("/", "search"), ("u", "undo"), ("esc", "back"),

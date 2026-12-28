@@ -18,8 +18,9 @@ struct Links { repo: Option<PathBuf>, agent: Option<String>, notes: Option<PathB
 #[derive(Clone, Debug, PartialEq)]
 struct Session { agent: &'static str, id: String, at: SystemTime, file: PathBuf }
 
-/// A session of a mission as glories remembers it: the glory (0 for the mission as a whole), the agent and the id.
-pub type Known = (u32, String, String);
+/// A session of a mission as glories remembers it: the glory (0 for the mission as a whole), its step by text (none
+/// for the glory itself), the agent and the id.
+pub type Known = (u32, Option<String>, String, String);
 
 fn home() -> PathBuf { std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default() }
 fn full(home: &Path, s: &str) -> PathBuf { s.strip_prefix("~/").map_or_else(|| PathBuf::from(s), |rest| home.join(rest)) }
@@ -69,7 +70,7 @@ fn fill(pane: &str, id: &str, text: &str, said: &str) -> String {
     match wait(pane, id, Duration::from_secs(20)).and_then(|_| offer(pane, text)) { Ok(()) => said.into(), Err(e) => e }
 }
 fn last(all: Vec<Session>, known: &[Known]) -> Option<Session> {
-    all.into_iter().filter(|s| known.iter().any(|(_, a, id)| a == s.agent && *id == s.id)).max_by_key(|s| s.at)
+    all.into_iter().filter(|s| known.iter().any(|(_, _, a, id)| a == s.agent && *id == s.id)).max_by_key(|s| s.at)
 }
 
 /// A glory a session is on: its reference (`radio-1`), its own number, its text and detail, and its steps.
@@ -77,9 +78,9 @@ fn last(all: Vec<Session>, known: &[Known]) -> Option<Session> {
 pub struct Glory { pub id: String, pub n: u32, pub text: String, pub detail: Vec<String>, pub steps: Vec<(String, bool)> }
 
 /// What a session is for: the mission (name and what it's for), the glory it's on (or none for the mission as a whole),
-/// and the mission's open glories, so the agent has something to go by.
+/// its step if only one is picked, and the mission's open glories, so the agent has something to go by.
 #[derive(Clone, Debug)]
-pub struct Job { pub key: String, pub mission: String, pub about: String, pub name: String, pub glory: Option<Glory>, pub open: Vec<Glory> }
+pub struct Job { pub key: String, pub mission: String, pub about: String, pub name: String, pub glory: Option<Glory>, pub open: Vec<Glory>, pub step: Option<String> }
 
 /// Which agent a mission starts with, and a new id for its session. An `agent:` line on the mission says so, or one in the settings.
 pub fn plan(dir: &Path, key: &str) -> Result<(String, String), String> {
@@ -136,7 +137,7 @@ fn message(job: &Job, notes: Option<&Path>, since: Option<&[String]>) -> String 
                 out += "Steps:\n";
                 for (t, done) in &g.steps { out += &format!("- [{}] {t}\n", if *done { 'x' } else { ' ' }) }
             }
-            let next = g.steps.iter().find(|(_, done)| !done).map(|(t, _)| t.as_str());
+            let next = job.step.as_deref().or_else(|| g.steps.iter().find(|(_, done)| !done).map(|(t, _)| t.as_str()));
             out += &format!("Next: {}\n", next.unwrap_or("the glory itself; no open steps are left"));
         }
         None => out += "No single glory is picked; this session is on the mission as a whole.\n",
@@ -144,7 +145,7 @@ fn message(job: &Job, notes: Option<&Path>, since: Option<&[String]>) -> String 
     out += &format!("Notes: {}\n", notes.map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()));
     out += "Finished means it's done and checked, or only the user's part is left and they know what that is.\n";
     match &job.glory {
-        Some(g) => out += &format!("Run `glories done {}`, or `glories done {} STEP` for one step, once that's so. If you move on to another glory, run `glories on GLORY`, so this session is found under it instead.\n", g.id, g.id),
+        Some(g) => out += &format!("Run `glories done {}`, or `glories done {} STEP` for one step, once that's so. If you move on to another glory or step, run `glories on GLORY` or `glories on GLORY STEP`, so this session is found under it instead.\n", g.id, g.id),
         None => out += &format!("Run `glories on {k}-N` when you start on a glory, so this session is found under it, and `glories done {k}-N` for each glory you finish, or `glories done {k}-N STEP` for one step.\n", k = job.key),
     }
     out
@@ -158,7 +159,7 @@ pub fn ending(known: &[(String, Known)]) -> Vec<(String, u32, i64)> {
     let all = on_disk(&home);
     let mut out: Vec<(String, u32, i64)> = vec![];
     let mut newest: std::collections::HashMap<(&str, u32), &Session> = Default::default();
-    for (key, (n, agent, id)) in known {
+    for (key, (n, _step, agent, id)) in known {
         let Some(s) = all.iter().find(|s| s.agent == agent && s.id == *id) else { continue };
         let best = newest.entry((key, *n)).or_insert(s);
         if s.at > best.at { *best = s }
@@ -370,7 +371,7 @@ mod tests {
         put(h.join(".claude/projects/-elsewhere/bb-2.jsonl"), "{\"type\":\"title\"}\n{\"type\":\"user\",\"cwd\":\"/elsewhere\"}\n", 90);
         put(h.join(".omp/agent/sessions/-x/2026-01-01T00-00-00_aa-1.jsonl"), "{\"type\":\"session\",\"cwd\":\"/x\"}\n", 60);
         put(h.join(".claude/projects/-elsewhere/stray.jsonl"), "{\"type\":\"user\",\"cwd\":\"/elsewhere\"}\n", 1);
-        let of = |known: &[(&str, &str)]| last(on_disk(&h), &known.iter().map(|(a, i)| (1, a.to_string(), i.to_string())).collect::<Vec<_>>());
+        let of = |known: &[(&str, &str)]| last(on_disk(&h), &known.iter().map(|(a, i)| (1, None, a.to_string(), i.to_string())).collect::<Vec<_>>());
         assert_eq!((of(&[]), of(&[("claude", "gone")])), (None, None));
         assert_eq!(of(&[("claude", "bb-2"), ("omp", "aa-1"), ("claude", "gone")]).map(|s| (s.agent, s.id, started_in(&s.file))), Some(("omp", "aa-1".into(), Some("/x".into()))));
         let mut s = of(&[("claude", "bb-2")]).unwrap();
@@ -387,7 +388,7 @@ mod tests {
             key: "radio".into(), mission: "Radio".into(), about: "A kitchen radio".into(), name: "radio-1 Turn".into(),
             glory: Some(Glory { id: "radio-1".into(), n: 1, text: "Turn \"it\"".into(), detail: vec!["It sticks.".into()],
                 steps: vec![("Find a dial".into(), true), ("Fit it".into(), false)] }),
-            open: vec![],
+            open: vec![], step: None,
         };
         assert_eq!(command("omp --model x", "id", &job), ["omp", "--model", "x", "--session-id=id"]);
         assert_eq!(command("claude", "id", &job), ["claude", "--session-id=id", "--name=radio-1 Turn"]);
@@ -421,7 +422,7 @@ mod tests {
     }
 
     fn job(glory: Option<Glory>) -> Job {
-        Job { key: "radio".into(), mission: "Radio".into(), about: "A kitchen radio".into(), name: "radio-1 Turn".into(), glory, open: vec![] }
+        Job { key: "radio".into(), mission: "Radio".into(), about: "A kitchen radio".into(), name: "radio-1 Turn".into(), glory, open: vec![], step: None }
     }
 
     #[test]
@@ -437,6 +438,18 @@ mod tests {
         assert!(text.contains("Notes: /notes/radio.md"));
         assert!(text.contains("glories done radio-1") && text.contains("glories on GLORY"));
         assert!(!text.contains("Since"));
+    }
+
+    #[test]
+    fn a_session_pinned_to_a_step_names_it_as_next() {
+        let g = Glory { id: "radio-1".into(), n: 1, text: "Turn \"it\"".into(), detail: vec![],
+            steps: vec![("Find a dial".into(), false), ("Fit it".into(), false)] };
+        let mut j = job(Some(g));
+        j.step = Some("Fit it".into());
+        let text = message(&j, None, None);
+        // The step the session is pinned to, not the first open one.
+        assert!(text.contains("Next: Fit it"));
+        assert!(text.contains("glories on GLORY STEP"));
     }
 
     #[test]

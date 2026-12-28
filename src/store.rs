@@ -309,6 +309,10 @@ impl Store {
             if store.one::<i64>("SELECT count(*) FROM pragma_table_info('glories') WHERE name = 'declined_at'", [])? == 0 {
                 store.db.execute_batch("ALTER TABLE glories ADD COLUMN declined_at INTEGER;").map_err(say)?;
             }
+            // Which step of a glory a session is on, by its text, so its place on the mission can shift under it. Empty for none.
+            if store.one::<i64>("SELECT count(*) FROM pragma_table_info('sessions') WHERE name = 'step'", [])? == 0 {
+                store.db.execute_batch("ALTER TABLE sessions ADD COLUMN step TEXT NOT NULL DEFAULT '';").map_err(say)?;
+            }
             store.weigh()
         })?;
         store.back_up(dir)?;
@@ -683,38 +687,48 @@ impl Store {
         Ok(out)
     }
 
-    /// Remember which agent session works on what: a glory like `radio-1`, or a whole mission.
-    pub fn link(&self, what: &str, agent: &str, id: &str, on: bool) -> Res<()> {
+    /// Remember which agent session works on what: a glory like `radio-1`, or a whole mission; `step` is that
+    /// glory's step, by its own text, so it still finds it once steps are added or removed around it.
+    pub fn link(&self, what: &str, step: Option<&str>, agent: &str, id: &str, on: bool) -> Res<()> {
         let what = what.trim_start_matches('#');
         let (key, n) = match self.row(what)? { Some(_) => (what.to_string(), 0), None => reference(what)? };
         let p = self.mission(&key)?;
-        if n > 0 && !self.kept(p.id)?.iter().any(|k| k.glory.n == n) { return Err(format!("there's no #{key}-{n}")) }
-        if on { self.run("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?)", params![p.id, n, agent, id, Local::now().timestamp()])?; }
-        else { self.run("DELETE FROM sessions WHERE mission = ? AND n = ? AND agent = ? AND id = ?", params![p.id, n, agent, id])?; }
+        let step = if n == 0 { None } else { step };
+        if n > 0 {
+            let kept = self.kept(p.id)?;
+            let w = kept.iter().find(|k| k.glory.n == n).ok_or_else(|| format!("there's no #{key}-{n}"))?;
+            if let Some(s) = step && !w.glory.steps.iter().any(|st| st.0 == s) { return Err(format!("#{key}-{n} has no step like that.")) }
+        }
+        let step = step.unwrap_or("");
+        if on { self.run("INSERT OR REPLACE INTO sessions (mission, n, agent, id, at, step) VALUES (?, ?, ?, ?, ?, ?)", params![p.id, n, agent, id, Local::now().timestamp(), step])?; }
+        else { self.run("DELETE FROM sessions WHERE mission = ? AND n = ? AND agent = ? AND id = ? AND step = ?", params![p.id, n, agent, id, step])?; }
         Ok(())
     }
     /// Every session glories remembers, with its mission; the latest first.
     pub fn linked(&self) -> Res<Vec<(String, Known)>> {
-        let mut q = self.db.prepare_cached("SELECT p.key, s.n, s.agent, s.id FROM sessions s JOIN missions p ON p.id = s.mission ORDER BY s.at DESC, s.rowid DESC").map_err(say)?;
-        q.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))).and_then(Iterator::collect).map_err(say)
+        let mut q = self.db.prepare_cached("SELECT p.key, s.n, s.step, s.agent, s.id FROM sessions s JOIN missions p ON p.id = s.mission ORDER BY s.at DESC, s.rowid DESC").map_err(say)?;
+        q.query_map([], |r| { let step: String = r.get(2)?; Ok((r.get(0)?, (r.get(1)?, (!step.is_empty()).then_some(step), r.get(3)?, r.get(4)?))) }).and_then(Iterator::collect).map_err(say)
     }
-    /// What a session is on, the latest first: which glory, whether it's done, and what it says. For glory that
+    /// What a session is on, the latest first: which glory or step, whether it's done, and what it says. For glory that
     /// isn't a glory, it's the mission's name and no text.
     pub fn on(&self, agent: &str, id: &str) -> Res<Vec<(String, bool, String)>> {
         let mut out = vec![];
-        for (key, (n, a, i)) in self.linked()? {
+        for (key, (n, step, a, i)) in self.linked()? {
             if a != agent || i != id { continue }
             if n == 0 { out.push((key, false, String::new())); continue }
             let p = self.mission(&key)?;
-            out.extend(self.kept(p.id)?.into_iter().find(|k| k.glory.n == n).map(|k| (format!("{key}-{n}"), k.glory.done.is_some(), k.glory.text)));
+            out.extend(self.kept(p.id)?.into_iter().find(|k| k.glory.n == n).map(|k| match step {
+                Some(s) => { let done = k.glory.steps.iter().any(|st| st.0 == s && st.1); (format!("{key}-{n}"), done, s) }
+                None => (format!("{key}-{n}"), k.glory.done.is_some(), k.glory.text),
+            }));
         }
         Ok(out)
     }
-    /// What a session should be called: the last glory it went to work on.
+    /// What a session should be called: the last glory or step it went to work on.
     pub fn title(&self, agent: &str, id: &str) -> Res<Option<String>> {
-        let Some((key, (n, ..))) = self.linked()?.into_iter().find(|(_, (n, a, i))| *n > 0 && a == agent && i == id) else { return Ok(None) };
+        let Some((key, (n, step, ..))) = self.linked()?.into_iter().find(|(_, (n, _, a, i))| *n > 0 && a == agent && i == id) else { return Ok(None) };
         let p = self.mission(&key)?;
-        Ok(self.kept(p.id)?.into_iter().find(|k| k.glory.n == n).map(|k| name(&key, n, &k.glory.text)))
+        Ok(self.kept(p.id)?.into_iter().find(|k| k.glory.n == n).map(|k| name(&key, n, step.as_deref().unwrap_or(&k.glory.text))))
     }
 
     /// Change a glory in place, whether or not someone took it off the mission meanwhile.
@@ -791,12 +805,18 @@ impl Store {
                 if !done { w.done = None }
                 Ok(())
             })?,
-            Change::StepReworded(r, was, text) => self.glory(r, |w| {
-                let text = one_line(text);
-                if w.steps.iter().any(|s| s.0 == text && s.0 != *was) { return Err(format!("#{r} already has that step.")) }
-                match w.steps.iter_mut().find(|s| s.0 == *was) { Some(s) => s.0 = text, None => w.steps.push((text, false)) }
-                Ok(())
-            })?,
+            Change::StepReworded(r, was, text) => {
+                self.glory(r, |w| {
+                    let text = one_line(text);
+                    if w.steps.iter().any(|s| s.0 == text && s.0 != *was) { return Err(format!("#{r} already has that step.")) }
+                    match w.steps.iter_mut().find(|s| s.0 == *was) { Some(s) => s.0 = text, None => w.steps.push((text, false)) }
+                    Ok(())
+                })?;
+                // A session linked to the step by its old wording follows it to the new one.
+                let (key, n) = reference(r)?;
+                let p = self.mission(&key)?;
+                self.run("UPDATE sessions SET step = ? WHERE mission = ? AND n = ? AND step = ?", params![one_line(text), p.id, n, was])?;
+            }
             Change::Removed(r) => {
                 let (key, n) = reference(r)?;
                 let p = self.mission(&key)?;
@@ -988,7 +1008,7 @@ impl Source for Store {
     }
     fn sessions(&self, key: &str) -> Vec<Known> { self.linked().unwrap_or_default().into_iter().filter(|l| l.0 == key).map(|l| l.1).collect() }
     fn history(&self, key: &str) -> Vec<String> { Store::history(self, key).unwrap_or_default() }
-    fn link(&self, key: &str, n: u32, agent: &str, id: &str, on: bool) -> Res<()> { Store::link(self, &if n > 0 { format!("{key}-{n}") } else { key.into() }, agent, id, on) }
+    fn link(&self, key: &str, n: u32, step: Option<&str>, agent: &str, id: &str, on: bool) -> Res<()> { Store::link(self, &if n > 0 { format!("{key}-{n}") } else { key.into() }, step, agent, id, on) }
     fn wants_words(&self) -> Option<String> { self.question().ok().flatten() }
     fn keep_words(&self, answer: &str) {
         let today = day_of(Local::now());
@@ -1039,7 +1059,7 @@ mod tests {
     fn before(p: &Place) {
         let s = p.open("you");
         s.change(&done("radio-1")).unwrap();
-        s.link("radio-2", "omp", "aa-1", true).unwrap();
+        s.link("radio-2", None, "omp", "aa-1", true).unwrap();
         s.change(&Change::Hidden("radio".into(), true)).unwrap();
         drop(s);
         p.edit("last_glory:", "last_item:");
@@ -1129,23 +1149,38 @@ mod tests {
         let p = Place::new();
         let s = p.open("you");
         assert_eq!(s.title("omp", "a").unwrap(), None);
-        s.link("#radio-1", "omp", "a", true).unwrap();
-        s.link("radio", "claude", "b", true).unwrap();
-        assert!(s.link("radio-9", "omp", "a", true).is_err() && s.link("tv-1", "omp", "a", true).is_err());
+        s.link("#radio-1", None, "omp", "a", true).unwrap();
+        s.link("radio", None, "claude", "b", true).unwrap();
+        assert!(s.link("radio-9", None, "omp", "a", true).is_err() && s.link("tv-1", None, "omp", "a", true).is_err());
         assert_eq!(s.title("omp", "a").unwrap().unwrap(), "radio-1 Sign in");
         assert_eq!(s.title("claude", "b").unwrap(), None);
         // Going to glory on something else changes the name; the first glory keeps its session.
-        s.link("radio-2", "omp", "a", true).unwrap();
+        s.link("radio-2", None, "omp", "a", true).unwrap();
         assert_eq!(s.title("omp", "a").unwrap().unwrap(), "radio-2 Index errors");
         assert_eq!(s.on("omp", "a").unwrap()[0], ("radio-2".into(), false, "Index errors".into()));
         assert!(s.on("omp", "nobody").unwrap().is_empty());
         assert_eq!(s.on("claude", "b").unwrap(), [("radio".into(), false, String::new())], "work that isn't a glory");
         let mut known = Source::sessions(&s, "radio");
         known.sort();
-        assert_eq!(known, [(0, "claude".into(), "b".into()), (1, "omp".into(), "a".into()), (2, "omp".into(), "a".into())]);
-        s.link("radio-2", "omp", "a", false).unwrap();
+        assert_eq!(known, [(0, None, "claude".into(), "b".into()), (1, None, "omp".into(), "a".into()), (2, None, "omp".into(), "a".into())]);
+        s.link("radio-2", None, "omp", "a", false).unwrap();
         assert_eq!(s.title("omp", "a").unwrap().unwrap(), "radio-1 Sign in");
+        // A step, by its text, so its own place on the mission shifting doesn't lose the link.
+        s.link("radio-1", Some("Warn first"), "omp", "c", true).unwrap();
+        assert_eq!(s.title("omp", "c").unwrap().unwrap(), "radio-1 Warn first");
+        assert_eq!(s.on("omp", "c").unwrap(), [("radio-1".into(), false, "Warn first".into())]);
+        assert!(s.link("radio-1", Some("no such step"), "omp", "c", true).is_err());
         assert!(name("radio", 1, &"long ".repeat(30)).chars().count() <= 60);
+    }
+
+    #[test]
+    fn a_reworded_step_keeps_its_session() {
+        let p = Place::new();
+        let s = p.open("you");
+        s.link("radio-1", Some("Warn first"), "omp", "d", true).unwrap();
+        s.change(&Change::StepReworded("radio-1".into(), "Warn first".into(), "Warn loudly first".into())).unwrap();
+        assert_eq!(s.title("omp", "d").unwrap().unwrap(), "radio-1 Warn loudly first");
+        assert_eq!(s.on("omp", "d").unwrap(), [("radio-1".into(), false, "Warn loudly first".into())]);
     }
 
     #[test]
