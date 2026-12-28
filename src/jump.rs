@@ -246,7 +246,10 @@ fn open(home: &Path, s: &Session) -> bool {
 fn tab(at: &Path) -> Result<String, String> {
     if std::env::var_os("ZELLIJ").is_none() && std::env::var_os("ZELLIJ_SESSION_NAME").is_none() { return Err("That opens in a new Zellij tab, and glories isn't running in Zellij.".into()) }
     let name = at.file_name().and_then(|n| n.to_str()).unwrap_or("~");
-    let out = Command::new("zellij").args(["action", "new-tab", "--name", name, "--cwd"]).arg(at).stdin(Stdio::null()).output()
+    // The shell is named, though Zellij would pick the same one: a session can have a folder of its own for new tabs
+    // (`new_tab_template`), and for a pane without a command that wins over `--cwd`.
+    let shell = std::env::var_os("SHELL").filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+    let out = Command::new("zellij").args(["action", "new-tab", "--name", name, "--close-on-exit", "--cwd"]).arg(at).arg("--").arg(shell).stdin(Stdio::null()).output()
         .map_err(|e| format!("Zellij didn't answer: {e}"))?;
     if !out.status.success() { return Err(format!("Zellij said no: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("no reason given"))) }
     // new-tab returns the TAB's id, not the pane's; find the pane that belongs to it.
@@ -459,6 +462,26 @@ mod tests {
         unsafe { std::env::set_var("ZELLIJ", "0") };
         let out = Command::new("zellij").args(["list-sessions", "--short"]).output().unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).lines().any(|l| l == "glories-try"), "start a Zellij session called glories-try first");
+    }
+
+    /// Best tried in a session whose layout has `new_tab_template { pane cwd="/somewhere/else"; }`, because that's
+    /// where a tab without a command of its own ends up in the wrong folder.
+    #[test]
+    #[ignore]
+    fn a_real_tab_opens_in_the_folder_asked_for() {
+        try_session();
+        let dir = std::env::temp_dir().join("glories-try-folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        let said = dir.join("pwd");
+        let _ = std::fs::remove_file(&said);
+        let pane = tab(&dir).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        run(&pane, &["sh", "-c", &format!("pwd -P > {}", quote(&said.to_string_lossy()))]).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let at = std::fs::read_to_string(&said).unwrap();
+        act(&["close-pane", "--pane-id", &pane]).unwrap();
+        assert_eq!(Path::new(at.trim()), dir.canonicalize().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
