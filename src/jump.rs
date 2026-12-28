@@ -38,17 +38,31 @@ pub fn repo(dir: &Path, key: &str) -> Result<String, String> {
 
 /// Pick up the last of these sessions, unless it's still open somewhere. `history` is the whole mission's history,
 /// oldest first (`Store::history`), so the prefilled message can say what changed since this session last ran.
+///
+/// Opens in the mission's own repo, so a session started in the hub folder or `~/tmp`, or in a worktree that's
+/// since been removed, still lands somewhere real. Claude Code doesn't mind: it works in whatever folder it's
+/// launched from — though a folder it's never seen needs a one-time trust prompt first, same risk `start` already
+/// takes. omp minds a lot: on
+/// `--resume` it goes back to the folder saved in the session no matter where its tab is, UNLESS that folder is
+/// gone, where it instead asks (reading single keys like its own input box, so `listening` alone can't tell them
+/// apart — `wait` watches for its wording) to move the session into the folder it's launched from, and `wait`
+/// answers yes. So for omp, the mission's repo only takes over once the session's own folder is actually gone;
+/// while that folder is still there, omp keeps working in it, repo or no repo.
 pub fn resume(dir: &Path, known: &[Known], job: &Job, history: &[String]) -> Result<String, String> {
     let home = home();
     if known.is_empty() { return Err("No session on this yet. n starts one.".into()) }
     let s = last(on_disk(&home), known).ok_or("Its session isn't saved yet, or it's gone by now.")?;
     if open(&home, &s) { return Err("Its session is still open somewhere, so it's not opened twice.".into()) }
-    let at = started_in(&s.file).filter(|d| d.is_dir()).ok_or("The folder its session worked in is gone.")?;
+    let l = links(&home, dir, &job.key);
+    let at = landing(l.repo.as_deref(), started_in(&s.file).as_deref()).ok_or("The folder its session worked in is gone.")?;
     let since: Vec<String> = history.iter().filter(|l| l.as_str() > s.stamp().as_str()).cloned().collect();
-    let notes = links(&home, dir, &job.key).notes;
     let pane = tab(&at)?;
     run(&pane, &[s.agent, "--resume", &s.id])?;
-    Ok(fill(&pane, &s.id, &message(job, notes.as_deref(), Some(&since)), "Your session is open in a new tab."))
+    Ok(fill(&pane, &s.id, &message(job, l.notes.as_deref(), Some(&since)), "Your session is open in a new tab."))
+}
+/// Where to resume: the mission's repo if it's there, else where the session itself worked, if that's still there.
+fn landing(repo: Option<&Path>, started: Option<&Path>) -> Option<PathBuf> {
+    repo.filter(|d| d.is_dir()).or(started.filter(|d| d.is_dir())).map(PathBuf::from)
 }
 /// Put the prompt in once the agent is ready for it. The session is open either way, so without it that's no failure.
 fn fill(pane: &str, id: &str, text: &str, said: &str) -> String {
@@ -292,11 +306,18 @@ fn act(args: &[&str]) -> Result<(), String> {
 /// Wait until the agent with this session id listens for keys and its screen has settled, so the prompt lands in its
 /// input box and not in the shell behind it. A quiet screen alone isn't enough: it's just as quiet while the agent
 /// is still loading. Errors if that doesn't happen before `timeout`.
+///
+/// On the way there, omp may ask to move a session into the folder it's launched from, because the one saved in
+/// the session is gone. That prompt reads single keys too, so `listening` alone can't tell it apart from the real
+/// input box; this watches for its wording instead, and answers yes.
 fn wait(pane: &str, id: &str, timeout: Duration) -> Result<(), String> {
     let start = Instant::now();
     let mut last = None;
     loop {
         let now = if listening(id) { dump(pane) } else { None };
+        if let Some(s) = &now {
+            if s.contains("Move (re-root)") { act(&["write-chars", "--pane-id", pane, "y"])?; act(&["send-keys", "--pane-id", pane, "Enter"])?; last = None; std::thread::sleep(Duration::from_millis(150)); continue }
+        }
         if now.is_some() && now == last { return Ok(()) }
         last = now;
         if start.elapsed() > timeout { return Err("The session is open in a new tab, but the prompt wasn't filled in.".into()) }
@@ -377,6 +398,25 @@ mod tests {
         assert!(open(&h, &s));
         put(h.join(".claude/sessions/1.json"), "{\"sessionId\":\"bb-2\",\"pid\":99999999}", 0);
         assert!(!open(&h, &s));
+        std::fs::remove_dir_all(&h).unwrap();
+    }
+
+    #[test]
+    fn resume_lands_in_the_mission_s_repo_first_then_where_the_session_worked() {
+        let h = std::env::temp_dir().join(format!("glories-landing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&h);
+        let (repo, worked, gone) = (h.join("repo"), h.join("worked"), h.join("gone"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&worked).unwrap();
+        // Both there: the repo wins, even over a folder the session actually worked in.
+        assert_eq!(landing(Some(&repo), Some(&worked)), Some(repo.clone()));
+        // No repo, or one that's gone: fall back to where it worked, as long as that's still there.
+        assert_eq!(landing(None, Some(&worked)), Some(worked.clone()));
+        assert_eq!(landing(Some(&gone), Some(&worked)), Some(worked.clone()));
+        // The repo is gone too, or there's no repo and the worktree it worked in is gone: nowhere to land.
+        assert_eq!(landing(Some(&gone), Some(&gone)), None);
+        assert_eq!(landing(None, Some(&gone)), None);
+        assert_eq!(landing(None, None), None);
         std::fs::remove_dir_all(&h).unwrap();
     }
 
@@ -540,5 +580,29 @@ mod tests {
                 if name.ends_with(&format!("_{id}")) { let _ = std::fs::remove_dir_all(&f); }
             }
         }
+    }
+
+    /// A stand-in for omp hitting a gone folder: it asks in raw mode, same as its real input box, before either
+    /// shows up. `wait` has to answer that question itself, not paste the prompt into it, and then keep waiting
+    /// for the real input box that comes after.
+    #[test]
+    #[ignore]
+    fn wait_answers_omps_reroot_question_before_the_real_input_box() {
+        try_session();
+        let dir = std::env::temp_dir();
+        let said = dir.join("glories-try-reroot-answer");
+        let _ = std::fs::remove_file(&said);
+        let script = format!(
+            "echo loading; sleep 1; stty -icanon; printf 'Session'\\''s directory no longer exists (/gone). Move (re-root) it into the current directory? [Y/n] '; read -r ans; printf \"%s\" \"$ans\" > {}; printf 'input box\\n'; cat; exit",
+            quote(&said.to_string_lossy())
+        );
+        let pane = tab(&dir).unwrap();
+        run(&pane, &["sh", "-c", &script, "try-reroot"]).unwrap();
+        wait(&pane, "try-reroot", Duration::from_secs(20)).unwrap();
+        let screen = dump(&pane).unwrap();
+        assert!(screen.contains("input box") && !screen.contains("Move (re-root)"), "screen:\n{screen}");
+        assert_eq!(std::fs::read_to_string(&said).unwrap(), "y");
+        act(&["close-pane", "--pane-id", &pane]).unwrap();
+        std::fs::remove_file(&said).unwrap();
     }
 }

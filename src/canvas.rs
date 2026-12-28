@@ -320,6 +320,56 @@ pub fn chunks(ink: &Ink, w: usize) -> Vec<Ink> {
     out
 }
 
+/// Where lines break for text `w` cells wide, as spans of character index: before a word that would
+/// not fit, keeping the space that ends the line before it. Only a word longer than the line is cut,
+/// cell by cell. Shared by the row math for the cursor (`input::rows`) and the lines drawn while
+/// typing (`wrapped`), so the two always agree on where a line breaks.
+pub fn breaks(chars: &[char], w: usize) -> Vec<(usize, usize)> {
+    if w == 0 || chars.is_empty() {
+        return vec![(0, chars.len())];
+    }
+    let w = w as i32;
+    // A token too wide for an empty line is cut into full-width pieces, keeping the short last one.
+    let force = |start: usize, end: usize, out: &mut Vec<(usize, usize)>| -> (usize, i32) {
+        let (mut seg, mut used) = (start, 0);
+        for i in start..end {
+            let cw = wide(chars[i]);
+            if used + cw > w && used > 0 {
+                out.push((seg, i));
+                seg = i;
+                used = 0;
+            }
+            used += cw;
+        }
+        (seg, used)
+    };
+    let (mut out, mut line, mut used, mut i) = (vec![], 0usize, 0i32, 0usize);
+    while i < chars.len() {
+        let start = i;
+        let gap = chars[i] == ' ';
+        while i < chars.len() && (chars[i] == ' ') == gap { i += 1 }
+        let width: i32 = chars[start..i].iter().map(|&c| wide(c)).sum();
+        if used > 0 && used + width > w {
+            out.push((line, start));
+            (line, used) = (start, 0);
+        }
+        if used == 0 && width > w {
+            (line, used) = force(start, i, &mut out);
+        } else {
+            used += width;
+        }
+    }
+    out.push((line, chars.len()));
+    out
+}
+
+/// Break letters into lines at spaces, keeping every character, for text being typed; only a word
+/// longer than the line is split. Uses the same breaks as `input::rows`, so the cursor stays lined up.
+pub fn wrapped(ink: &Ink, w: usize) -> Vec<Ink> {
+    let chars: Vec<char> = ink.iter().map(|l| l.0).collect();
+    breaks(&chars, w).into_iter().map(|(s, e)| ink[s..e].to_vec()).collect()
+}
+
 /// One line of letters, shortened to fit.
 pub fn clip(mut ink: Ink, w: usize) -> Ink {
     if ink.iter().map(|l| wide(l.0)).sum::<i32>() <= w as i32 {
@@ -340,4 +390,32 @@ pub fn cut(s: &str, w: usize) -> String {
     let mut room = w as i32 - 1;
     let kept: String = s.chars().take_while(|&c| { room -= wide(c); room >= 0 }).collect();
     kept.trim_end().to_string() + "…"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ink(s: &str) -> Ink { s.chars().map(|c| (c, [0.0; 3], 0)).collect() }
+    fn text(i: &Ink) -> String { i.iter().map(|l| l.0).collect() }
+
+    #[test]
+    fn breaks_at_a_space_instead_of_mid_word() {
+        // At width 8, cutting exactly would split "reverb" as "ra re" / "verb"; wrapping at the
+        // space keeps it whole, even though that leaves room unused on the line before it.
+        let spans = breaks(&"radio reverb".chars().collect::<Vec<_>>(), 8);
+        assert_eq!(spans, vec![(0, 6), (6, 12)]);
+    }
+
+    #[test]
+    fn only_a_word_longer_than_the_line_is_split() {
+        let spans = breaks(&"abcdefghij".chars().collect::<Vec<_>>(), 4);
+        assert_eq!(spans, vec![(0, 4), (4, 8), (8, 10)], "no spaces to break at, so the word is cut");
+    }
+
+    #[test]
+    fn wrapped_matches_the_same_breaks_as_chars() {
+        let lines = wrapped(&ink("radio reverb"), 8);
+        assert_eq!(lines.iter().map(text).collect::<Vec<_>>(), vec!["radio ".to_string(), "reverb".to_string()]);
+    }
 }

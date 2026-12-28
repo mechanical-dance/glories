@@ -433,6 +433,14 @@ impl App {
         for t in self.missions.iter().flat_map(|p| &p.types) { if !out.contains(t) && live(t) { out.push(t.clone()) } }
         out
     }
+    /// The one type behind today's exaltations, when there are several and they all share one.
+    fn greeting_type(&self) -> Option<String> {
+        let done: Vec<&data::Glory> = self.glories.iter().filter(|g| g.done.is_some_and(|d| self.today(d))).collect();
+        if done.len() < 2 { return None }
+        let mut all: Vec<String> = vec![];
+        for g in &done { for t in &self.missions[g.mission].types { if !all.contains(t) { all.push(t.clone()) } } }
+        all.into_iter().find(|t| done.iter().all(|g| self.missions[g.mission].types.contains(t)))
+    }
     /// Everything, only what's awake, only what's napping. The picked type stays if there's any of it.
     fn turn_over(&mut self) {
         self.chose = self.now;
@@ -1003,7 +1011,7 @@ impl App {
         Hint { insert: format!("#{}", self.id(i)), what: self.bare(&self.glories[i].text), c: accent(&self.missions[p]), glory: Some(i) }
     }
 
-    /// Completions for the `@mission` or `#glory` being typed, and where it starts.
+    /// Completions for the `@mission` or `#mission`/`#glory` being typed, and where it starts.
     fn suggest(&self) -> (usize, Vec<Hint>) {
         let Some(e) = &self.edit else { return (0, vec![]) };
         let from = e.text[..e.cur].iter().rposition(|&c| c == ' ').map_or(0, |i| i + 1);
@@ -1029,6 +1037,13 @@ impl App {
             let mut hits: Vec<usize> = (0..self.glories.len()).filter(|&i| self.id(i).contains(q) || self.glories[i].text.to_lowercase().contains(q)).collect();
             hits.sort_by_key(|&i| (self.glories[i].done.is_some(), !near.contains(&i), !self.id(i).starts_with(q)));
             out.extend(hits.into_iter().map(|i| self.hint(i)));
+            // Missions follow the glories; a mission's key can end in a number just like a glory's id,
+            // but `resolve` always answers for the glory first, so typing one never lands on the other.
+            for p in &self.missions {
+                if p.key.contains(q) || p.name.to_lowercase().contains(q) {
+                    out.push(Hint { insert: format!("#{}", p.key), what: p.name.clone(), c: accent(p), glory: None });
+                }
+            }
         }
         if out.iter().any(|o| o.insert == word) { out.clear() }
         out.truncate(5);
@@ -1425,11 +1440,14 @@ impl App {
         links::find(&c).into_iter().next().map(|f| f.url)
     }
 
-    /// What `@mission` or `#glory` names, if anything still answers to it.
+    /// What `@mission` or `#mission`/`#glory` names, if anything still answers to it. A glory's id
+    /// wins a tie with a mission key that happens to look just like it (`radio-0`): an exact glory
+    /// is checked first, a mission only once no glory answers to the same text.
     fn resolve(&self, name: &str) -> Option<Target> {
         if let Some(k) = name.strip_prefix('@') { return self.missions.iter().position(|p| p.key == k).map(Now) }
         let k = name.strip_prefix('#')?;
-        (0..self.glories.len()).find(|&i| self.id(i) == k).map(Glory)
+        if let Some(i) = (0..self.glories.len()).find(|&i| self.id(i) == k) { return Some(Glory(i)) }
+        self.missions.iter().position(|p| p.key == k).map(Now)
     }
 
     /// The first `@mission` or `#glory` in a line that still points at something.
@@ -1458,15 +1476,18 @@ impl App {
         out
     }
 
-    /// The colour of a reference, faint once its glory is closed or declined.
+    /// The colour of a reference, faint once its glory is closed or declined. Same tie-break as
+    /// `resolve`: the glory first, the mission only if no glory has that exact id.
     fn refers(&self, name: &str) -> Option<C> {
         if let Some(k) = name.strip_prefix('@') {
             let person = || self.people.iter().any(|p| p.key == k).then(|| hex(PERSON));
             return self.missions.iter().find(|p| p.key == k).map(accent).or_else(person);
         }
         let k = name.strip_prefix('#')?;
-        let i = (0..self.glories.len()).find(|&i| self.id(i) == k)?;
-        Some(if self.glories[i].done.is_some() || self.glories[i].declined { hex(FAINT) } else { accent(&self.missions[self.glories[i].mission]) })
+        if let Some(i) = (0..self.glories.len()).find(|&i| self.id(i) == k) {
+            return Some(if self.glories[i].done.is_some() || self.glories[i].declined { hex(FAINT) } else { accent(&self.missions[self.glories[i].mission]) });
+        }
+        self.missions.iter().find(|p| p.key == k).map(accent)
     }
 
     /// Light runs through a closed glory's words and leaves them faint and struck through.
@@ -1508,7 +1529,7 @@ impl App {
     fn typed_into(&self, f: &mut Face, m: &mut Marks, x: i32, y: i32, w: usize) -> i32 {
         let mut y = y;
         if let Some(e) = &self.edit { e.wrap.set(w) }
-        for l in chunks(&self.typed(), w) {
+        for l in wrapped(&self.typed(), w) {
             if let Some(at) = l.iter().position(|c| c.0 == '▏') {
                 m.caret = Some((x + l[..at].iter().map(|c| wide(c.0)).sum::<i32>(), y));
             }
@@ -1535,6 +1556,7 @@ impl App {
         } else { mission.moved.clone() };
         f.put(3, 1, &cut(&mission.types.join(" · "), inner.saturating_sub(moved.width() + 2)), a, false);
         f.right(1, &moved, faint);
+        if !big { if let Some(s) = &since { f.right(2, s, faint); } }
         f.put(3, 3, &mission.name, text, true);
         let mut y = 5;
         // Without a tagline there's no row for it, only a hint while the cursor is there.
@@ -1565,11 +1587,11 @@ impl App {
             let words: usize = it.detail.iter().map(|d| flow(&self.rich(d, faint), inner.saturating_sub(4).clamp(10, 72)).len()).sum();
             let shown = if self.stepped(i) { &it.steps[..] } else { &[] };
             let steps: usize = shown.iter().enumerate().map(|(k, s)| if self.editing(Step(i, k)) {
-                chunks(&self.typed(), inner - 6).len()
+                wrapped(&self.typed(), inner - 6).len()
             } else {
                 flow(&self.rich(&s.text, faint), inner - 6).len()
             }).sum();
-            let new_step = if self.editing(NewStep(i)) { chunks(&self.typed(), inner - 6).len() } else { 0 };
+            let new_step = if self.editing(NewStep(i)) { wrapped(&self.typed(), inner - 6).len() } else { 0 };
             let said = !self.mentioned(&self.id(i), i).is_empty() as usize;
             1 + (words + steps + new_step + said) as i32
         } else { 1 };
@@ -1673,9 +1695,12 @@ impl App {
             y = self.typed_into(&mut f, &mut m, 5, y, inner - 4) + 1;
         }
         if big {
-            // Notes that mention this mission or one of its glories.
-            let (at, tag) = (format!("@{}", mission.key), format!("#{}-", mission.key));
-            let about: Vec<_> = self.notes.iter().filter(|n| n.text.contains(&at) || n.text.contains(&tag)).collect();
+            // Notes that mention this mission or one of its glories, by `@key`, `#key-glory` or the
+            // mission's own `#key` (checked whole, so it doesn't also catch a glory's `#key-3`).
+            let (at, steps) = (format!("@{}", mission.key), format!("#{}-", mission.key));
+            let bare = format!("#{}", mission.key);
+            let said = |s: &str| s.match_indices(&bare).any(|(i, _)| !s[i + bare.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '-'));
+            let about: Vec<_> = self.notes.iter().filter(|n| n.text.contains(&at) || n.text.contains(&steps) || said(&n.text)).collect();
             if y + 1 < h - 2 && !about.is_empty() {
                 y += 1;
                 for note in &about {
@@ -1707,7 +1732,7 @@ impl App {
             let hue = note_hue(line.hue);
             let typing = self.editing(Note(n));
             if typing { if let Some(e) = &self.edit { e.wrap.set(room) } }
-            let lines = if typing { chunks(&self.typed(), room) } else {
+            let lines = if typing { wrapped(&self.typed(), room) } else {
                 let ink = self.rich(&line.text, if line.depth == 0 { soft } else { mix(soft, faint, 0.3) });
                 let ink = if line.done { self.declined_ink(ink) } else { ink };
                 flow(&ink, room)
@@ -1789,7 +1814,7 @@ impl App {
         if self.notes_open {
             ("notes", vec![
                 ("enter", "new line"), ("tab", "sub-point, at the start of a line"), ("shift+tab", "back out a level"),
-                ("↑ ↓", "other lines"), ("@", "mention a mission or a person"), ("#", "link a glory"), ("tab  esc", "put the notes away"),
+                ("↑ ↓", "other lines"), ("@", "mention a mission or a person"), ("#", "link a glory or a mission"), ("tab  esc", "put the notes away"),
                 ("alt ← →", "word by word; alt ⌫ deletes a word"), ("ctrl a e k u w", "line start, end, cut to end, clear to start, delete word"),
                 ("ctrl d, at the end", "tick off a note or a point; again takes it back"),
                 ("ctrl ⌫, at the start", "delete the whole note, points and all; u brings it back"),
@@ -1869,12 +1894,37 @@ impl App {
             (n, true) => format!("{} {are} napping. No rush.", count(n)),
         };
         line[..1].make_ascii_uppercase();
-        if let Some(t) = &self.only {
-            let mut day = format!("{t} day. {line}");
-            day[..1].make_ascii_uppercase();
-            line = day;
+        // The "music day" greeting only makes sense with no focus chosen.
+        if self.only.is_none() {
+            if let Some(t) = self.greeting_type() {
+                let mut day = format!("{t} day. {line}");
+                day[..1].make_ascii_uppercase();
+                line = day;
+            }
         }
         cv.put(3, 2, &line, soft, false, false);
+        // What got done today, one line under the greeting; nothing when nothing is done.
+        let mut caught: Vec<(f32, String)> = self.glories.iter().filter_map(|it| {
+            let at = it.done? + LINGER;
+            let name = it.done_name.clone().unwrap_or_else(|| self.bare(&it.text));
+            (self.now >= at && self.today(at - LINGER)).then(|| (at, name))
+        }).collect();
+        caught.extend(self.finished.iter().filter(|f| self.today(f.1)).map(|&(p, at)| (at, self.missions[p].name.clone())));
+        caught.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if !caught.is_empty() {
+            let room = (w - 6) as usize;
+            let mut names: Vec<&str> = vec![];
+            let mut used = 0usize;
+            for (_, name) in &caught {
+                let add = if names.is_empty() { name.width() } else { 3 + name.width() };
+                if used + add + 14 > room && !names.is_empty() { break }
+                names.push(name); used += add;
+            }
+            let rest = caught.len() - names.len();
+            let mut line = format!("✦ {} today: {}", caught.len(), names.join(" · "));
+            if rest > 0 { line.push_str(&format!(" · +{rest}")) }
+            cv.put(3, 3, &cut(&line, room), mix(soft, hex(GOLD), 0.45), false, false);
+        }
         let right = |cv: &mut Canvas, y: i32, s: &str, c: C, bold: bool| cv.put(w - 3 - s.width() as i32, y, s, c, bold, false);
         right(&mut cv, 1, &clock.format("%H:%M").to_string(), text, true);
         right(&mut cv, 2, &clock.format("%a %-d %b").to_string(), soft, false);
@@ -1986,27 +2036,6 @@ impl App {
                         cv.ink(at + 2, y, l, false);
                         y += 1;
                     }
-                }
-            }
-            // What got done today, in whatever room the notes leave; newest first, whole missions in bold, glories under their short names.
-            let mut caught: Vec<(f32, C, String, bool)> = self.glories.iter().filter_map(|it| {
-                let at = it.done? + LINGER;
-                let name = it.done_name.clone().unwrap_or_else(|| self.bare(&it.text));
-                (self.now >= at && self.today(at - LINGER)).then(|| (at, accent(&self.missions[it.mission]), name, false))
-            }).collect();
-            caught.extend(self.finished.iter().filter(|f| self.today(f.1)).map(|&(p, at)| (at, accent(&self.missions[p]), self.missions[p].name.clone(), true)));
-            caught.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let gap = if h >= 32 { 2 } else { 1 };
-            if !caught.is_empty() && y + gap + 1 < h - 1 {
-                y += gap;
-                cv.put(x, y, "exaltations", text, true, false);
-                y += 1;
-                for (at, a, name, whole) in caught.iter().take(6.min(h - 1 - y) as usize) {
-                    let fresh = 1.0 - ease(self.now - at);
-                    if fresh > 0.0 { cv.glow(x, y, *a, 0.5 * fresh) }
-                    cv.put(x, y, "●", *a, false, false);
-                    cv.put(x + 2, y, &cut(name, room - 2), mix(if *whole { text } else { soft }, hex(GOLD), fresh), *whole, false);
-                    y += 1;
                 }
             }
         } else if !self.open {
@@ -2718,6 +2747,32 @@ mod tests {
     }
 
     #[test]
+    fn missions_can_be_mentioned_with_hash_too() {
+        let mut app = app("demo");
+        play(&mut app, "\t#rad");
+        assert!(app.suggest().1.iter().any(|h| h.insert == "#radio"), "a mission suggestion follows the glories");
+        play(&mut app, "io\x1b");
+        assert_eq!(app.notes[0].text, "#radio");
+        let p = app.missions.iter().position(|m| m.key == "radio").unwrap();
+        assert_eq!(app.rich("#radio", hex(TEXT))[0].1, accent(&app.missions[p]), "#radio takes the mission's colour");
+        assert!(app.resolve("#radio") == Some(Now(p)));
+    }
+
+    #[test]
+    fn a_glory_id_wins_over_a_mission_key_that_reads_the_same() {
+        let mut app = app("demo");
+        let i = app.glories.iter().position(|g| g.mission == 0 && g.done.is_none() && !g.declined).unwrap();
+        let gid = app.id(i);
+        // A mission whose key is, letter for letter, some other glory's id.
+        app.missions.push(data::Mission {
+            key: gid.clone(), name: "Decoy".into(), types: vec!["dev".into()], status: 0,
+            moved: String::new(), now: String::new(), about: String::new(), hidden: false, closed: None, held: 0.0, created: None,
+        });
+        assert!(app.resolve(&format!("#{gid}")) == Some(Glory(i)), "the glory answers first");
+        assert_eq!(app.refers(&format!("#{gid}")), Some(accent(&app.missions[app.glories[i].mission])), "the glory's own colour, not the decoy mission's");
+    }
+
+    #[test]
     fn markdown_reads_well() {
         let app = app("demo");
         let look = |s: &str| app.rich(s, hex(TEXT)).iter().map(|l| (l.0, l.2)).collect::<Vec<_>>();
@@ -2960,6 +3015,30 @@ mod tests {
     }
 
     #[test]
+    fn exaltations_line_under_greeting() {
+        let row = |cv: &Canvas, s: &str| (0..cv.h).find(|&y| (0..cv.w).map(|x| cv.px[(y * cv.w + x) as usize].ch).collect::<String>().contains(s));
+        let mut a = app("demo");
+        assert!(row(&a.draw(140, 40), "today:").is_none());
+        for i in 0..a.glories.len().min(3) { a.glories[i].done = Some(-2.0); }
+        let cv = a.draw(140, 40);
+        let y = row(&cv, "today:").unwrap();
+        assert_eq!(y, 3);
+        assert!(row(&cv, "✦ 3 today:").is_some());
+        // A long note does not push the line away.
+        a.notes.push(Line { text: "a very long note that wraps over several lines and keeps going and going and going".into(), depth: 0, hue: 1 });
+        let cv = a.draw(140, 40);
+        assert!(row(&cv, "today:").is_some());
+        // Small and narrow windows still show it.
+        let cv = a.draw(120, 24);
+        assert!(row(&cv, "today:").is_some());
+        let cv = a.draw(60, 24);
+        assert!(row(&cv, "today:").is_some());
+        // Nothing done today: no line.
+        let mut a2 = app("demo");
+        assert!(row(&a2.draw(140, 40), "today:").is_none());
+    }
+
+    #[test]
     fn finished_things_never_move_the_notes() {
         let row = |cv: &Canvas, s: &str| (0..cv.h).find(|&y| (0..cv.w).map(|x| cv.px[(y * cv.w + x) as usize].ch).collect::<String>().contains(s));
         for h in [24, 32, 42] {
@@ -2970,7 +3049,7 @@ mod tests {
             for i in 0..app.glories.len() { app.glories[i].done = Some(-100.0) }
             let after = row(&app.draw(140, h), "notes");
             assert!(after.is_some() && after <= before);
-            if h == 42 { assert!(row(&app.draw(140, h), "exaltations") > after) }
+            if h == 42 { assert!(row(&app.draw(140, h), "today:").is_some()) }
         }
     }
 
@@ -3242,6 +3321,83 @@ mod wrap_tests {
 
     fn face_rows(app: &App, p: usize, w: i32, h: i32) -> Vec<String> { rows(&app.face(p, w, h, true).0) }
 
+    /// Every word that made it onto the rows, caret stripped, so a torn word shows up as a run that
+    /// isn't in the original text.
+    fn visible_words(rs: &[String]) -> std::collections::HashSet<String> {
+        rs.iter().flat_map(|r| r.replace('▏', " ").split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect()
+    }
+
+    #[test]
+    fn typing_never_splits_a_word_in_a_mission_glory_or_step() {
+        let mut app = app("demo");
+        let phrase = "alpha bravo charlielong delta echofoxtrot golf hotelindia";
+        let words: Vec<&str> = phrase.split_whitespace().collect();
+        let glory = app.glories.iter().position(|g| !g.steps.is_empty()).unwrap();
+        for w in [12usize, 14, 20, 30] {
+            for target in [Now(0), Glory(glory), Step(glory, 0)] {
+                app.start(target);
+                let e = app.edit.as_mut().unwrap();
+                e.text = phrase.chars().collect();
+                e.cur = e.text.len();
+                let mut f = Face::new(60, 20);
+                let mut m = Marks::default();
+                app.typed_into(&mut f, &mut m, 3, 1, w);
+                let rs = rows(&f);
+                let seen = visible_words(&rs);
+                for &word in &words {
+                    assert!(seen.contains(word), "width {w}: {word} split across rows\n{rs:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typing_a_note_never_splits_a_word_either() {
+        let mut app = app("demo");
+        let phrase = "alpha bravo charlielong delta echofoxtrot golf hotelindia";
+        let words: Vec<&str> = phrase.split_whitespace().collect();
+        app.start(Note(0));
+        let e = app.edit.as_mut().unwrap();
+        e.text = phrase.chars().collect();
+        e.cur = e.text.len();
+        for w in [20, 28, 40] {
+            let (f, _) = app.notes_face(w, 20);
+            let rs = rows(&f);
+            let seen = visible_words(&rs);
+            for &word in &words {
+                assert!(seen.contains(word), "note at width {w}: {word} split across rows\n{rs:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_at_rest_still_never_splits_a_word() {
+        let mut app = app("demo");
+        let phrase = "alpha bravo charlielong delta echofoxtrot golf hotelindia";
+        app.missions[0].now = phrase.into();
+        let rs = face_rows(&app, 0, 46, 20);
+        let seen = visible_words(&rs);
+        for word in phrase.split_whitespace() {
+            assert!(seen.contains(word), "{word} split across rows at rest\n{rs:?}");
+        }
+    }
+
+    #[test]
+    fn up_and_down_keep_the_cursor_right_on_word_wrapped_lines() {
+        let mut app = app("demo");
+        app.start(Now(0));
+        let e = app.edit.as_mut().unwrap();
+        e.text = "radio reverb tape".chars().collect();
+        e.cur = e.text.len();
+        e.wrap.set(8);
+        // At width 8 the rows are "radio ", "reverb " and "tape": column 4 (after the cursor at the
+        // end of "tape") going up should land on column 4 of "reverb", then of "radio".
+        assert!(input::vertical(&e.text.clone(), &mut e.cur, false, 8));
+        assert_eq!(e.cur, 10, "column 4 of the row that holds reverb");
+        assert!(input::vertical(&e.text.clone(), &mut e.cur, false, 8));
+        assert_eq!(e.cur, 4, "column 4 of the row that holds radio");
+    }
+
     #[test]
     fn a_long_step_shows_all_its_words_over_several_rows() {
         let mut app = app("demo");
@@ -3320,5 +3476,42 @@ mod wrap_tests {
         let step_last = rs.iter().rposition(|r| r.contains("lima")).unwrap();
         let next_row = rs.iter().position(|r| r.contains(app.glories[next].text.split_whitespace().next().unwrap())).unwrap();
         assert!(next_row > step_last, "step ends at {step_last}, next at {next_row}");
+    }
+
+    #[test]
+    fn a_closed_card_shows_the_created_date_under_the_moved_date() {
+        let mut app = app("demo");
+        app.missions[0].created = Some("2026-01-15".into());
+        let rs = rows(&app.face(0, 60, 12, false).0);
+        let moved = rs.iter().position(|r| r.contains(app.missions[0].moved.as_str())).unwrap();
+        let since = rs.iter().position(|r| r.contains("since 15 Jan")).unwrap();
+        assert!(since > moved, "{rs:?}");
+    }
+
+    #[test]
+    fn the_greeting_only_appears_with_no_focus_and_one_type_today() {
+        let mut app = app("demo");
+        let p = 0;
+        let ids: Vec<usize> = app.glories.iter().enumerate().filter(|(_, g)| g.mission == p && g.done.is_none()).map(|(i, _)| i).collect();
+        assert!(ids.len() >= 2);
+        for &i in &ids[..2] { app.glories[i].done = Some(-2.0); }
+        app.now = 0.0;
+        let line = |app: &mut App| { let cv = app.draw(140, 42); (0..8 * cv.w).map(|i| cv.px[i as usize].ch).collect::<String>() };
+        assert!(line(&mut app).contains("day."), "{:?}", line(&mut app));
+        let t = app.missions[p].types[0].clone(); let tc = format!("{}{}", t[..1].to_uppercase(), &t[1..]);
+        assert!(line(&mut app).contains(&format!("{} day.", tc)), "{:?}", line(&mut app));
+        // With a focus chosen, no greeting.
+        app.only = Some(t.clone());
+        assert!(!line(&mut app).contains("day."));
+        // With glories of two types done today, no greeting either.
+        app.only = None;
+        app.glories[ids[0]].mission = 1;
+        if app.missions[1].types.iter().all(|t| !app.missions[p].types.contains(t)) {
+            assert!(app.greeting_type().is_none());
+        } else {
+            app.glories[ids[0]].mission = 1;
+            app.missions[1].types = vec!["zzz".into()];
+            assert!(app.greeting_type().is_none());
+        }
     }
 }
