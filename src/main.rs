@@ -1540,9 +1540,23 @@ impl App {
         // Whatever doesn't fit is counted on the last row. The picked glory always gets a place.
         let room = (h - 2 - y).max(0);
         let picked = if big { glories.iter().position(|&i| self.unfolded(i)) } else { glories.iter().position(|&i| reach == Some(i)) };
-        // A glory's own height, not counting the gap that follows it.
-        let own = |i: usize| if big && self.unfolded(i) {
+        let tail_of = |i: usize| -> String {
             let it = &self.glories[i];
+            let mut tail = if it.declined { "declined".into() } else if it.done.is_some() { "done".into() } else if it.yours { length(it.mins) } else { "agent".to_string() };
+            if let Some(d) = it.left.filter(|d| *d <= SOON && it.done.is_none()) { tail = if big && !tail.is_empty() { format!("{}   {tail}", days(d)) } else { days(d) } }
+            if big && !it.steps.is_empty() && it.done.is_none() && !it.declined {
+                tail = format!("{}/{}   {tail}", it.steps.iter().filter(|s| s.done.is_some()).count(), it.steps.len());
+            }
+            if big { tail = format!("{tail}   {}", self.id(i)) }
+            tail
+        };
+        // A glory's own height, not counting the gap that follows it.
+        let own = |i: usize| if big {
+            let it = &self.glories[i];
+            let room = inner.saturating_sub(4 + tail_of(i).width());
+            let text_lines = if self.unfolded(i) {
+                if self.editing(Glory(i)) { wrapped(&self.typed(), room).len() } else { flow(&self.rich(&it.text, if self.cursor == Glory(i) { text } else { soft }), room).len() }
+            } else { 1 };
             let words: usize = it.detail.iter().map(|d| flow(&self.rich(d, faint), inner.saturating_sub(4).clamp(10, 72)).len()).sum();
             let shown = if self.stepped(i) { &it.steps[..] } else { &[] };
             let steps: usize = shown.iter().enumerate().map(|(k, s)| if self.editing(Step(i, k)) {
@@ -1552,7 +1566,7 @@ impl App {
             }).sum();
             let new_step = if self.editing(NewStep(i)) { wrapped(&self.typed(), inner - 6).len() } else { 0 };
             let said = !self.mentioned(&self.id(i), i).is_empty() as usize;
-            1 + (words + steps + new_step + said) as i32
+            text_lines as i32 + (words + steps + new_step + said) as i32
         } else { 1 };
         // Done and declined sit flush against each other: no blank row between two of them, the usual gap everywhere else.
         let rows = |l: &[usize]| -> i32 {
@@ -1579,61 +1593,94 @@ impl App {
             rest = glories.iter().copied().filter(|i| !on.contains(i)).collect();
             glories = on;
         }
+        // The list scrolls with the cursor: the cursor's line stays in the card.
+        let mut scroll = 0i32;
+        if big {
+            let room2 = (h - 2 - y).max(0);
+            let total = rows(&glories);
+            if total > room2 {
+                let cur = match self.cursor { Glory(i) | Step(i, _) | NewStep(i) => Some(i), _ => None };
+                let mut crow = 0i32;
+                for &i in glories.iter() {
+                    if Some(i) == cur { break }
+                    crow += own(i) + gap - 1;
+                }
+                if let Step(i, k) = self.cursor {
+                    let it = &self.glories[i];
+                    let det: usize = it.detail.iter().map(|d| flow(&self.rich(d, faint), inner.saturating_sub(4).clamp(10, 72)).len()).sum();
+                    let before: usize = it.steps.iter().enumerate().take(k).map(|(_, s)| flow(&self.rich(&s.text, faint), inner - 6).len()).sum();
+                    crow += 1 + det as i32 + before as i32;
+                }
+                scroll = (crow - (room2 - 1)).max(0).min(total - room2);
+            }
+        }
+        let top = y;
+        y -= scroll;
         for (k, &i) in glories.iter().enumerate() {
             if y >= h - 2 { break }
             let it = &self.glories[i];
             let on = if big { self.cursor == Glory(i) } else { !self.open && reach == Some(i) };
-            f.put(3, y, if it.declined { "✕" } else { self.mark(it.done, false, on) }, a, false);
-            m.spots.push((Glory(i), 3, y));
-            let mut tail = if it.declined { "declined".into() } else if it.done.is_some() { "done".into() } else if it.yours { length(it.mins) } else { "agent".to_string() };
-            if let Some(d) = it.left.filter(|d| *d <= SOON && it.done.is_none()) { tail = if big && !tail.is_empty() { format!("{}   {tail}", days(d)) } else { days(d) } }
-            if big && !it.steps.is_empty() && it.done.is_none() && !it.declined {
-                tail = format!("{}/{}   {tail}", it.steps.iter().filter(|s| s.done.is_some()).count(), it.steps.len());
-            }
-            if big { tail = format!("{tail}   {}", self.id(i)) }
+            let tail = tail_of(i);
             let room = inner.saturating_sub(4 + tail.width());
-            if big && self.editing(Glory(i)) {
-                y = self.typed_into(&mut f, &mut m, 5, y, room) - 1;
-            } else {
-                let ink = clip(self.rich(&it.text, if on { text } else { soft }), room);
-                let ink = if it.declined { self.declined_ink(ink) } else { self.swept(ink, it.done) };
-                f.ink(5, y, &ink, on);
+            if y >= top {
+                f.put(3, y, if it.declined { "✕" } else { self.mark(it.done, false, on) }, a, false);
+                m.spots.push((Glory(i), 3, y));
+                f.right(y, &tail, faint);
             }
-            f.right(y, &tail, faint);
-            y += 1;
+            if big && self.editing(Glory(i)) {
+                if y >= top { y = self.typed_into(&mut f, &mut m, 5, y, room) } else { y += wrapped(&self.typed(), room).len() as i32 }
+            } else if big && self.unfolded(i) {
+                let lines = flow(&self.rich(&it.text, if on { text } else { soft }), room);
+                let lines: Vec<_> = if it.declined { lines.into_iter().map(|l| self.declined_ink(l)).collect() } else { lines.into_iter().map(|l| self.swept(l, it.done)).collect() };
+                for l in &lines {
+                    if y >= top && y < h - 2 { f.ink(5, y, l, on); }
+                    y += 1;
+                }
+            } else {
+                if y >= top {
+                    let ink = clip(self.rich(&it.text, if on { text } else { soft }), room);
+                    let ink = if it.declined { self.declined_ink(ink) } else { self.swept(ink, it.done) };
+                    f.ink(5, y, &ink, on);
+                }
+                y += 1;
+            }
             if big && self.unfolded(i) {
                 for l in it.detail.iter().flat_map(|d| flow(&self.rich(d, faint), inner.saturating_sub(4).clamp(10, 72))) {
                     if y >= h - 2 { break }
-                    f.ink(5, y, &l, false);
+                    if y >= top { f.ink(5, y, &l, false); }
                     y += 1;
                 }
                 for (k, s) in it.steps.iter().enumerate().take_while(|_| self.stepped(i)) {
                     if y >= h - 2 { break }
                     let on = self.cursor == Step(i, k);
                     if self.editing(Step(i, k)) {
-                        f.put(5, y, self.mark(s.done, true, on), a, on);
-                        m.spots.push((Step(i, k), 5, y));
+                        if y >= top {
+                            f.put(5, y, self.mark(s.done, true, on), a, on);
+                            m.spots.push((Step(i, k), 5, y));
+                        }
                         y = self.typed_into(&mut f, &mut m, 7, y, inner - 6);
                     } else {
                         let lines = flow(&self.rich(&s.text, if on { text } else { mix(soft, faint, 0.4) }), inner - 6);
                         for (li, l) in lines.iter().enumerate() {
                             if y >= h - 2 { break }
-                            if li == 0 {
-                                f.put(5, y, self.mark(s.done, true, on), a, on);
-                                m.spots.push((Step(i, k), 5, y));
+                            if y >= top {
+                                if li == 0 {
+                                    f.put(5, y, self.mark(s.done, true, on), a, on);
+                                    m.spots.push((Step(i, k), 5, y));
+                                }
+                                f.ink(7, y, &self.swept(l.clone(), s.done), on);
                             }
-                            f.ink(7, y, &self.swept(l.clone(), s.done), on);
                             y += 1;
                         }
                     }
                 }
                 if self.editing(NewStep(i)) {
-                    f.put(5, y, "◦", a, false);
+                    if y >= top { f.put(5, y, "◦", a, false); }
                     y = self.typed_into(&mut f, &mut m, 7, y, inner - 6);
                 }
                 let said = self.mentioned(&self.id(i), i);
                 if !said.is_empty() && y < h - 2 {
-                    f.ink(5, y, &clip(plain(&format!("also in {}", said.join(", ")), mix(soft, faint, 0.55)), inner - 4), false);
+                    if y >= top { f.ink(5, y, &clip(plain(&format!("also in {}", said.join(", ")), mix(soft, faint, 0.55)), inner - 4), false); }
                     y += 1;
                 }
             }
@@ -1942,11 +1989,17 @@ impl App {
                 let on = calm && picked == Some(i);
                 if it.done.is_some() { cv.glow(x, y, a, 0.5 * (left_over / LINGER)) }
                 cv.put(x, y, self.mark(it.done, false, on), a, false, false);
-                let ink = clip(self.rich(&it.text, if on { text } else { soft }), room - 2);
-                cv.ink(x + 2, y, &self.swept(ink, it.done), on);
+                let lines = if on {
+                    flow(&self.rich(&it.text, text), room - 2).into_iter().take((full - 1) as usize).collect()
+                } else {
+                    vec![clip(self.rich(&it.text, soft), room - 2)]
+                };
+                for (k, l) in lines.iter().enumerate() {
+                    cv.ink(x + 2, y + k as i32, &self.swept(l.clone(), it.done), on);
+                }
                 let who = if let Some(d) = it.left.filter(|d| *d <= SOON) { days(d) } else if it.yours { length(it.mins) } else { "an agent can do it".into() };
                 let sub = plain(&cut(&format!("{} · {who}", self.missions[it.mission].name), room - 2), faint);
-                cv.ink(x + 2, y + 1, &sub, false);
+                cv.ink(x + 2, y + lines.len() as i32, &sub, false);
                 spots.push((Glory(i), x as f32 + 0.5, y as f32 * 2.0 + 1.0));
                 y += full;
             }
@@ -3378,5 +3431,44 @@ mod wrap_tests {
             app.missions[1].types = vec!["zzz".into()];
             assert!(app.greeting_type().is_none());
         }
+    }
+
+    #[test]
+    fn the_glory_under_the_cursor_wraps_its_whole_text() {
+        let mut app = app("demo");
+        let i = app.glories.iter().position(|g| g.done.is_none() && !g.declined).unwrap();
+        app.glories[i].text = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".into();
+        app.cursor = Glory(i);
+        let rs = face_rows(&app, app.glories[i].mission, 70, 30);
+        let text: String = rs.join("\n");
+        for w in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima"] {
+            assert!(text.contains(w), "{w}");
+        }
+    }
+
+    #[test]
+    fn steps_past_the_bottom_of_the_card_are_reachable() {
+        let mut app = app("demo");
+        let i = app.glories.iter().position(|g| g.done.is_none() && !g.declined && g.steps.is_empty()).unwrap();
+        app.glories[i].steps = (0..8).map(|k| data::Step { text: format!("step number {k} alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima"), done: None }).collect();
+        app.cursor = Step(i, 6);
+        app.expanded = Some(i);
+        let rs = face_rows(&app, app.glories[i].mission, 70, 12);
+        let text: String = rs.join("\n");
+        assert!(text.contains("step number 6"), "{text}");
+        assert!(text.contains("lima"), "{text}");
+    }
+
+    #[test]
+    fn the_picked_little_glory_wraps_on_the_main_screen() {
+        let mut app = app("demo");
+        let i = app.small().into_iter().next().unwrap();
+        app.win = Some(i);
+        app.glories[i].text = "alpha bravo charlie delta echo foxtrot golf hotel india".into();
+        let cv = app.draw(120, 40);
+        let rows: Vec<String> = (0..40).map(|y| (0..120).map(|x| cv.px[(y * 120 + x) as usize].ch).collect::<String>()).collect();
+        let text = rows.join("\n");
+        assert!(text.contains("alpha"), "{text}");
+        assert!(text.contains("india"), "{text}");
     }
 }
