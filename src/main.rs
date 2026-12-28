@@ -54,11 +54,29 @@ const BYE: f32 = 2.6;
 const OPEN: f32 = 0.55;
 /// How long a closed mission takes to rise into the light.
 const RISE: f32 = 1.5;
+/// How long a touch has to sit still before it counts as a long press, not a tap - what a right
+/// click is on a screen with neither a button for it nor modifiers.
+const LONG_PRESS: f32 = 0.45;
 
 /// Anything a cursor can rest on or an editor can change.
 #[derive(PartialEq, Clone, Copy)]
 enum Target { Now(usize), About(usize), Glory(usize), Step(usize, usize), Note(usize), NewGlory(usize), NewStep(usize) }
 use Target::*;
+
+/// One row the context menu offers: its key, what it says, and what choosing it runs.
+#[derive(Clone, Copy)]
+struct MenuItem { key: &'static str, label: &'static str, run: MenuRun }
+#[derive(Clone, Copy)]
+enum MenuRun {
+    /// Run as if this key had been pressed, with the cursor already on the row the menu is for.
+    Key(KeyCode, KeyModifiers),
+    Copy(Target), Toggle(usize), Delete(usize),
+}
+/// The right click, long press or `m` menu: the row it's about, what it offers, which is picked,
+/// where it was asked to open, and where it actually drew (so a click can land on a row, or
+/// outside it to close the menu the way `esc` does).
+#[derive(Clone)]
+struct Menu { target: Target, items: Vec<MenuItem>, pick: usize, x: i32, y: i32, rect: (i32, i32, i32, i32) }
 
 struct Edit {
     target: Target, text: Vec<char>, cur: usize, pick: usize, wrap: std::cell::Cell<usize>,
@@ -165,17 +183,23 @@ struct App {
     link_hrefs: RefCell<Vec<String>>,
     /// The frame last drawn, kept so a click or tap can be checked against its (hyper)links.
     frame: Option<Canvas>,
-    /// A press on the way: where it began, what it landed on, and whether it has since moved
-    /// (past that, `Up` ends a drag instead of a tap).
-    press: Option<(i32, i32, Option<(Target, bool)>, bool)>,
+    /// A press on the way: where it began, what it landed on, whether it has since moved (past
+    /// that, `Up` ends a drag instead of a tap), and, once it has sat still long enough, whether
+    /// that already opened a menu - so a later `Up` doesn't also tap.
+    press: Option<Press>,
     /// Whether the mouse should be captured right now: off while a jump hands the terminal to
     /// another Zellij tab, on again once that's settled, so the other tab gets a plain mouse.
     mouse_live: bool,
     /// The other end of a row selection in an open mission, from a drag or shift+arrows; the
     /// cursor is the near end. Whole rows, their text as written, never the wrapped screen lines.
     mark: Option<Target>,
+    /// The right click, long press or `m` context menu, if one is open.
+    menu: Option<Menu>,
     quit: bool,
 }
+
+#[derive(Clone, Copy)]
+struct Press { col: i32, row: i32, hit: Option<(Target, bool)>, moved: bool, at: f32, long: bool }
 
 /// What a mission's face tells the screen: where its rows are and where the typing cursor sits.
 #[derive(Default)]
@@ -294,7 +318,7 @@ impl App {
             now: 0.0, deck, missions: day.missions, at: 0, pos: -0.6,
             open: false, grow: 0.0, win: None, follow: None, cursor: Now(0), expanded: None, edit: None, undo: vec![], flight: None, blooms: vec![],
             said: None, offer: None, search: None, bye: None, lines: vec![], held: vec![], notes_y: 0, stale: false, blind: false, morning: false, size: (0, 0), spots: vec![],
-            link_hrefs: RefCell::new(vec![]), frame: None, press: None, mouse_live: true, mark: None, quit: false, pending: None,
+            link_hrefs: RefCell::new(vec![]), frame: None, press: None, mouse_live: true, mark: None, menu: None, quit: false, pending: None,
         };
         app.take_notes(&day.notes);
         app.held = (0..app.missions.len()).map(|p| app.share(p).max(app.missions[p].held)).collect();
@@ -697,6 +721,13 @@ impl App {
 
     fn tick(&mut self, dt: f32) {
         self.now += dt;
+        // Held still past `LONG_PRESS` without having moved yet: the same menu a right click opens.
+        if let Some(p) = self.press {
+            if !p.moved && !p.long && self.menu.is_none() && self.now - p.at > LONG_PRESS {
+                if let Some((t, _)) = p.hit { self.open_menu(t, p.col, p.row) }
+                if let Some(pr) = &mut self.press { pr.long = true }
+            }
+        }
         if let Some((rx, link)) = &self.pending {
             if let Ok(to) = rx.try_recv() {
                 if to.is_err() && let Some((key, n, step, name, id)) = link {
@@ -742,6 +773,7 @@ impl App {
     fn moving(&self) -> bool {
         let fresh = |d: Option<f32>| d.is_some_and(|d| self.now - d < LINGER + 1.0);
         self.pos != self.at as f32
+            || self.press.is_some_and(|p| !p.moved && !p.long)
             || self.grow != self.open as u8 as f32
             || (0..self.lines.len()).any(|p| self.lines[p] != self.line(p))
             || self.bye.is_some()
@@ -1292,6 +1324,7 @@ impl App {
     fn act(&mut self, k: KeyCode, m: KeyModifiers) {
         use KeyCode::*;
         if self.bye.is_some() { self.quit = true; return }
+        if self.menu.is_some() { return self.menu_key(k) }
         // Typing cuts the hello short.
         if self.hi { self.hi = false; self.now = self.now.max(OPEN) }
         if self.help.take().is_some() { return }
@@ -1328,6 +1361,11 @@ impl App {
                 None => self.say("Nothing small is left."),
             },
             Char('z') => return self.turn_over(),
+            Char('m') => {
+                let t = if self.open { Some(self.cursor) } else { self.picked_win().map(Glory).or(mission.map(Now)) };
+                if let Some(t) = t { let (x, y) = self.spot_of(t); self.open_menu(t, x, y) }
+                return;
+            }
             Char('f' | 'F') => {
                 // All, then each type in turn.
                 let types = self.types();
@@ -1562,6 +1600,109 @@ impl App {
         Some((t, (col - x.floor() as i32).abs() <= 1))
     }
 
+    /// Where a row last drew, for `m` to open its menu there - the middle of the screen if it
+    /// hasn't been drawn yet.
+    fn spot_of(&self, t: Target) -> (i32, i32) {
+        self.spots.iter().rev().find(|s| s.0 == t)
+            .map_or((self.size.0 / 2, self.size.1 / 2), |s| (s.1.round() as i32, ((s.2 - 1.0) / 2.0).round() as i32))
+    }
+
+    /// What a right click, long press or `m` offers for this row: its key, what it does, and what
+    /// choosing it runs - leaving out whatever this row can't do right now.
+    fn menu_items(&self, t: Target) -> Vec<MenuItem> {
+        use KeyCode::*;
+        let key = |key, label, code| MenuItem { key, label, run: MenuRun::Key(code, KeyModifiers::NONE) };
+        let copy = MenuItem { key: "y", label: "copy", run: MenuRun::Copy(t) };
+        if let Note(n) = t {
+            let tick = if self.notes[n].done { "take it back" } else { "tick it off" };
+            return vec![
+                MenuItem { key: "ctrl c", label: "copy", run: MenuRun::Copy(t) },
+                MenuItem { key: "ctrl d", label: tick, run: MenuRun::Toggle(n) },
+                MenuItem { key: "ctrl ⌫", label: "delete the note", run: MenuRun::Delete(n) },
+            ];
+        }
+        if !self.open {
+            // Outside the card, only opening it and copying its text make sense from here.
+            let mut v = vec![key("enter", "open the mission", Enter), copy];
+            if let Now(p) | About(p) = t {
+                v.push(key("x", "not today", Char('x')));
+                if self.left_on(p).is_empty() { v.push(key("c", "close the mission", Char('c'))) }
+            }
+            return v;
+        }
+        let mut v = vec![copy, key("e", "edit", Char('e'))];
+        match t {
+            Glory(i) => {
+                let it = &self.glories[i];
+                if it.done.is_none() {
+                    v.push(key("space", "done", Char(' ')));
+                    v.push(key("d", if it.declined { "take it back" } else { "declined" }, Char('d')));
+                }
+                if !it.steps.is_empty() { v.push(key("tab", if self.stepped(i) { "hide its steps" } else { "show its steps" }, Tab)) }
+                v.push(key("+", "add a step", Char('+')));
+                if it.done.is_none() && !it.declined {
+                    v.push(key("n", "new agent session", Char('n')));
+                    v.push(key("r", "resume its last session", Char('r')));
+                }
+            }
+            Step(i, k) => {
+                let done = self.glories[i].steps[k].done.is_some();
+                v.push(key("space", if done { "take it back" } else { "done" }, Char(' ')));
+                if !done && !self.glories[i].declined {
+                    v.push(key("n", "new agent session on this step", Char('n')));
+                    v.push(key("r", "resume its last session", Char('r')));
+                }
+            }
+            _ => {}
+        }
+        if self.target_text(t).is_some_and(|s| self.first_link(&s).is_some()) { v.push(key("o", "open its first link", Char('o'))) }
+        if self.target_text(t).is_some_and(|s| self.first_reference(&s).is_some()) { v.push(key("t", "go to what it mentions", Char('t'))) }
+        v
+    }
+
+    /// Open the menu for this row at this screen cell, unless it has nothing to offer.
+    fn open_menu(&mut self, t: Target, x: i32, y: i32) {
+        let items = self.menu_items(t);
+        if !items.is_empty() { self.menu = Some(Menu { target: t, items, pick: 0, x, y, rect: (0, 0, 0, 0) }) }
+    }
+
+    /// `↑`/`↓` move the pick, `enter` runs it, anything else - `esc` included - closes the menu.
+    fn menu_key(&mut self, k: KeyCode) {
+        let Some(menu) = &mut self.menu else { return };
+        match k {
+            KeyCode::Down => menu.pick = (menu.pick + 1) % menu.items.len(),
+            KeyCode::Up => menu.pick = (menu.pick + menu.items.len() - 1) % menu.items.len(),
+            KeyCode::Enter => { let i = menu.pick; self.run_menu(i) }
+            _ => self.menu = None,
+        }
+    }
+
+    /// Where a click lands on the last drawn menu, as an index into its items.
+    fn menu_hit(&self, col: i32, row: i32) -> Option<usize> {
+        let menu = self.menu.as_ref()?;
+        let (x, y, w, h) = menu.rect;
+        if col < x || col >= x + w || row < y || row >= y + h { return None }
+        let i = row - y - 1;
+        (i >= 0 && (i as usize) < menu.items.len()).then_some(i as usize)
+    }
+
+    /// Choose a row of the menu: close it, put the cursor (and, for a glory, the picked window too)
+    /// on the row it was about, and run what it offers.
+    fn run_menu(&mut self, i: usize) {
+        let Some(menu) = self.menu.take() else { return };
+        let Some(item) = menu.items.get(i) else { return };
+        match item.run {
+            MenuRun::Key(code, mods) => {
+                if let Glory(g) | Step(g, _) = menu.target { self.win = Some(g) }
+                self.cursor = menu.target;
+                self.press(code, mods);
+            }
+            MenuRun::Copy(t) => if let Some(s) = self.target_text(t) { copy_to_clipboard(&s) },
+            MenuRun::Toggle(n) => self.toggle_note(n),
+            MenuRun::Delete(n) => self.delete_note(n),
+        }
+    }
+
     /// A tap or a click released without moving: a (hyper)link opens at once (`open`, never a
     /// shell); its tick mark ticks or unticks at once; anywhere else on a row it's picked, and
     /// picking the row already under the cursor does what Enter does there.
@@ -1587,30 +1728,47 @@ impl App {
     fn mouse(&mut self, ev: ratatui::crossterm::event::MouseEvent) {
         use ratatui::crossterm::event::{MouseButton, MouseEventKind as MK};
         if self.bye.is_some() || self.help.is_some() { return }
-        if self.offer.is_some() || self.search.is_some() || self.notes_open { return }
         let (col, row) = (ev.column as i32, ev.row as i32);
+        // While the menu is open, every click either runs the row it lands on or, anywhere else,
+        // closes it - the same as `esc`.
+        if self.menu.is_some() {
+            if let MK::Down(_) = ev.kind {
+                match self.menu_hit(col, row) {
+                    Some(i) => self.run_menu(i),
+                    None => self.menu = None,
+                }
+            }
+            return;
+        }
+        if self.offer.is_some() || self.search.is_some() { return }
         match ev.kind {
             MK::ScrollDown => self.act(KeyCode::Down, KeyModifiers::NONE),
             MK::ScrollUp => self.act(KeyCode::Up, KeyModifiers::NONE),
             MK::ScrollLeft => self.act(KeyCode::Left, KeyModifiers::NONE),
             MK::ScrollRight => self.act(KeyCode::Right, KeyModifiers::NONE),
+            // A right click opens the menu for whatever's under it at once; held still instead of
+            // clicked, the same menu opens from `tick` once a touch (which has neither a right
+            // button nor modifiers) has sat there long enough to count as a long press.
+            MK::Down(MouseButton::Right) => if let Some((t, _)) = self.hit(col, row) { self.open_menu(t, col, row) },
             MK::Down(MouseButton::Left) => {
                 let hit = self.hit(col, row);
-                self.press = Some((col, row, hit, false));
+                self.press = Some(Press { col, row, hit, moved: false, at: self.now, long: false });
                 if self.edit.is_none() { self.mark = None }
             }
             MK::Drag(MouseButton::Left) => {
-                let Some((sc, sr, hit0, _)) = self.press else { return };
-                if col == sc && row == sr { return }
-                self.press = Some((sc, sr, hit0, true));
+                let Some(p) = self.press else { return };
+                if col == p.col && row == p.row { return }
+                self.press = Some(Press { moved: true, ..p });
                 if self.edit.is_some() || !self.open { return }
-                let (Some((t0, _)), Some((t1, _))) = (hit0, self.hit(col, row)) else { return };
+                let (Some((t0, _)), Some((t1, _))) = (p.hit, self.hit(col, row)) else { return };
                 self.mark = Some(t0);
                 self.cursor = t1;
             }
             MK::Up(MouseButton::Left) => {
-                let Some((_, _, _, moved)) = self.press.take() else { return };
-                if !moved { self.tap(col, row) }
+                let Some(p) = self.press.take() else { return };
+                // A note is always being typed, so a tap has no row of its own to pick there yet -
+                // only a right click or a long press, for its menu.
+                if !p.moved && !p.long && !self.notes_open { self.tap(col, row) }
             }
             _ => {}
         }
@@ -1945,19 +2103,22 @@ impl App {
         (f, m)
     }
 
-    /// The notes mission: an outline on the left, and on the right what it could link to.
-    fn notes_face(&self, w: i32, h: i32) -> (Face, Option<(i32, i32)>) {
+    /// The notes mission: an outline on the left, what it could link to on the right, and where
+    /// each note (or point) drew, for a right click or long press to find its row.
+    fn notes_face(&self, w: i32, h: i32) -> (Face, Option<(i32, i32)>, Vec<(usize, i32, i32)>) {
         let (text, soft, faint) = (hex(TEXT), hex(SOFT), hex(FAINT));
         let mut f = Face::new(w, h);
         let roomy = w >= 84;
         let lw = if roomy { w * 6 / 10 } else { w - 3 };
         f.put(3, 1, "notes", text, true);
 
-        // Lay every line out first, then scroll so the one being typed stays in view.
+        // Lay every line out first, then scroll so the one being typed stays in view. `owner`
+        // keeps step with `rows`: which note each belongs to, or none for the gap between notes.
         let mut rows: Vec<(i32, Option<(&str, C)>, Ink)> = vec![];
+        let mut owner: Vec<Option<usize>> = vec![];
         let mut caret = None;
         for (n, line) in self.notes.iter().enumerate() {
-            if n > 0 && line.depth == 0 && h > 20 { rows.push((0, None, vec![])) }
+            if n > 0 && line.depth == 0 && h > 20 { rows.push((0, None, vec![])); owner.push(None); }
             let x = 3 + line.depth as i32 * 3;
             let room = (lw - x - 2).max(6) as usize;
             let hue = note_hue(line.hue);
@@ -1975,12 +2136,15 @@ impl App {
                 let bullet = if k > 0 { None } else if line.done { Some(("✓", faint)) }
                     else if line.depth == 0 { Some(("◎", hue)) } else { Some(("◦", mix(hue, faint, 0.25))) };
                 rows.push((x, bullet, l));
+                owner.push(Some(n));
             }
         }
         let fits = (h - 5).max(1);
         let skip = caret.map_or(0, |c| (c.1 - fits + 1).max(0));
+        let mut spots = vec![];
         for (k, (x, bullet, l)) in rows.iter().enumerate().skip(skip as usize).take(fits as usize) {
             let y = 3 + k as i32 - skip;
+            if let Some(n) = owner[k] { spots.push((n, *x, y)) }
             if let Some((b, c)) = bullet { f.put(*x, y, b, *c, false) }
             f.ink(x + 2, y, l, false);
         }
@@ -2014,7 +2178,7 @@ impl App {
                 }
             }
         }
-        (f, caret)
+        (f, caret, spots)
     }
 
     /// A few words in the shadow of a glory. `shown` fades it; `out` sends the rings past the edges of the screen.
@@ -2050,7 +2214,8 @@ impl App {
                 ("ctrl d, at the end", "tick off a note or a point; again takes it back"),
                 ("ctrl ⌫, at the start", "delete the whole note, points and all; u brings it back"),
                 ("ctrl u, again", "once a line is empty, joins it to the line above — what cmd+⌫ usually sends"), ("", ""),
-                ("**bold**", ""), ("_slanted_", "or *slanted*"), ("`code`", ""), ("~~gone~~", ""),
+                ("**bold**", ""), ("_slanted_", "or *slanted*"), ("`code`", ""), ("~~gone~~", ""), ("", ""),
+                ("right click  long press", "a note's menu: copy, tick it off, delete it"),
             ])
         } else if self.search.is_some() {
             ("Search", vec![("a-z", "words, or parts of them, in any order"), ("↑ ↓", "choose"), ("enter", "go there"), ("alt ← →  alt ⌫", "word by word; alt ⌫ deletes a word"), ("esc", "never mind")])
@@ -2068,13 +2233,14 @@ impl App {
                 ("tap  click", "a mark ticks it; the text picks the row, or does what enter does if it's already picked"),
                 ("shift ↑ ↓, or a drag", "mark a run of rows; ctrl+a marks them all"), ("y", "copy the marked rows, or the one under the cursor, as written"),
                 ("while typing: shift ← → ↑ ↓", "select text; ctrl+a again at the start selects it all"), ("ctrl c  ctrl x", "copy, or cut, what's selected"),
+                ("m  right click  long press", "a menu for the row, with only what it can do right now"),
                 ("/", "search"), ("u", "undo"), ("esc", "back"),
             ])
         } else {
             ("glories", vec![
                 ("← →", "missions"), ("↑ ↓", "little glories; the missions follow"), ("space", "done: the glory, or a mission's only glory"), ("enter", "open the mission"),
                 ("tab", "notes"), ("/", "search every mission"), ("g", "gimme something small"), ("f  1-9  0", "focus on one type, or all again"), ("z", "only awake, only napping, or everything"),
-                ("x", "not today"), ("c", "close the mission once all is done"), ("u", "undo"), ("q", "bye"),
+                ("x", "not today"), ("c", "close the mission once all is done"), ("m  right click  long press", "a menu for the picked glory, or the mission"), ("u", "undo"), ("q", "bye"),
                 ("tap  click  scroll", "a glory picks it or opens its mission; the wheel moves like the arrows"),
             ])
         }
@@ -2365,11 +2531,12 @@ impl App {
             let to = [(w - tw) / 2, (h - th) / 2, tw, th];
             let from = if wide_screen { [left - 1, self.notes_y - 1, pw - 1, (h - self.notes_y).max(4)] } else { [to[0], h - 3, tw, 4] };
             let [x, y, sw, sh] = std::array::from_fn(|k| (from[k] as f32 + (to[k] - from[k]) as f32 * t).round() as i32);
-            let (face, at) = if t > 0.5 { self.notes_face(sw, sh) } else { (Face::new(sw, sh), None) };
+            let (face, at, note_spots) = if t > 0.5 { self.notes_face(sw, sh) } else { (Face::new(sw, sh), None, vec![]) };
             let pose = Pose { x: x as f32 + sw as f32 / 2.0, y: y as f32 + sh as f32 / 2.0, roll: 0.0 };
             cv.card(&face, pose, hex(0xB9A5E8), night, 0.0, w);
             if let Some((lx, ly)) = at { caret = Some((x + lx, y + ly)) }
             if sw >= 84 { caret = None }
+            for (n, lx, ly) in note_spots { spots.push((Note(n), x as f32 + lx as f32 + 0.5, (y as f32 + ly as f32) * 2.0 + 1.0)) }
         }
 
         // Completions float next to the cursor, unless the notes mission has them beside it.
@@ -2481,7 +2648,25 @@ impl App {
             cv.card(&f, Pose { x, y: y + (1.0 - t) * 7.0, roll: 0.0 }, hex(GOLD), night, (1.0 - t) * 0.8, w);
         }
 
+        // The right click, long press or `m` menu: a small card of what this row can do, right by it.
+        if let Some(menu) = self.menu.clone() {
+            let mw = menu.items.iter().map(|it| it.key.width() + it.label.width()).max().unwrap_or(0) as i32 + 8;
+            let mh = menu.items.len() as i32 + 2;
+            let x = menu.x.clamp(0, (w - mw).max(0));
+            let y = if menu.y + mh + 1 < h { menu.y + 1 } else { (menu.y - mh).max(0) };
+            let mut f = Face::new(mw, mh);
+            for (n, it) in menu.items.iter().enumerate() {
+                let on = n == menu.pick;
+                f.put(2, 1 + n as i32, it.key, hex(GOLD), on);
+                f.put(mw - 2 - it.label.width() as i32, 1 + n as i32, it.label, if on { text } else { soft }, false);
+            }
+            let pose = Pose { x: x as f32 + mw as f32 / 2.0, y: y as f32 + mh as f32 / 2.0, roll: 0.0 };
+            cv.card(&f, pose, hex(GOLD), night, 0.0, w);
+            if let Some(m) = &mut self.menu { m.rect = (x, y, mw, mh) }
+        }
+
         let keys = if self.help.is_some() { "any key puts this away" }
+            else if self.menu.is_some() { "↑↓ choose   enter do it   esc never mind" }
             else if self.offer.is_some() { "" }
             else if self.search.is_some() { "↑↓ choose   enter go there   esc never mind" }
             else if !hints.is_empty() { "tab complete   ↑↓ choose" }
@@ -3700,7 +3885,10 @@ mod tests {
     fn references_can_be_followed_and_leave_a_trace() {
         let mut app = app("demo");
         let id1 = app.id(1);
-        play(&mut app, "\n\n mentions #");
+        // `e` used to fall out of typing "mentions" by chance; `m` now opens the row's menu first, so edit it on purpose.
+        play(&mut app, "\n\n");
+        app.press(KeyCode::Char('e'), KeyModifiers::NONE);
+        play(&mut app, " mentions #");
         play(&mut app, &format!("{id1}\n"));
         assert!(app.glories[0].text.contains(&format!("#{id1}")));
         // A live reference follows, and the mentioned glory shows where else it's named.
@@ -3725,6 +3913,96 @@ mod tests {
             app.draw(w, h);
             for k in "\n\t#c\x1b\x1bgq".chars() { play(&mut app, &k.to_string()); app.tick(0.1); app.draw(w, h); }
         }
+    }
+
+    #[test]
+    fn m_opens_a_menu_gated_to_what_the_row_can_do_now() {
+        let mut app = app("demo");
+        play(&mut app, "\n");
+        let i = app.glories.iter().position(|g| g.done.is_none() && !g.declined && g.steps.is_empty()).unwrap();
+        app.cursor = Glory(i);
+        app.press(KeyCode::Char('m'), KeyModifiers::NONE);
+        let items = app.menu.as_ref().unwrap().items.clone();
+        // No steps yet: no "tab" row, but "space" and "d" (it isn't done or declined) are there.
+        assert!(!items.iter().any(|it| it.key == "tab"));
+        assert!(items.iter().any(|it| it.key == "space"));
+        assert!(items.iter().any(|it| it.key == "d"));
+        // Pressing the row's own key, through the menu, does what that key does.
+        let pick = items.iter().position(|it| it.key == "space").unwrap();
+        app.menu.as_mut().unwrap().pick = pick;
+        app.press(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.menu.is_none());
+        assert!(app.glories[i].done.is_some());
+    }
+
+    #[test]
+    fn esc_or_a_click_outside_closes_the_menu_like_it_was_never_opened() {
+        let mut app = app("demo");
+        play(&mut app, "\n");
+        let i = app.glories.iter().position(|g| g.done.is_none() && !g.declined).unwrap();
+        app.cursor = Glory(i);
+        app.press(KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(app.menu.is_some());
+        app.press(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.menu.is_none() && app.glories[i].done.is_none());
+    }
+
+    #[test]
+    fn up_and_down_wrap_around_the_menus_rows() {
+        let mut app = app("demo");
+        play(&mut app, "\n");
+        let i = app.glories.iter().position(|g| g.done.is_none() && !g.declined).unwrap();
+        app.cursor = Glory(i);
+        app.press(KeyCode::Char('m'), KeyModifiers::NONE);
+        let n = app.menu.as_ref().unwrap().items.len();
+        app.press(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.menu.as_ref().unwrap().pick, n - 1);
+        for _ in 0..n { app.press(KeyCode::Down, KeyModifiers::NONE); }
+        assert_eq!(app.menu.as_ref().unwrap().pick, n - 1);
+    }
+
+    #[test]
+    fn a_note_offers_copy_tick_and_delete_only_from_its_own_menu() {
+        let mut app = app("demo");
+        app.open_menu(Note(0), 0, 0);
+        let items = app.menu.take().unwrap().items;
+        assert_eq!(items.iter().map(|it| it.key).collect::<Vec<_>>(), ["ctrl c", "ctrl d", "ctrl ⌫"]);
+        assert_eq!(items[1].label, "tick it off");
+        app.toggle_note(0);
+        app.open_menu(Note(0), 0, 0);
+        assert_eq!(app.menu.unwrap().items[1].label, "take it back");
+    }
+
+    #[test]
+    fn m_keeps_typing_in_a_note_and_only_a_right_click_or_long_press_opens_its_menu() {
+        let mut app = app("demo");
+        app.start(Note(0));
+        play(&mut app, "m");
+        assert!(app.menu.is_none());
+        assert!(app.edit.as_ref().unwrap().text.iter().collect::<String>().ends_with('m'));
+    }
+
+    #[test]
+    fn notes_face_reports_a_spot_for_every_note_row() {
+        let app = app("demo");
+        let (_, _, spots) = app.notes_face(60, 20);
+        assert!(spots.iter().any(|&(n, _, _)| n == 0));
+        assert_eq!(spots.len(), app.notes.len());
+    }
+
+    #[test]
+    fn long_press_opens_the_same_menu_a_right_click_does() {
+        let mut app = app("demo");
+        play(&mut app, "\n");
+        app.size = (120, 40);
+        app.draw(120, 40);
+        let (t, x, y) = *app.spots.last().unwrap();
+        let (col, row) = (x.round() as i32, ((y - 1.0) / 2.0).round() as i32);
+        app.press = Some(Press { col, row, hit: Some((t, false)), moved: false, at: 0.0, long: false });
+        app.now = LONG_PRESS + 0.1;
+        app.tick(0.0);
+        assert!(app.menu.is_some());
+        assert!(app.menu.unwrap().target == t);
     }
 }
 
@@ -3781,7 +4059,7 @@ mod wrap_tests {
         e.text = phrase.chars().collect();
         e.cur = e.text.len();
         for w in [20, 28, 40] {
-            let (f, _) = app.notes_face(w, 20);
+            let (f, _, _) = app.notes_face(w, 20);
             let rs = rows(&f);
             let seen = visible_words(&rs);
             for &word in &words {
@@ -3973,4 +4251,5 @@ mod wrap_tests {
         assert!(text.contains("alpha"), "{text}");
         assert!(text.contains("india"), "{text}");
     }
+
 }

@@ -55,6 +55,7 @@ Press `g` when you can't decide:
 | `o` | on an open card: open the first link under the cursor |
 | `t` | on an open card: go to the first `@mission` or `#glory`/`#mission` under the cursor |
 | tap / click | a mark ticks it; the text picks the row, or does what `enter` does if it's already picked; a card's glory picks it or opens the card. The mouse works like a touch screen, scroll and drag included |
+| `m` / right click / long press | a menu for the row under it, with only what it can do right now, each labelled with its key; `↑` `↓` choose, `enter` runs it; `esc` or a click outside closes it |
 | shift `↑`/`↓`, or a drag | on an open card, mark a run of rows; `ctrl+a` marks them all |
 | `y` | on an open card: copy the marked rows, or the one under the cursor, as written |
 | shift `←`/`→`/`↑`/`↓` | while typing, select text; a second `ctrl+a` at the start selects it all |
@@ -71,7 +72,7 @@ Press `g` when you can't decide:
 
 Where you type (a card, a note, the search, a tagline): `alt` `←` `→` moves by word and `alt` `⌫` deletes a word; `ctrl` `a` `e` `b` `f` `d` `h` `k` `u` `w` work as in a shell (start, end, back, forward, delete forward, backspace, cut to end, clear to start, delete word); `↑` `↓` move through wrapped lines and keep the column; pasted text goes in as text. Clearing a tagline (`now`) or the `## What` text removes its line from the card, and adding one again puts it back.
 
-In notes: `ctrl` `d` at the end of a line ticks a note or a point off (again takes it back); `ctrl` `⌫` at the start takes the whole note, points and all, and `u` brings it back; `ctrl` `u` again, once the line is already empty, joins it to the line above — that's what `cmd` `⌫` usually sends on a Mac.
+In notes: `ctrl` `d` at the end of a line ticks a note or a point off (again takes it back); `ctrl` `⌫` at the start takes the whole note, points and all, and `u` brings it back; `ctrl` `u` again, once the line is already empty, joins it to the line above — that's what `cmd` `⌫` usually sends on a Mac. A note is always being typed, so `m` just types an m there - a right click or a long press on a note opens its own menu instead (copy, tick it off, delete it).
 
 <p align="center">
   <img src="docs/card.png" alt="An open card with its glories and steps" width="440">
