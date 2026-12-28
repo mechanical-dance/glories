@@ -1856,6 +1856,28 @@ impl App {
             }
         }
         cv.put(3, 2, &line, soft, false, false);
+        // What got done today, one line under the greeting; nothing when nothing is done.
+        let mut caught: Vec<(f32, String)> = self.glories.iter().filter_map(|it| {
+            let at = it.done? + LINGER;
+            let name = it.done_name.clone().unwrap_or_else(|| self.bare(&it.text));
+            (self.now >= at && self.today(at - LINGER)).then(|| (at, name))
+        }).collect();
+        caught.extend(self.finished.iter().filter(|f| self.today(f.1)).map(|&(p, at)| (at, self.missions[p].name.clone())));
+        caught.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if !caught.is_empty() {
+            let room = (w - 6) as usize;
+            let mut names: Vec<&str> = vec![];
+            let mut used = 0usize;
+            for (_, name) in &caught {
+                let add = if names.is_empty() { name.len() } else { 3 + name.len() };
+                if used + add + 14 > room && !names.is_empty() { break }
+                names.push(name); used += add;
+            }
+            let rest = caught.len() - names.len();
+            let mut line = format!("✦ {} today: {}", caught.len(), names.join(" · "));
+            if rest > 0 { line.push_str(&format!(" · +{rest}")) }
+            cv.put(3, 3, &cut(&line, room), mix(soft, hex(GOLD), 0.45), false, false);
+        }
         let right = |cv: &mut Canvas, y: i32, s: &str, c: C, bold: bool| cv.put(w - 3 - s.width() as i32, y, s, c, bold, false);
         right(&mut cv, 1, &clock.format("%H:%M").to_string(), text, true);
         right(&mut cv, 2, &clock.format("%a %-d %b").to_string(), soft, false);
@@ -1967,27 +1989,6 @@ impl App {
                         cv.ink(at + 2, y, l, false);
                         y += 1;
                     }
-                }
-            }
-            // What got done today, in whatever room the notes leave; newest first, whole missions in bold, glories under their short names.
-            let mut caught: Vec<(f32, C, String, bool)> = self.glories.iter().filter_map(|it| {
-                let at = it.done? + LINGER;
-                let name = it.done_name.clone().unwrap_or_else(|| self.bare(&it.text));
-                (self.now >= at && self.today(at - LINGER)).then(|| (at, accent(&self.missions[it.mission]), name, false))
-            }).collect();
-            caught.extend(self.finished.iter().filter(|f| self.today(f.1)).map(|&(p, at)| (at, accent(&self.missions[p]), self.missions[p].name.clone(), true)));
-            caught.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let gap = if h >= 32 { 2 } else { 1 };
-            if !caught.is_empty() && y + gap + 1 < h - 1 {
-                y += gap;
-                cv.put(x, y, "exaltations", text, true, false);
-                y += 1;
-                for (at, a, name, whole) in caught.iter().take(6.min(h - 1 - y) as usize) {
-                    let fresh = 1.0 - ease(self.now - at);
-                    if fresh > 0.0 { cv.glow(x, y, *a, 0.5 * fresh) }
-                    cv.put(x, y, "●", *a, false, false);
-                    cv.put(x + 2, y, &cut(name, room - 2), mix(if *whole { text } else { soft }, hex(GOLD), fresh), *whole, false);
-                    y += 1;
                 }
             }
         } else if !self.open {
@@ -2904,6 +2905,30 @@ mod tests {
     }
 
     #[test]
+    fn exaltations_line_under_greeting() {
+        let row = |cv: &Canvas, s: &str| (0..cv.h).find(|&y| (0..cv.w).map(|x| cv.px[(y * cv.w + x) as usize].ch).collect::<String>().contains(s));
+        let mut a = app("demo");
+        assert!(row(&a.draw(140, 40), "today:").is_none());
+        for i in 0..a.glories.len().min(3) { a.glories[i].done = Some(-2.0); }
+        let cv = a.draw(140, 40);
+        let y = row(&cv, "today:").unwrap();
+        assert_eq!(y, 3);
+        assert!(row(&cv, "✦ 3 today:").is_some());
+        // A long note does not push the line away.
+        a.notes.push(Line { text: "a very long note that wraps over several lines and keeps going and going and going".into(), depth: 0, hue: 1 });
+        let cv = a.draw(140, 40);
+        assert!(row(&cv, "today:").is_some());
+        // Small and narrow windows still show it.
+        let cv = a.draw(120, 24);
+        assert!(row(&cv, "today:").is_some());
+        let cv = a.draw(60, 24);
+        assert!(row(&cv, "today:").is_some());
+        // Nothing done today: no line.
+        let mut a2 = app("demo");
+        assert!(row(&a2.draw(140, 40), "today:").is_none());
+    }
+
+    #[test]
     fn finished_things_never_move_the_notes() {
         let row = |cv: &Canvas, s: &str| (0..cv.h).find(|&y| (0..cv.w).map(|x| cv.px[(y * cv.w + x) as usize].ch).collect::<String>().contains(s));
         for h in [24, 32, 42] {
@@ -2914,7 +2939,7 @@ mod tests {
             for i in 0..app.glories.len() { app.glories[i].done = Some(-100.0) }
             let after = row(&app.draw(140, h), "notes");
             assert!(after.is_some() && after <= before);
-            if h == 42 { assert!(row(&app.draw(140, h), "exaltations") > after) }
+            if h == 42 { assert!(row(&app.draw(140, h), "today:").is_some()) }
         }
     }
 
@@ -3359,7 +3384,7 @@ mod wrap_tests {
         let p = 0;
         let ids: Vec<usize> = app.glories.iter().enumerate().filter(|(_, g)| g.mission == p && g.done.is_none()).map(|(i, _)| i).collect();
         assert!(ids.len() >= 2);
-        for &i in &ids[..2] { app.glories[i].done = Some(0.0); }
+        for &i in &ids[..2] { app.glories[i].done = Some(-2.0); }
         app.now = 0.0;
         let line = |app: &mut App| { let cv = app.draw(140, 42); (0..8 * cv.w).map(|i| cv.px[i as usize].ch).collect::<String>() };
         assert!(line(&mut app).contains("day."), "{:?}", line(&mut app));
