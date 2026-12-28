@@ -1007,7 +1007,7 @@ impl App {
         Hint { insert: format!("#{}", self.id(i)), what: self.bare(&self.glories[i].text), c: accent(&self.missions[p]), glory: Some(i) }
     }
 
-    /// Completions for the `@mission` or `#glory` being typed, and where it starts.
+    /// Completions for the `@mission` or `#mission`/`#glory` being typed, and where it starts.
     fn suggest(&self) -> (usize, Vec<Hint>) {
         let Some(e) = &self.edit else { return (0, vec![]) };
         let from = e.text[..e.cur].iter().rposition(|&c| c == ' ').map_or(0, |i| i + 1);
@@ -1033,6 +1033,13 @@ impl App {
             let mut hits: Vec<usize> = (0..self.glories.len()).filter(|&i| self.id(i).contains(q) || self.glories[i].text.to_lowercase().contains(q)).collect();
             hits.sort_by_key(|&i| (self.glories[i].done.is_some(), !near.contains(&i), !self.id(i).starts_with(q)));
             out.extend(hits.into_iter().map(|i| self.hint(i)));
+            // Missions follow the glories; a mission's key can end in a number just like a glory's id,
+            // but `resolve` always answers for the glory first, so typing one never lands on the other.
+            for p in &self.missions {
+                if p.key.contains(q) || p.name.to_lowercase().contains(q) {
+                    out.push(Hint { insert: format!("#{}", p.key), what: p.name.clone(), c: accent(p), glory: None });
+                }
+            }
         }
         if out.iter().any(|o| o.insert == word) { out.clear() }
         out.truncate(5);
@@ -1392,11 +1399,14 @@ impl App {
         links::find(&c).into_iter().next().map(|f| f.url)
     }
 
-    /// What `@mission` or `#glory` names, if anything still answers to it.
+    /// What `@mission` or `#mission`/`#glory` names, if anything still answers to it. A glory's id
+    /// wins a tie with a mission key that happens to look just like it (`radio-0`): an exact glory
+    /// is checked first, a mission only once no glory answers to the same text.
     fn resolve(&self, name: &str) -> Option<Target> {
         if let Some(k) = name.strip_prefix('@') { return self.missions.iter().position(|p| p.key == k).map(Now) }
         let k = name.strip_prefix('#')?;
-        (0..self.glories.len()).find(|&i| self.id(i) == k).map(Glory)
+        if let Some(i) = (0..self.glories.len()).find(|&i| self.id(i) == k) { return Some(Glory(i)) }
+        self.missions.iter().position(|p| p.key == k).map(Now)
     }
 
     /// The first `@mission` or `#glory` in a line that still points at something.
@@ -1425,15 +1435,18 @@ impl App {
         out
     }
 
-    /// The colour of a reference, faint once its glory is closed or declined.
+    /// The colour of a reference, faint once its glory is closed or declined. Same tie-break as
+    /// `resolve`: the glory first, the mission only if no glory has that exact id.
     fn refers(&self, name: &str) -> Option<C> {
         if let Some(k) = name.strip_prefix('@') {
             let person = || self.people.iter().any(|p| p.key == k).then(|| hex(PERSON));
             return self.missions.iter().find(|p| p.key == k).map(accent).or_else(person);
         }
         let k = name.strip_prefix('#')?;
-        let i = (0..self.glories.len()).find(|&i| self.id(i) == k)?;
-        Some(if self.glories[i].done.is_some() || self.glories[i].declined { hex(FAINT) } else { accent(&self.missions[self.glories[i].mission]) })
+        if let Some(i) = (0..self.glories.len()).find(|&i| self.id(i) == k) {
+            return Some(if self.glories[i].done.is_some() || self.glories[i].declined { hex(FAINT) } else { accent(&self.missions[self.glories[i].mission]) });
+        }
+        self.missions.iter().find(|p| p.key == k).map(accent)
     }
 
     /// Light runs through a closed glory's words and leaves them faint and struck through.
@@ -1475,7 +1488,7 @@ impl App {
     fn typed_into(&self, f: &mut Face, m: &mut Marks, x: i32, y: i32, w: usize) -> i32 {
         let mut y = y;
         if let Some(e) = &self.edit { e.wrap.set(w) }
-        for l in chunks(&self.typed(), w) {
+        for l in wrapped(&self.typed(), w) {
             if let Some(at) = l.iter().position(|c| c.0 == '▏') {
                 m.caret = Some((x + l[..at].iter().map(|c| wide(c.0)).sum::<i32>(), y));
             }
@@ -1533,11 +1546,11 @@ impl App {
             let words: usize = it.detail.iter().map(|d| flow(&self.rich(d, faint), inner.saturating_sub(4).clamp(10, 72)).len()).sum();
             let shown = if self.stepped(i) { &it.steps[..] } else { &[] };
             let steps: usize = shown.iter().enumerate().map(|(k, s)| if self.editing(Step(i, k)) {
-                chunks(&self.typed(), inner - 6).len()
+                wrapped(&self.typed(), inner - 6).len()
             } else {
                 flow(&self.rich(&s.text, faint), inner - 6).len()
             }).sum();
-            let new_step = if self.editing(NewStep(i)) { chunks(&self.typed(), inner - 6).len() } else { 0 };
+            let new_step = if self.editing(NewStep(i)) { wrapped(&self.typed(), inner - 6).len() } else { 0 };
             let said = !self.mentioned(&self.id(i), i).is_empty() as usize;
             1 + (words + steps + new_step + said) as i32
         } else { 1 };
@@ -1641,9 +1654,12 @@ impl App {
             y = self.typed_into(&mut f, &mut m, 5, y, inner - 4) + 1;
         }
         if big {
-            // Notes that mention this mission or one of its glories.
-            let (at, tag) = (format!("@{}", mission.key), format!("#{}-", mission.key));
-            let about: Vec<_> = self.notes.iter().filter(|n| n.text.contains(&at) || n.text.contains(&tag)).collect();
+            // Notes that mention this mission or one of its glories, by `@key`, `#key-glory` or the
+            // mission's own `#key` (checked whole, so it doesn't also catch a glory's `#key-3`).
+            let (at, steps) = (format!("@{}", mission.key), format!("#{}-", mission.key));
+            let bare = format!("#{}", mission.key);
+            let said = |s: &str| s.match_indices(&bare).any(|(i, _)| !s[i + bare.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '-'));
+            let about: Vec<_> = self.notes.iter().filter(|n| n.text.contains(&at) || n.text.contains(&steps) || said(&n.text)).collect();
             if y + 1 < h - 2 && !about.is_empty() {
                 y += 1;
                 for note in &about {
@@ -1675,7 +1691,7 @@ impl App {
             let hue = note_hue(line.hue);
             let typing = self.editing(Note(n));
             if typing { if let Some(e) = &self.edit { e.wrap.set(room) } }
-            let lines = if typing { chunks(&self.typed(), room) } else {
+            let lines = if typing { wrapped(&self.typed(), room) } else {
                 flow(&self.rich(&line.text, if line.depth == 0 { soft } else { mix(soft, faint, 0.3) }), room)
             };
             for (k, l) in lines.into_iter().enumerate() {
@@ -1754,7 +1770,7 @@ impl App {
         if self.notes_open {
             ("notes", vec![
                 ("enter", "new line"), ("tab", "sub-point, at the start of a line"), ("shift+tab", "back out a level"),
-                ("↑ ↓", "other lines"), ("@", "mention a mission or a person"), ("#", "link a glory"), ("tab  esc", "put the notes away"),
+                ("↑ ↓", "other lines"), ("@", "mention a mission or a person"), ("#", "link a glory or a mission"), ("tab  esc", "put the notes away"),
                 ("alt ← →", "word by word; alt ⌫ deletes a word"), ("ctrl a e k u w", "line start, end, cut to end, clear to start, delete word"), ("", ""),
                 ("**bold**", ""), ("_slanted_", "or *slanted*"), ("`code`", ""), ("~~gone~~", ""),
             ])
@@ -2620,6 +2636,32 @@ mod tests {
     }
 
     #[test]
+    fn missions_can_be_mentioned_with_hash_too() {
+        let mut app = app("demo");
+        play(&mut app, "\t#rad");
+        assert!(app.suggest().1.iter().any(|h| h.insert == "#radio"), "a mission suggestion follows the glories");
+        play(&mut app, "io\x1b");
+        assert_eq!(app.notes[0].text, "#radio");
+        let p = app.missions.iter().position(|m| m.key == "radio").unwrap();
+        assert_eq!(app.rich("#radio", hex(TEXT))[0].1, accent(&app.missions[p]), "#radio takes the mission's colour");
+        assert!(app.resolve("#radio") == Some(Now(p)));
+    }
+
+    #[test]
+    fn a_glory_id_wins_over_a_mission_key_that_reads_the_same() {
+        let mut app = app("demo");
+        let i = app.glories.iter().position(|g| g.mission == 0 && g.done.is_none() && !g.declined).unwrap();
+        let gid = app.id(i);
+        // A mission whose key is, letter for letter, some other glory's id.
+        app.missions.push(data::Mission {
+            key: gid.clone(), name: "Decoy".into(), types: vec!["dev".into()], status: 0,
+            moved: String::new(), now: String::new(), about: String::new(), hidden: false, closed: None, held: 0.0, created: None,
+        });
+        assert!(app.resolve(&format!("#{gid}")) == Some(Glory(i)), "the glory answers first");
+        assert_eq!(app.refers(&format!("#{gid}")), Some(accent(&app.missions[app.glories[i].mission])), "the glory's own colour, not the decoy mission's");
+    }
+
+    #[test]
     fn markdown_reads_well() {
         let app = app("demo");
         let look = |s: &str| app.rich(s, hex(TEXT)).iter().map(|l| (l.0, l.2)).collect::<Vec<_>>();
@@ -3143,6 +3185,83 @@ mod wrap_tests {
     }
 
     fn face_rows(app: &App, p: usize, w: i32, h: i32) -> Vec<String> { rows(&app.face(p, w, h, true).0) }
+
+    /// Every word that made it onto the rows, caret stripped, so a torn word shows up as a run that
+    /// isn't in the original text.
+    fn visible_words(rs: &[String]) -> std::collections::HashSet<String> {
+        rs.iter().flat_map(|r| r.replace('▏', " ").split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect()
+    }
+
+    #[test]
+    fn typing_never_splits_a_word_in_a_mission_glory_or_step() {
+        let mut app = app("demo");
+        let phrase = "alpha bravo charlielong delta echofoxtrot golf hotelindia";
+        let words: Vec<&str> = phrase.split_whitespace().collect();
+        let glory = app.glories.iter().position(|g| !g.steps.is_empty()).unwrap();
+        for w in [12usize, 14, 20, 30] {
+            for target in [Now(0), Glory(glory), Step(glory, 0)] {
+                app.start(target);
+                let e = app.edit.as_mut().unwrap();
+                e.text = phrase.chars().collect();
+                e.cur = e.text.len();
+                let mut f = Face::new(60, 20);
+                let mut m = Marks::default();
+                app.typed_into(&mut f, &mut m, 3, 1, w);
+                let rs = rows(&f);
+                let seen = visible_words(&rs);
+                for &word in &words {
+                    assert!(seen.contains(word), "width {w}: {word} split across rows\n{rs:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typing_a_note_never_splits_a_word_either() {
+        let mut app = app("demo");
+        let phrase = "alpha bravo charlielong delta echofoxtrot golf hotelindia";
+        let words: Vec<&str> = phrase.split_whitespace().collect();
+        app.start(Note(0));
+        let e = app.edit.as_mut().unwrap();
+        e.text = phrase.chars().collect();
+        e.cur = e.text.len();
+        for w in [20, 28, 40] {
+            let (f, _) = app.notes_face(w, 20);
+            let rs = rows(&f);
+            let seen = visible_words(&rs);
+            for &word in &words {
+                assert!(seen.contains(word), "note at width {w}: {word} split across rows\n{rs:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_at_rest_still_never_splits_a_word() {
+        let mut app = app("demo");
+        let phrase = "alpha bravo charlielong delta echofoxtrot golf hotelindia";
+        app.missions[0].now = phrase.into();
+        let rs = face_rows(&app, 0, 46, 20);
+        let seen = visible_words(&rs);
+        for word in phrase.split_whitespace() {
+            assert!(seen.contains(word), "{word} split across rows at rest\n{rs:?}");
+        }
+    }
+
+    #[test]
+    fn up_and_down_keep_the_cursor_right_on_word_wrapped_lines() {
+        let mut app = app("demo");
+        app.start(Now(0));
+        let e = app.edit.as_mut().unwrap();
+        e.text = "radio reverb tape".chars().collect();
+        e.cur = e.text.len();
+        e.wrap.set(8);
+        // At width 8 the rows are "radio ", "reverb " and "tape": column 4 (after the cursor at the
+        // end of "tape") going up should land on column 4 of "reverb", then of "radio".
+        assert!(input::vertical(&e.text.clone(), &mut e.cur, false, 8));
+        assert_eq!(e.cur, 10, "column 4 of the row that holds reverb");
+        assert!(input::vertical(&e.text.clone(), &mut e.cur, false, 8));
+        assert_eq!(e.cur, 4, "column 4 of the row that holds radio");
+    }
 
     #[test]
     fn a_long_step_shows_all_its_words_over_several_rows() {

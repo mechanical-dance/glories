@@ -32,12 +32,14 @@ A Markdown file with these fields in its frontmatter. Fields glories doesn't kno
 | field | what it is | if it's missing |
 |---|---|---|
 | `name` | short name on the mission | `title` |
-| `key` | used in `@radio` and `#radio-1` | `slug` |
+| `key` | used in `@radio` and `#radio` (the mission) or `#radio-1` (a glory) | `slug` |
 | `types` | `[dev, music]`; the first one sets the color | `area` |
 | `now` | one plain sentence, the text on the mission | `next`, shortened |
 | `due` | a date, only for a real deadline | no deadline |
 
 `status` keeps its words in the file. On screen, `blocked` reads "waiting", `parked` and `stalled` read "resting", and `idea` reads "someday".
+
+A mission's key can happen to look just like a glory's id (`radio-0` could be a mission key, or glory 0 of a mission `radio`). `#radio-0` then means the glory: an exact glory id always wins over a mission key that reads the same.
 
 ## Glories
 

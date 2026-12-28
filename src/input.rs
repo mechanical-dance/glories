@@ -1,6 +1,6 @@
 //! Keys for a line of text, the same in every field: mission files, notes and search.
 
-use super::canvas::wide;
+use super::canvas::{breaks, wide};
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
 /// A word is letters and digits; everything else is a gap or a mark.
@@ -80,22 +80,14 @@ fn back(text: &mut Vec<char>, cur: &mut usize) -> bool {
     true
 }
 
-/// The rows the text takes `w` columns wide, as the span of characters each holds. A full row that
-/// ends where the cursor is leaves the cursor a row of its own, so the caret is always on show.
-/// Width 0 means no wrapping.
+/// The rows the text takes `w` columns wide, as the span of characters each holds, breaking at a
+/// space and only splitting a word longer than a row. A full row that ends where the cursor is
+/// leaves the cursor a row of its own, so the caret is always on show. Width 0 means no wrapping.
 pub fn rows(text: &[char], w: usize, cur: usize) -> Vec<(usize, usize)> {
-    let w = if w == 0 { i32::MAX } else { w as i32 };
-    let (mut out, mut start, mut used) = (vec![], 0, 0);
-    for (i, &c) in text.iter().enumerate() {
-        if used + wide(c) > w && used > 0 {
-            out.push((start, i));
-            start = i;
-            used = 0;
-        }
-        used += wide(c);
-    }
-    out.push((start, text.len()));
-    if cur == text.len() && used >= w { out.push((text.len(), text.len())) }
+    let mut out = breaks(text, w);
+    let last = out.last().copied().unwrap_or((0, 0));
+    let used: i32 = text[last.0..last.1].iter().map(|&c| wide(c)).sum();
+    if cur == text.len() && w != 0 && used >= w as i32 { out.push((text.len(), text.len())) }
     out
 }
 
@@ -225,6 +217,14 @@ mod tests {
         assert_eq!(rows(&chars("abc"), 0, 3), vec![(0, 3)]);
         assert_eq!(row_of(&rows(&chars("abcd"), 4, 4), 4), 1);
         assert_eq!(row_of(&rows(&chars("abcdefgh"), 4, 4), 4), 1);
+    }
+
+    #[test]
+    fn rows_break_at_a_space_even_off_the_exact_width() {
+        // Width 8 would cut "reverb" mid-word if it just cut at the width; it breaks at the space
+        // before it instead, so "radio " (with its trailing space) is a row of its own.
+        let t = chars("radio reverb");
+        assert_eq!(rows(&t, 8, 0), vec![(0, 6), (6, 12)]);
     }
 
     #[test]
