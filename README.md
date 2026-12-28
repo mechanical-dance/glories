@@ -65,6 +65,8 @@ Press `g` when you can't decide:
 
 Where you type (a card, a note, the search, a tagline): `alt` `←` `→` moves by word and `alt` `⌫` deletes a word; `ctrl` `a` `e` `b` `f` `d` `h` `k` `u` `w` work as in a shell (start, end, back, forward, delete forward, backspace, cut to end, clear to start, delete word); `↑` `↓` move through wrapped lines and keep the column; pasted text goes in as text. Clearing a tagline (`now`) or the `## What` text removes its line from the card, and adding one again puts it back.
 
+In notes: `ctrl` `d` at the end of a line ticks a note or a point off (again takes it back); `ctrl` `⌫` at the start takes the whole note, points and all, and `u` brings it back; `ctrl` `u` again, once the line is already empty, joins it to the line above — that's what `cmd` `⌫` usually sends on a Mac.
+
 <p align="center">
   <img src="docs/card.png" alt="An open card with its glories and steps" width="440">
   <img src="docs/notes.png" alt="The notes card" width="440">

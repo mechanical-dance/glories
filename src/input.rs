@@ -44,7 +44,7 @@ pub fn edit(text: &mut Vec<char>, cur: &mut usize, k: KeyCode, m: KeyModifiers) 
             'f' => *cur = (c + 1).min(n),
             'd' if c < n => { text.remove(c); }
             'h' => return back(text, cur),
-            'u' => { text.drain(..c); *cur = 0 }
+            'u' if c > 0 => { text.drain(..c); *cur = 0 }
             'k' => text.truncate(c),
             'w' => { let to = word_left(text, c); text.drain(to..c); *cur = to }
             _ => return false,
@@ -210,6 +210,17 @@ mod tests {
         assert!(!edit(&mut t, &mut cur, Backspace, NONE));
         assert!(!edit(&mut t, &mut cur, Backspace, ALT));
         assert_eq!(text(&t), "ab");
+    }
+
+    #[test]
+    fn ctrl_u_clears_to_the_start_then_is_left_to_the_caller() {
+        // cmd+⌫ usually sends this; once there's nothing left to clear, the caller can join the line above.
+        let mut t = chars("ab");
+        let mut cur = 2;
+        assert!(edit(&mut t, &mut cur, Char('u'), CTRL));
+        assert_eq!((text(&t), cur), (String::new(), 0));
+        assert!(!edit(&mut t, &mut cur, Char('u'), CTRL));
+        assert_eq!((text(&t), cur), (String::new(), 0));
     }
 
     #[test]
