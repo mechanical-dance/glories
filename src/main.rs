@@ -999,7 +999,7 @@ impl App {
         Hint { insert: format!("#{}", self.id(i)), what: self.bare(&self.glories[i].text), c: accent(&self.missions[p]), glory: Some(i) }
     }
 
-    /// Completions for the `@mission` or `#glory` being typed, and where it starts.
+    /// Completions for the `@mission` or `#mission`/`#glory` being typed, and where it starts.
     fn suggest(&self) -> (usize, Vec<Hint>) {
         let Some(e) = &self.edit else { return (0, vec![]) };
         let from = e.text[..e.cur].iter().rposition(|&c| c == ' ').map_or(0, |i| i + 1);
@@ -1025,6 +1025,13 @@ impl App {
             let mut hits: Vec<usize> = (0..self.glories.len()).filter(|&i| self.id(i).contains(q) || self.glories[i].text.to_lowercase().contains(q)).collect();
             hits.sort_by_key(|&i| (self.glories[i].done.is_some(), !near.contains(&i), !self.id(i).starts_with(q)));
             out.extend(hits.into_iter().map(|i| self.hint(i)));
+            // Missions follow the glories; a mission's key can end in a number just like a glory's id,
+            // but `resolve` always answers for the glory first, so typing one never lands on the other.
+            for p in &self.missions {
+                if p.key.contains(q) || p.name.to_lowercase().contains(q) {
+                    out.push(Hint { insert: format!("#{}", p.key), what: p.name.clone(), c: accent(p), glory: None });
+                }
+            }
         }
         if out.iter().any(|o| o.insert == word) { out.clear() }
         out.truncate(5);
@@ -1384,11 +1391,14 @@ impl App {
         links::find(&c).into_iter().next().map(|f| f.url)
     }
 
-    /// What `@mission` or `#glory` names, if anything still answers to it.
+    /// What `@mission` or `#mission`/`#glory` names, if anything still answers to it. A glory's id
+    /// wins a tie with a mission key that happens to look just like it (`radio-0`): an exact glory
+    /// is checked first, a mission only once no glory answers to the same text.
     fn resolve(&self, name: &str) -> Option<Target> {
         if let Some(k) = name.strip_prefix('@') { return self.missions.iter().position(|p| p.key == k).map(Now) }
         let k = name.strip_prefix('#')?;
-        (0..self.glories.len()).find(|&i| self.id(i) == k).map(Glory)
+        if let Some(i) = (0..self.glories.len()).find(|&i| self.id(i) == k) { return Some(Glory(i)) }
+        self.missions.iter().position(|p| p.key == k).map(Now)
     }
 
     /// The first `@mission` or `#glory` in a line that still points at something.
@@ -1417,15 +1427,18 @@ impl App {
         out
     }
 
-    /// The colour of a reference, faint once its glory is closed or declined.
+    /// The colour of a reference, faint once its glory is closed or declined. Same tie-break as
+    /// `resolve`: the glory first, the mission only if no glory has that exact id.
     fn refers(&self, name: &str) -> Option<C> {
         if let Some(k) = name.strip_prefix('@') {
             let person = || self.people.iter().any(|p| p.key == k).then(|| hex(PERSON));
             return self.missions.iter().find(|p| p.key == k).map(accent).or_else(person);
         }
         let k = name.strip_prefix('#')?;
-        let i = (0..self.glories.len()).find(|&i| self.id(i) == k)?;
-        Some(if self.glories[i].done.is_some() || self.glories[i].declined { hex(FAINT) } else { accent(&self.missions[self.glories[i].mission]) })
+        if let Some(i) = (0..self.glories.len()).find(|&i| self.id(i) == k) {
+            return Some(if self.glories[i].done.is_some() || self.glories[i].declined { hex(FAINT) } else { accent(&self.missions[self.glories[i].mission]) });
+        }
+        self.missions.iter().find(|p| p.key == k).map(accent)
     }
 
     /// Light runs through a closed glory's words and leaves them faint and struck through.
@@ -1632,9 +1645,12 @@ impl App {
             y = self.typed_into(&mut f, &mut m, 5, y, inner - 4) + 1;
         }
         if big {
-            // Notes that mention this mission or one of its glories.
-            let (at, tag) = (format!("@{}", mission.key), format!("#{}-", mission.key));
-            let about: Vec<_> = self.notes.iter().filter(|n| n.text.contains(&at) || n.text.contains(&tag)).collect();
+            // Notes that mention this mission or one of its glories, by `@key`, `#key-glory` or the
+            // mission's own `#key` (checked whole, so it doesn't also catch a glory's `#key-3`).
+            let (at, steps) = (format!("@{}", mission.key), format!("#{}-", mission.key));
+            let bare = format!("#{}", mission.key);
+            let said = |s: &str| s.match_indices(&bare).any(|(i, _)| !s[i + bare.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '-'));
+            let about: Vec<_> = self.notes.iter().filter(|n| n.text.contains(&at) || n.text.contains(&steps) || said(&n.text)).collect();
             if y + 1 < h - 2 && !about.is_empty() {
                 y += 1;
                 for note in &about {
@@ -1745,7 +1761,7 @@ impl App {
         if self.notes_open {
             ("notes", vec![
                 ("enter", "new line"), ("tab", "sub-point, at the start of a line"), ("shift+tab", "back out a level"),
-                ("↑ ↓", "other lines"), ("@", "mention a mission or a person"), ("#", "link a glory"), ("tab  esc", "put the notes away"),
+                ("↑ ↓", "other lines"), ("@", "mention a mission or a person"), ("#", "link a glory or a mission"), ("tab  esc", "put the notes away"),
                 ("alt ← →", "word by word; alt ⌫ deletes a word"), ("ctrl a e k u w", "line start, end, cut to end, clear to start, delete word"), ("", ""),
                 ("**bold**", ""), ("_slanted_", "or *slanted*"), ("`code`", ""), ("~~gone~~", ""),
             ])
@@ -2605,6 +2621,32 @@ mod tests {
         assert_eq!(app.rich("@nobody", hex(TEXT))[0].1, hex(TEXT));
         play(&mut app, "\t@");
         assert!(app.suggest().1.iter().any(|h| h.insert == "@noor") && app.suggest().1.iter().any(|h| h.insert == "@radio"));
+    }
+
+    #[test]
+    fn missions_can_be_mentioned_with_hash_too() {
+        let mut app = app("demo");
+        play(&mut app, "\t#rad");
+        assert!(app.suggest().1.iter().any(|h| h.insert == "#radio"), "a mission suggestion follows the glories");
+        play(&mut app, "io\x1b");
+        assert_eq!(app.notes[0].text, "#radio");
+        let p = app.missions.iter().position(|m| m.key == "radio").unwrap();
+        assert_eq!(app.rich("#radio", hex(TEXT))[0].1, accent(&app.missions[p]), "#radio takes the mission's colour");
+        assert!(app.resolve("#radio") == Some(Now(p)));
+    }
+
+    #[test]
+    fn a_glory_id_wins_over_a_mission_key_that_reads_the_same() {
+        let mut app = app("demo");
+        let i = app.glories.iter().position(|g| g.mission == 0 && g.done.is_none() && !g.declined).unwrap();
+        let gid = app.id(i);
+        // A mission whose key is, letter for letter, some other glory's id.
+        app.missions.push(data::Mission {
+            key: gid.clone(), name: "Decoy".into(), types: vec!["dev".into()], status: 0,
+            moved: String::new(), now: String::new(), about: String::new(), hidden: false, closed: None, held: 0.0, created: None,
+        });
+        assert!(app.resolve(&format!("#{gid}")) == Some(Glory(i)), "the glory answers first");
+        assert_eq!(app.refers(&format!("#{gid}")), Some(accent(&app.missions[app.glories[i].mission])), "the glory's own colour, not the decoy mission's");
     }
 
     #[test]
