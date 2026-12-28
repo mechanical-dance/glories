@@ -63,7 +63,8 @@ use Target::*;
 struct Edit { target: Target, text: Vec<char>, cur: usize, pick: usize, wrap: std::cell::Cell<usize> }
 
 /// One line of the notes: a note, or a point under one. A note and its points share a hue.
-struct Line { text: String, depth: usize, hue: usize }
+#[derive(Clone)]
+struct Line { text: String, depth: usize, hue: usize, done: bool }
 
 /// A completion for a reference: what to insert, what it is, its colour, and the glory it names.
 struct Hint { insert: String, what: String, c: C, glory: Option<usize> }
@@ -75,7 +76,8 @@ struct Flight { mission: usize, at: f32, way: Way }
 /// `first` is the mission that opened the menu; the ones after it only swap.
 struct Offer { first: bool, glory: usize, at: f32, leaving: Option<(usize, f32)>, back: bool }
 struct Bloom { x: f32, y: f32, at: f32, reach: f32 }
-enum Undo { Hidden(usize, usize), Closed(Target), Finished { mission: usize, slot: usize, status: usize } }
+/// `NoteGone` keeps a whole deleted note (and its points) so undo can put it back where it was.
+enum Undo { Hidden(usize, usize), Closed(Target), Finished { mission: usize, slot: usize, status: usize }, NoteGone(usize, Vec<Line>) }
 
 struct App {
     profile: Profile,
@@ -542,10 +544,11 @@ impl App {
             Step(i, k) => { let (i, k) = step(i, k)?; Step(i, k) }
             NewGlory(p) => NewGlory(find_mission(p)?), NewStep(i) => NewStep(glory(i)?), Note(n) => Note(n),
         });
-        let undo = self.undo.iter().filter_map(|u| Some(match *u {
-            Undo::Hidden(slot, p) => Undo::Hidden(slot, find_mission(p)?),
-            Undo::Closed(t) => Undo::Closed(target(t)?),
-            Undo::Finished { mission, slot, status } => Undo::Finished { mission: find_mission(mission)?, slot, status },
+        let undo = self.undo.iter().filter_map(|u| Some(match u {
+            Undo::Hidden(slot, p) => Undo::Hidden(*slot, find_mission(*p)?),
+            Undo::Closed(t) => Undo::Closed(target(*t)?),
+            Undo::Finished { mission, slot, status } => Undo::Finished { mission: find_mission(*mission)?, slot: *slot, status: *status },
+            Undo::NoteGone(n, lines) => Undo::NoteGone(*n, lines.clone()),
         })).collect();
         let (win, cursor) = (self.win.and_then(glory), target(self.cursor));
         let expanded = self.expanded.and_then(glory);
@@ -598,8 +601,9 @@ impl App {
         for n in notes {
             let text = n.trim_start();
             let depth = (n.len() - text.len()) / 2;
+            let (done, text) = match text.strip_prefix("[x] ") { Some(t) => (true, t), None => (false, text) };
             let hue = old.iter().find(|o| o.text == text).map(|o| o.hue).unwrap_or_else(|| { self.hues += 1; self.hues });
-            self.notes.push(Line { text: text.into(), depth, hue });
+            self.notes.push(Line { text: text.into(), depth, hue, done });
         }
         self.tidy();
     }
@@ -1050,7 +1054,7 @@ impl App {
 
     fn open_notes(&mut self) {
         self.hues += 1;
-        self.notes.insert(0, Line { text: String::new(), depth: 0, hue: self.hues });
+        self.notes.insert(0, Line { text: String::new(), depth: 0, hue: self.hues, done: false });
         self.notes_open = true;
         self.start(Note(0));
     }
@@ -1059,9 +1063,13 @@ impl App {
         self.edit = None;
         self.notes_open = false;
         for n in &mut self.notes { n.text = n.text.trim().into() }
+        // A pending delete's spot has to move with it, or undo would put the note back in the wrong place.
+        let gone: Vec<bool> = self.notes.iter().map(|n| n.text.is_empty()).collect();
+        for u in &mut self.undo { if let Undo::NoteGone(n, _) = u { *n -= gone[..*n].iter().filter(|&g| *g).count() } }
         self.notes.retain(|n| !n.text.is_empty());
         self.tidy();
-        self.send(Change::Notes(self.notes.iter().map(|n| "  ".repeat(n.depth) + &n.text).collect()));
+        let line = |n: &Line| "  ".repeat(n.depth) + if n.done { "[x] " } else { "" } + &n.text;
+        self.send(Change::Notes(self.notes.iter().map(line).collect()));
     }
 
     /// No point sits more than one level under the line above it, and points take their note's hue.
@@ -1102,7 +1110,7 @@ impl App {
                 // Under a note that has points, the new line becomes its first point.
                 let depth = if self.notes.get(n + 1).is_some_and(|l| l.depth > depth) { depth + 1 } else { depth };
                 let hue = if depth > 0 { self.notes[n].hue } else { self.hues += 1; self.hues };
-                self.notes.insert(n + 1, Line { text: text[cur..].iter().collect::<String>().trim_start().into(), depth, hue });
+                self.notes.insert(n + 1, Line { text: text[cur..].iter().collect::<String>().trim_start().into(), depth, hue, done: false });
                 self.start(Note(n + 1));
                 self.edit.as_mut().unwrap().cur = 0;
             }
@@ -1124,6 +1132,25 @@ impl App {
         }
     }
 
+    /// Tick a note or a point off, or take it back. Ticking a note ticks its points too.
+    fn toggle_note(&mut self, n: usize) {
+        let depth = self.notes[n].depth;
+        let done = !self.notes[n].done;
+        let end = if depth == 0 { (n + 1..self.notes.len()).find(|&k| self.notes[k].depth <= depth).unwrap_or(self.notes.len()) } else { n + 1 };
+        for l in &mut self.notes[n..end] { l.done = done }
+    }
+
+    /// Delete a note and every point under it, keeping them so undo can bring them back.
+    fn delete_note(&mut self, n: usize) {
+        let depth = self.notes[n].depth;
+        let end = (n + 1..self.notes.len()).find(|&k| self.notes[k].depth <= depth).unwrap_or(self.notes.len());
+        let gone: Vec<Line> = self.notes.drain(n..end).collect();
+        if self.notes.is_empty() { self.hues += 1; self.notes.push(Line { text: String::new(), depth: 0, hue: self.hues, done: false }) }
+        self.tidy();
+        self.undo.push(Undo::NoteGone(n, gone));
+        self.start(Note(n.min(self.notes.len() - 1)));
+    }
+
     // ── Keys ───────────────────────────────────────────────────────────────
 
     fn type_key(&mut self, k: KeyCode, m: KeyModifiers) {
@@ -1132,6 +1159,8 @@ impl App {
         let e = self.edit.as_mut().unwrap();
         let wrap = e.wrap.get();
         if input::edit(&mut e.text, &mut e.cur, k, m) { e.pick = 0; return }
+        // At the start or end of a line, the modifier picks what the key means there; see note_key.
+        let (start, end, ctrl) = (e.cur == 0, e.cur == e.text.len(), m.contains(KeyModifiers::CONTROL));
         // Up and Down move through wrapped text first; only past its top or bottom do they cycle hints or change note.
         if matches!(k, Up | Down) && hints.is_empty() && input::vertical(&e.text, &mut e.cur, k == Down, wrap) { return }
         match k {
@@ -1145,6 +1174,11 @@ impl App {
                 e.pick = 0;
             }
             _ => match (e.target, k) {
+                // ctrl+d at the end ticks it off; ctrl+⌫ at the start takes the whole note, points and all.
+                (Note(n), Char('d')) if ctrl && end => self.toggle_note(n),
+                (Note(n), Backspace) if ctrl && start => self.delete_note(n),
+                // ctrl+u (what cmd+⌫ usually sends) already cleared the line; once it's empty it joins the one above.
+                (Note(n), Char('u')) if ctrl && start => self.note_key(Backspace, n),
                 (Note(n), _) => self.note_key(k, n),
                 (_, Enter) => self.keep(),
                 (_, Esc) => self.edit = None,
@@ -1236,6 +1270,13 @@ impl App {
                     if let (Glory(i), false) = (t, self.open) {
                         self.reveal(self.glories[i].mission);
                         self.win = Some(i); self.follow_pick() }
+                }
+                Some(Undo::NoteGone(n, gone)) => {
+                    let at = n.min(self.notes.len());
+                    self.notes.splice(at..at, gone);
+                    self.tidy();
+                    self.notes_open = true;
+                    self.start(Note(at));
                 }
                 None => {}
             },
@@ -1739,13 +1780,16 @@ impl App {
             let typing = self.editing(Note(n));
             if typing { if let Some(e) = &self.edit { e.wrap.set(room) } }
             let lines = if typing { wrapped(&self.typed(), room) } else {
-                flow(&self.rich(&line.text, if line.depth == 0 { soft } else { mix(soft, faint, 0.3) }), room)
+                let ink = self.rich(&line.text, if line.depth == 0 { soft } else { mix(soft, faint, 0.3) });
+                let ink = if line.done { self.declined_ink(ink) } else { ink };
+                flow(&ink, room)
             };
             for (k, l) in lines.into_iter().enumerate() {
                 if typing { if let Some(at) = l.iter().position(|c| c.0 == '▏') {
                     caret = Some((x + 2 + l[..at].iter().map(|c| wide(c.0)).sum::<i32>(), rows.len() as i32));
                 } }
-                let bullet = if k > 0 { None } else if line.depth == 0 { Some(("◎", hue)) } else { Some(("◦", mix(hue, faint, 0.25))) };
+                let bullet = if k > 0 { None } else if line.done { Some(("✓", faint)) }
+                    else if line.depth == 0 { Some(("◎", hue)) } else { Some(("◦", mix(hue, faint, 0.25))) };
                 rows.push((x, bullet, l));
             }
         }
@@ -1818,7 +1862,10 @@ impl App {
             ("notes", vec![
                 ("enter", "new line"), ("tab", "sub-point, at the start of a line"), ("shift+tab", "back out a level"),
                 ("↑ ↓", "other lines"), ("@", "mention a mission or a person"), ("#", "link a glory or a mission"), ("tab  esc", "put the notes away"),
-                ("alt ← →", "word by word; alt ⌫ deletes a word"), ("ctrl a e k u w", "line start, end, cut to end, clear to start, delete word"), ("", ""),
+                ("alt ← →", "word by word; alt ⌫ deletes a word"), ("ctrl a e k u w", "line start, end, cut to end, clear to start, delete word"),
+                ("ctrl d, at the end", "tick off a note or a point; again takes it back"),
+                ("ctrl ⌫, at the start", "delete the whole note, points and all; u brings it back"),
+                ("ctrl u, again", "once a line is empty, joins it to the line above — what cmd+⌫ usually sends"), ("", ""),
                 ("**bold**", ""), ("_slanted_", "or *slanted*"), ("`code`", ""), ("~~gone~~", ""),
             ])
         } else if self.search.is_some() {
@@ -1903,6 +1950,28 @@ impl App {
             }
         }
         cv.put(3, 2, &line, soft, false, false);
+        // What got done today, one line under the greeting; nothing when nothing is done.
+        let mut caught: Vec<(f32, String)> = self.glories.iter().filter_map(|it| {
+            let at = it.done? + LINGER;
+            let name = it.done_name.clone().unwrap_or_else(|| self.bare(&it.text));
+            (self.now >= at && self.today(at - LINGER)).then(|| (at, name))
+        }).collect();
+        caught.extend(self.finished.iter().filter(|f| self.today(f.1)).map(|&(p, at)| (at, self.missions[p].name.clone())));
+        caught.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if !caught.is_empty() {
+            let room = (w - 6) as usize;
+            let mut names: Vec<&str> = vec![];
+            let mut used = 0usize;
+            for (_, name) in &caught {
+                let add = if names.is_empty() { name.width() } else { 3 + name.width() };
+                if used + add + 14 > room && !names.is_empty() { break }
+                names.push(name); used += add;
+            }
+            let rest = caught.len() - names.len();
+            let mut line = format!("✦ {} today: {}", caught.len(), names.join(" · "));
+            if rest > 0 { line.push_str(&format!(" · +{rest}")) }
+            cv.put(3, 3, &cut(&line, room), mix(soft, hex(GOLD), 0.45), false, false);
+        }
         let right = |cv: &mut Canvas, y: i32, s: &str, c: C, bold: bool| cv.put(w - 3 - s.width() as i32, y, s, c, bold, false);
         right(&mut cv, 1, &clock.format("%H:%M").to_string(), text, true);
         right(&mut cv, 2, &clock.format("%a %-d %b").to_string(), soft, false);
@@ -2020,27 +2089,6 @@ impl App {
                         cv.ink(at + 2, y, l, false);
                         y += 1;
                     }
-                }
-            }
-            // What got done today, in whatever room the notes leave; newest first, whole missions in bold, glories under their short names.
-            let mut caught: Vec<(f32, C, String, bool)> = self.glories.iter().filter_map(|it| {
-                let at = it.done? + LINGER;
-                let name = it.done_name.clone().unwrap_or_else(|| self.bare(&it.text));
-                (self.now >= at && self.today(at - LINGER)).then(|| (at, accent(&self.missions[it.mission]), name, false))
-            }).collect();
-            caught.extend(self.finished.iter().filter(|f| self.today(f.1)).map(|&(p, at)| (at, accent(&self.missions[p]), self.missions[p].name.clone(), true)));
-            caught.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let gap = if h >= 32 { 2 } else { 1 };
-            if !caught.is_empty() && y + gap + 1 < h - 1 {
-                y += gap;
-                cv.put(x, y, "exaltations", text, true, false);
-                y += 1;
-                for (at, a, name, whole) in caught.iter().take(6.min(h - 1 - y) as usize) {
-                    let fresh = 1.0 - ease(self.now - at);
-                    if fresh > 0.0 { cv.glow(x, y, *a, 0.5 * fresh) }
-                    cv.put(x, y, "●", *a, false, false);
-                    cv.put(x + 2, y, &cut(name, room - 2), mix(if *whole { text } else { soft }, hex(GOLD), fresh), *whole, false);
-                    y += 1;
                 }
             }
         } else if !self.open {
@@ -2651,6 +2699,69 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_u_twice_joins_the_line_above_like_cmd_backspace_does() {
+        // ctrl+u clears to the start, like a shell; cmd+⌫ sends exactly that, so once the line is already
+        // clear a second ctrl+u must not sit there silently — it joins into the line above.
+        let mut app = app("demo");
+        play(&mut app, "\tab\ncd");
+        app.key(KeyCode::Char('u'), true);
+        assert_eq!(app.notes[1].text, "");
+        app.key(KeyCode::Char('u'), true);
+        play(&mut app, "\x1b");
+        assert_eq!(app.notes[0].text, "ab");
+    }
+
+    #[test]
+    fn a_whole_note_can_be_deleted_and_undone() {
+        let mut app = app("demo");
+        let before = app.notes.len();
+        play(&mut app, "\tgig\n\tbring cables\x1b");
+        assert_eq!(outline(&app)[..2], [(0, "gig"), (1, "bring cables")]);
+        play(&mut app, "\t");
+        app.key(KeyCode::Down, false);
+        app.key(KeyCode::Home, false);
+        app.press(KeyCode::Backspace, KeyModifiers::CONTROL);
+        assert_eq!(app.notes.len(), before + 1); // just the blank line this reopened with
+        play(&mut app, "\x1b");
+        assert_eq!(app.notes.len(), before);
+        app.key(KeyCode::Char('u'), false);
+        assert!(app.notes_open);
+        assert_eq!(outline(&app)[..2], [(0, "gig"), (1, "bring cables")]);
+        assert_eq!(app.notes.len(), before + 2);
+    }
+
+    #[test]
+    fn ticking_a_note_marks_its_points_and_round_trips_through_storage() {
+        use std::{cell::RefCell, rc::Rc};
+        struct Heard(Rc<RefCell<Vec<Change>>>);
+        impl source::Source for Heard {
+            fn load(&self) -> data::Day { data::work() }
+            fn send(&self, c: &Change) -> Result<Option<u32>, String> { self.0.borrow_mut().push(c.clone()); Ok(None) }
+        }
+        let heard = Rc::new(RefCell::new(vec![]));
+        let mut app = App::new(Profile { source: Box::new(Heard(heard.clone())), ..profile("work").unwrap() });
+        play(&mut app, "\tgig\n\tbring cables\x1b");
+        play(&mut app, "\t");
+        app.key(KeyCode::Down, false);
+        app.press(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert!(app.notes[1].done && app.notes[2].done, "ticking a note ticks its points too");
+        play(&mut app, "\x1b");
+        assert!(app.notes[0].done && app.notes[1].done);
+        let Some(Change::Notes(lines)) = heard.borrow().last().cloned() else { panic!("no notes change sent") };
+        assert!(lines.iter().any(|l| l == "[x] gig"), "ticked notes are stored with a mark: {lines:?}");
+        // Reloading those exact lines (what a restart does) brings the tick back.
+        app.take_notes(&lines);
+        assert!(app.notes[0].done && app.notes[1].done);
+        assert_eq!(outline(&app)[..2], [(0, "gig"), (1, "bring cables")]);
+        // Ticking it off again takes it back.
+        play(&mut app, "\t");
+        app.key(KeyCode::Down, false);
+        app.press(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        play(&mut app, "\x1b");
+        assert!(!app.notes[0].done);
+    }
+
+    #[test]
     fn the_top_line_grows_and_only_undo_shortens_it() {
         let mut app = app("demo");
         let start = app.line(0);
@@ -2957,6 +3068,30 @@ mod tests {
     }
 
     #[test]
+    fn exaltations_line_under_greeting() {
+        let row = |cv: &Canvas, s: &str| (0..cv.h).find(|&y| (0..cv.w).map(|x| cv.px[(y * cv.w + x) as usize].ch).collect::<String>().contains(s));
+        let mut a = app("demo");
+        assert!(row(&a.draw(140, 40), "today:").is_none());
+        for i in 0..a.glories.len().min(3) { a.glories[i].done = Some(-2.0); }
+        let cv = a.draw(140, 40);
+        let y = row(&cv, "today:").unwrap();
+        assert_eq!(y, 3);
+        assert!(row(&cv, "✦ 3 today:").is_some());
+        // A long note does not push the line away.
+        a.notes.push(Line { text: "a very long note that wraps over several lines and keeps going and going and going".into(), depth: 0, hue: 1, done: false });
+        let cv = a.draw(140, 40);
+        assert!(row(&cv, "today:").is_some());
+        // Small and narrow windows still show it.
+        let cv = a.draw(120, 24);
+        assert!(row(&cv, "today:").is_some());
+        let cv = a.draw(60, 24);
+        assert!(row(&cv, "today:").is_some());
+        // Nothing done today: no line.
+        let mut a2 = app("demo");
+        assert!(row(&a2.draw(140, 40), "today:").is_none());
+    }
+
+    #[test]
     fn finished_things_never_move_the_notes() {
         let row = |cv: &Canvas, s: &str| (0..cv.h).find(|&y| (0..cv.w).map(|x| cv.px[(y * cv.w + x) as usize].ch).collect::<String>().contains(s));
         for h in [24, 32, 42] {
@@ -2967,7 +3102,7 @@ mod tests {
             for i in 0..app.glories.len() { app.glories[i].done = Some(-100.0) }
             let after = row(&app.draw(140, h), "notes");
             assert!(after.is_some() && after <= before);
-            if h == 42 { assert!(row(&app.draw(140, h), "exaltations") > after) }
+            if h == 42 { assert!(row(&app.draw(140, h), "today:").is_some()) }
         }
     }
 
@@ -3412,7 +3547,7 @@ mod wrap_tests {
         let p = 0;
         let ids: Vec<usize> = app.glories.iter().enumerate().filter(|(_, g)| g.mission == p && g.done.is_none()).map(|(i, _)| i).collect();
         assert!(ids.len() >= 2);
-        for &i in &ids[..2] { app.glories[i].done = Some(0.0); }
+        for &i in &ids[..2] { app.glories[i].done = Some(-2.0); }
         app.now = 0.0;
         let line = |app: &mut App| { let cv = app.draw(140, 42); (0..8 * cv.w).map(|i| cv.px[i as usize].ch).collect::<String>() };
         assert!(line(&mut app).contains("day."), "{:?}", line(&mut app));
