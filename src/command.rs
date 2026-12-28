@@ -7,7 +7,8 @@ use crate::store::Store;
 const HELP: &str = "glories [PROFILE] COMMAND
 
   show [MISSION]            missions, or one mission's glories
-  add MISSION TEXT…         a new glory; a last word like 10m or 2h is its size, and --agent marks it for an agent
+  add MISSION TEXT…         a new glory; a last word like 10m or 2h is its size, and --agent marks it for an agent.
+                            If the work is iterative or tied to an existing glory, use new step GLORY TEXT… instead
   new mission NAME          a new mission, with its own file. --key sets its key (else from the name), --type (repeatable),
                             --status, --repo and --about are optional
   new glory MISSION TEXT…   a new glory under a mission; the same as add
@@ -62,7 +63,7 @@ pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
         let n = store.change(&c)?;
         store.settle()?;
         let shown = store.show(&key)?;
-        Ok(match n { Some(n) => format!("added #{key}-{n}\n\n{shown}"), None => shown })
+        Ok(match n { Some(n) => format!("added #{key}-{n}\n(iterative work tied to an existing glory? use: glories new step GLORY \"text\")\n\n{shown}"), None => shown })
     };
     let step = |r: &str, k: &str| -> Result<String, String> {
         let steps = store.steps(r)?;
