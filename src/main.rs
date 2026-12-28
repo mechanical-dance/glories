@@ -128,6 +128,8 @@ struct App {
     follow: Option<f32>,
     /// Selected row in an open mission.
     cursor: Target,
+    /// The glory whose steps you asked to see. They fold away again when the cursor leaves it.
+    expanded: Option<usize>,
     edit: Option<Edit>,
     undo: Vec<Undo>,
     flight: Option<Flight>,
@@ -273,7 +275,7 @@ impl App {
             profile, reminder: day.reminder, weather: day.weather, week: day.week, outside: None, dir: None, notes: vec![], hues: 0, glories: day.glories, people: day.people,
             notes_open: false, sheet: 0.0, only: None, side: None, chose: -9.0, row: 0.0, kept: None, guest: None, finished, help: None, hi: true,
             now: 0.0, deck, missions: day.missions, at: 0, pos: -0.6,
-            open: false, grow: 0.0, win: None, follow: None, cursor: Now(0), edit: None, undo: vec![], flight: None, blooms: vec![],
+            open: false, grow: 0.0, win: None, follow: None, cursor: Now(0), expanded: None, edit: None, undo: vec![], flight: None, blooms: vec![],
             said: None, offer: None, search: None, bye: None, lines: vec![], held: vec![], notes_y: 0, stale: false, blind: false, morning: false, size: (0, 0), spots: vec![],
             link_hrefs: RefCell::new(vec![]), quit: false, pending: None,
         };
@@ -538,6 +540,7 @@ impl App {
             Undo::Finished { mission, slot, status } => Undo::Finished { mission: find_mission(mission)?, slot, status },
         })).collect();
         let (win, cursor) = (self.win.and_then(glory), target(self.cursor));
+        let expanded = self.expanded.and_then(glory);
         let (kept, guest) = (self.kept.and_then(find_mission), self.guest.and_then(find_mission));
         let offer = self.offer.take().and_then(|o| Some(Offer { glory: glory(o.glory)?, leaving: o.leaving.and_then(|l| Some((glory(l.0)?, l.1))), ..o }));
         let flight = self.flight.take().and_then(|f| Some(Flight { mission: find_mission(f.mission)?, ..f }));
@@ -569,7 +572,7 @@ impl App {
         (self.glories, self.missions, self.reminder) = (glories, day.missions, day.reminder);
         (self.hellos, self.ideas) = (day.hellos, day.ideas);
         if self.outside.is_none() { (self.weather, self.week, self.people) = (day.weather, day.week, day.people) }
-        (self.kept, self.guest) = (kept, guest);
+        (self.kept, self.guest, self.expanded) = (kept, guest, expanded);
         self.take_notes(&day.notes);
         self.held = (0..self.missions.len()).map(|p| self.share(p).max(self.missions[p].held)).collect();
         self.lines = lines.into_iter().enumerate().map(|(p, l)| l.unwrap_or_else(|| self.line(p))).collect();
@@ -599,17 +602,35 @@ impl App {
     }
     fn today(&self, at: f32) -> bool { at >= self.now - Self::since_dawn() }
 
-    /// Rows of an open mission: its two texts, its glories, and the steps of the glory the cursor is on.
+    /// Rows of an open mission: its two texts, its glories, and the steps of a glory you've expanded.
     fn rows(&self, p: usize) -> Vec<Target> {
         let mut rows = vec![Now(p), About(p)];
         for i in self.mission_glories(p) {
             rows.push(Glory(i));
-            if self.unfolded(i) { rows.extend((0..self.glories[i].steps.len()).map(|k| Step(i, k))) }
+            if self.stepped(i) { rows.extend((0..self.glories[i].steps.len()).map(|k| Step(i, k))) }
         }
         rows
     }
     fn unfolded(&self, i: usize) -> bool {
         matches!(self.cursor, Glory(n) | Step(n, _) if n == i)
+    }
+    /// Whether a glory's steps are on show. They're hidden until you ask.
+    fn stepped(&self, i: usize) -> bool {
+        matches!(self.cursor, Step(n, _) if n == i) || (self.cursor == Glory(i) && self.expanded == Some(i))
+    }
+    /// The picked glory on an open mission, if it has steps to show or hide.
+    fn with_steps(&self) -> Option<usize> { self.current().filter(|&i| self.open && !self.glories[i].steps.is_empty()) }
+    fn fold(&mut self, i: usize, show: bool) {
+        self.expanded = show.then_some(i);
+        if !show { self.cursor = Glory(i) }
+    }
+    /// Being on a step keeps them open; leaving the glory folds them.
+    fn settle_steps(&mut self) {
+        match self.cursor {
+            Step(i, _) => self.expanded = Some(i),
+            _ if self.expanded != self.current() => self.expanded = None,
+            _ => {}
+        }
     }
     /// Put the cursor of the front mission on the picked glory if it's there, or else on its first open glory.
     fn home(&mut self) {
@@ -658,7 +679,7 @@ impl App {
         if self.open && self.edit.is_none() && let Glory(i) | Step(i, _) = self.cursor
             && self.glories[i].done.is_some_and(|d| now - d > LINGER && now - dt - d <= LINGER) {
             let left = self.left_on(self.glories[i].mission);
-            if let Some(&to) = left.iter().find(|&&o| o > i).or(left.last()) { self.cursor = Glory(to) }
+            if let Some(&to) = left.iter().find(|&&o| o > i).or(left.last()) { self.cursor = Glory(to); self.settle_steps() }
         }
         if self.bye.is_some_and(|b| now - b.1 > BYE) { self.quit = true }
     }
@@ -908,6 +929,7 @@ impl App {
             Note(n) => self.notes[n].text.chars().collect(),
             _ => vec![],
         };
+        if let NewStep(i) = target { self.expanded = Some(i) }
         self.edit = Some(Edit { cur: text.len(), target, text, pick: 0, wrap: Default::default() });
     }
 
@@ -1126,6 +1148,10 @@ impl App {
 
     /// A key with the modifiers the terminal sent with it.
     fn press(&mut self, k: KeyCode, m: KeyModifiers) {
+        self.act(k, m);
+        self.settle_steps();
+    }
+    fn act(&mut self, k: KeyCode, m: KeyModifiers) {
         use KeyCode::*;
         if self.bye.is_some() { self.quit = true; return }
         // Typing cuts the hello short.
@@ -1177,6 +1203,9 @@ impl App {
                 if to == 0 { self.pick_type(None) } else if let Some(t) = self.types().get(to - 1) { self.pick_type(Some(t.clone())) }
                 return;
             }
+            // On an open mission these show and hide steps first, and only then turn to another mission.
+            Right | Char('l') if let Some(i) = self.with_steps() && !self.stepped(i) => return self.fold(i, true),
+            Left | Char('h') if let Some(i) = self.with_steps() && self.stepped(i) => return self.fold(i, false),
             Right | Char('l') => { self.turn(1); self.pick_front(); return self.home() }
             Left | Char('h') => { self.turn(-1); self.pick_front(); return self.home() }
             Char('u') => return match self.undo.pop() {
@@ -1216,6 +1245,8 @@ impl App {
                     Char('d') => self.decline(self.cursor),
                     Enter | Char('e') => self.start(self.cursor),
                     Char('a') => self.start(NewGlory(p)),
+                    // With no steps to show, tab adds the first one.
+                    Tab if let Some(i) = self.with_steps() => self.fold(i, !self.stepped(i)),
                     Tab | Char('+') => if let Glory(i) | Step(i, _) = self.cursor { self.start(NewStep(i)) },
                     // Closing a mission has its own key, so the round leaves out "done".
                     Char('s') => {
@@ -1491,7 +1522,8 @@ impl App {
         let own = |i: usize| if big && self.unfolded(i) {
             let it = &self.glories[i];
             let words: usize = it.detail.iter().map(|d| flow(&self.rich(d, faint), inner.saturating_sub(4).clamp(10, 72)).len()).sum();
-            let steps: usize = it.steps.iter().enumerate().map(|(k, s)| if self.editing(Step(i, k)) {
+            let shown = if self.stepped(i) { &it.steps[..] } else { &[] };
+            let steps: usize = shown.iter().enumerate().map(|(k, s)| if self.editing(Step(i, k)) {
                 chunks(&self.typed(), inner - 6).len()
             } else {
                 flow(&self.rich(&s.text, faint), inner - 6).len()
@@ -1553,7 +1585,7 @@ impl App {
                     f.ink(5, y, &l, false);
                     y += 1;
                 }
-                for (k, s) in it.steps.iter().enumerate() {
+                for (k, s) in it.steps.iter().enumerate().take_while(|_| self.stepped(i)) {
                     if y >= h - 2 { break }
                     let on = self.cursor == Step(i, k);
                     if self.editing(Step(i, k)) {
@@ -1724,7 +1756,7 @@ impl App {
         } else if self.open {
             ("This mission", vec![
                 ("↑ ↓", "move"), ("← →", "other missions"), ("space", "done, along with its steps"), ("enter", "edit in place"),
-                ("a", "add a glory; 15m or 2h sets its size"), ("tab", "add a step"), ("s", "status"),
+                ("a", "add a glory; 15m or 2h sets its size"), ("tab  →", "show or hide steps"), ("+", "add a step"), ("s", "status"),
                 ("d", "declined: you've decided not to do it; d again takes it back"),
                 ("c", "close the mission once all is done"), ("n", "new agent session on this glory, or the mission with none picked"),
                 ("r", "resume its last session, or the mission's with none picked"), ("p", "open the repo in your editor"),
@@ -2137,7 +2169,7 @@ impl App {
             else if !hints.is_empty() { "tab complete   ↑↓ choose" }
             else if self.notes_open { "" }
             else if self.edit.is_some() { "enter keep   esc never mind" }
-            else if self.open { "↑↓ move   space done   enter edit   a add   tab step   esc back" }
+            else if self.open { "↑↓ move   space done   enter edit   a add   tab steps   esc back" }
             else if w < 110 { "←→ missions   ↑↓ glories   space done   tab notes   g gimme" }
             else { "←→ missions   ↑↓ little glories   space done   enter open   tab notes   / search   f focus   g gimme" };
         cv.put(3, h - 1, &cut(keys, (w - 6) as usize), hex(0x566973), false, false);
@@ -2472,12 +2504,40 @@ mod tests {
     #[test]
     fn reopening_a_glory_keeps_steps_finished_earlier() {
         let mut app = app("demo");
-        play(&mut app, "\n↓ ");
+        play(&mut app, "\n\t↓ ");
         app.tick(1.0);
         play(&mut app, "↑ ");
         assert!(app.glories[0].steps.iter().all(|s| s.done.is_some()));
         play(&mut app, "u");
         assert_eq!(app.glories[0].steps.iter().filter(|s| s.done.is_some()).count(), 1);
+    }
+
+    #[test]
+    fn steps_stay_hidden_until_asked_for() {
+        let mut app = app("demo");
+        play(&mut app, "\n");
+        let (i, p) = (app.current().unwrap(), app.shown()[app.at]);
+        assert!(!app.glories[i].steps.is_empty() && !app.stepped(i));
+        assert!(!app.rows(p).iter().any(|r| matches!(r, Step(..))));
+        use KeyCode::{Char, Left, Right, Tab};
+        for (show, hide) in [(Tab, Tab), (Right, Left), (Char('l'), Char('h'))] {
+            app.key(show, false);
+            assert!(app.stepped(i) && app.shown()[app.at] == p);
+            play(&mut app, "↓");
+            assert!(app.cursor == Step(i, 0));
+            play(&mut app, "↑");
+            assert!(app.stepped(i));
+            play(&mut app, "↓");
+            app.key(hide, false);
+            assert!(app.cursor == Glory(i) && !app.stepped(i) && app.shown()[app.at] == p);
+        }
+        // Leaving the glory folds them again.
+        play(&mut app, "\t↑↓");
+        assert!(app.cursor == Glory(i) && !app.stepped(i));
+        // Once they're on show, the arrow goes on to the next mission.
+        app.key(Right, false);
+        app.key(Right, false);
+        assert_ne!(app.shown()[app.at], p);
     }
 
     fn outline(app: &App) -> Vec<(usize, &str)> { app.notes.iter().map(|n| (n.depth, n.text.as_str())).collect() }
@@ -2574,7 +2634,7 @@ mod tests {
         // A step added to a finished glory is something left to do.
         play(&mut app, "\n");
         app.cursor = Glory(0);
-        play(&mut app, "\tone more\nc");
+        play(&mut app, "+one more\nc");
         assert_eq!(app.deck.len(), 8);
     }
 
@@ -3082,7 +3142,7 @@ mod wrap_tests {
             order[pos + 1..].iter().any(|&j| app.glories[j].done.is_none())
         }).unwrap();
         app.glories[i].steps.push(data::Step { text: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".into(), done: None });
-        app.cursor = Glory(i);
+        (app.cursor, app.expanded) = (Glory(i), Some(i));
         let rs = face_rows(&app, app.glories[i].mission, 70, 30);
         let text: String = rs.join("\n");
         for w in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima"] {
@@ -3103,7 +3163,7 @@ mod wrap_tests {
             order[pos + 1..].iter().any(|&j| app.glories[j].done.is_none())
         }).unwrap();
         app.glories[i].steps.push(data::Step { text: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".into(), done: Some(app.now - 2.0) });
-        app.cursor = Glory(i);
+        (app.cursor, app.expanded) = (Glory(i), Some(i));
         let (f, _) = app.face(app.glories[i].mission, 70, 30, true);
         // Only the rows that carry the step's words.
         let rs = rows(&f);
@@ -3125,7 +3185,7 @@ mod wrap_tests {
             order[pos + 1..].iter().any(|&j| app.glories[j].done.is_none())
         }).unwrap();
         app.glories[i].steps.push(data::Step { text: "short".into(), done: None });
-        app.cursor = Glory(i);
+        (app.cursor, app.expanded) = (Glory(i), Some(i));
         let rs = face_rows(&app, app.glories[i].mission, 70, 30);
         let first = rs.iter().position(|r| r.contains("short")).unwrap();
         assert!(!rs[first + 1].contains("short"));
@@ -3145,7 +3205,7 @@ mod wrap_tests {
         let pos = order.iter().position(|&j| j == i).unwrap();
         let next = order[pos + 1..].iter().copied().find(|&j| app.glories[j].done.is_none()).unwrap();
         app.glories[i].steps.push(data::Step { text: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".into(), done: None });
-        app.cursor = Glory(i);
+        (app.cursor, app.expanded) = (Glory(i), Some(i));
         let rs = face_rows(&app, p, 70, 40);
         let step_last = rs.iter().rposition(|r| r.contains("lima")).unwrap();
         let next_row = rs.iter().position(|r| r.contains(app.glories[next].text.split_whitespace().next().unwrap())).unwrap();

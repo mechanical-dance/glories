@@ -45,7 +45,8 @@ Press `g` when you can't decide:
 | `space` | done |
 | `d` | declined: on an open card's glory, say you've decided not to do it; `d` again takes it back |
 | `enter` | open the card, then edit what's under the cursor |
-| `tab` | notes; on an open card, add a step |
+| `tab` | notes; on an open card, show or hide a glory's steps (`→` and `←` too), or add the first one |
+| `+` | on an open card, add a step |
 | `a` | add a glory to the open card |
 | `s` | change the open card's status |
 | `n` | on an open card: open an agent on the glory under the cursor, or on the whole mission if none is. The prompt is filled in for you to change and send |
