@@ -46,6 +46,7 @@ pub struct Px {
     pub style: u8,
 }
 
+#[derive(Clone)]
 pub struct Canvas {
     pub w: i32,
     pub h: i32,

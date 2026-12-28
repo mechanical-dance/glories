@@ -60,7 +60,11 @@ const RISE: f32 = 1.5;
 enum Target { Now(usize), About(usize), Glory(usize), Step(usize, usize), Note(usize), NewGlory(usize), NewStep(usize) }
 use Target::*;
 
-struct Edit { target: Target, text: Vec<char>, cur: usize, pick: usize, wrap: std::cell::Cell<usize> }
+struct Edit {
+    target: Target, text: Vec<char>, cur: usize, pick: usize, wrap: std::cell::Cell<usize>,
+    /// The other end of a selection while typing, from shift+arrows, a drag, or a second ctrl+a at the start.
+    anchor: Option<usize>,
+}
 
 /// One line of the notes: a note, or a point under one. A note and its points share a hue.
 #[derive(Clone)]
@@ -159,6 +163,17 @@ struct App {
     /// Every (hyper)link's address shown this frame, by id (so `rich` can tag it without a `&mut self`);
     /// cleared and refilled each `draw`.
     link_hrefs: RefCell<Vec<String>>,
+    /// The frame last drawn, kept so a click or tap can be checked against its (hyper)links.
+    frame: Option<Canvas>,
+    /// A press on the way: where it began, what it landed on, and whether it has since moved
+    /// (past that, `Up` ends a drag instead of a tap).
+    press: Option<(i32, i32, Option<(Target, bool)>, bool)>,
+    /// Whether the mouse should be captured right now: off while a jump hands the terminal to
+    /// another Zellij tab, on again once that's settled, so the other tab gets a plain mouse.
+    mouse_live: bool,
+    /// The other end of a row selection in an open mission, from a drag or shift+arrows; the
+    /// cursor is the near end. Whole rows, their text as written, never the wrapped screen lines.
+    mark: Option<Target>,
     quit: bool,
 }
 
@@ -279,7 +294,7 @@ impl App {
             now: 0.0, deck, missions: day.missions, at: 0, pos: -0.6,
             open: false, grow: 0.0, win: None, follow: None, cursor: Now(0), expanded: None, edit: None, undo: vec![], flight: None, blooms: vec![],
             said: None, offer: None, search: None, bye: None, lines: vec![], held: vec![], notes_y: 0, stale: false, blind: false, morning: false, size: (0, 0), spots: vec![],
-            link_hrefs: RefCell::new(vec![]), quit: false, pending: None,
+            link_hrefs: RefCell::new(vec![]), frame: None, press: None, mouse_live: true, mark: None, quit: false, pending: None,
         };
         app.take_notes(&day.notes);
         app.held = (0..app.missions.len()).map(|p| app.share(p).max(app.missions[p].held)).collect();
@@ -636,6 +651,33 @@ impl App {
         self.expanded = show.then_some(i);
         if !show { self.cursor = Glory(i) }
     }
+    /// What Enter does on an open mission's row under the cursor, and what tapping it again does
+    /// too: show or hide a glory's steps, add the first one if it has none yet, fold a step's
+    /// list away, or edit the tagline or about.
+    fn enter_open(&mut self) {
+        if let Some(i) = self.with_steps() { return self.fold(i, !self.stepped(i)) }
+        if let Glory(i) = self.cursor { return self.start(NewStep(i)) }
+        self.start(self.cursor)
+    }
+    /// The span of rows a drag, shift+arrows or ctrl+a have marked, as indices into `rows(p)`.
+    fn marked_range(&self, p: usize) -> Option<(usize, usize)> {
+        let mark = self.mark?;
+        let rows = self.rows(p);
+        let a = rows.iter().position(|&r| r == mark)?;
+        let b = rows.iter().position(|&r| r == self.cursor)?;
+        Some((a.min(b), a.max(b)))
+    }
+    /// Whether this row is inside the marked span, for the highlight it's drawn with.
+    fn row_marked(&self, p: usize, t: Target) -> bool {
+        let Some((a, b)) = self.marked_range(p) else { return false };
+        self.rows(p).iter().position(|&r| r == t).is_some_and(|i| (a..=b).contains(&i))
+    }
+    /// The marked rows' own text, as written (never the wrapped screen lines), one per line.
+    fn marked_text(&self, p: usize) -> Option<String> {
+        let (a, b) = self.marked_range(p)?;
+        let rows = self.rows(p);
+        Some(rows[a..=b].iter().filter_map(|&t| self.target_text(t)).collect::<Vec<_>>().join("\n"))
+    }
     /// Being on a step keeps them open; leaving the glory folds them.
     fn settle_steps(&mut self) {
         match self.cursor {
@@ -661,6 +703,7 @@ impl App {
                     let _ = self.profile.source.link(&key, *n, step.as_deref(), &name, &id, false);
                 }
                 self.pending = None;
+                self.mouse_live = true;
                 self.jumped(to);
             }
         }
@@ -752,6 +795,7 @@ impl App {
         let dir = dir.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(jump::resume(&dir, &known, &job, &history)); });
+        self.mouse_live = false;
         self.pending = Some((rx, None));
     }
     /// Start an agent on the current glory, or on the mission as a whole if none is picked, with the mission to go by.
@@ -771,6 +815,7 @@ impl App {
         let link = (key.clone(), n, step.clone(), name.clone(), id.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(jump::start(&dir, &job, &agent, &id)); });
+        self.mouse_live = false;
         self.pending = Some((rx, Some(link)));
     }
     fn say(&mut self, s: impl Into<String>) { self.said = Some((s.into(), self.now)) }
@@ -946,7 +991,8 @@ impl App {
             _ => vec![],
         };
         if let NewStep(i) = target { self.expanded = Some(i) }
-        self.edit = Some(Edit { cur: text.len(), target, text, pick: 0, wrap: Default::default() });
+        self.mark = None;
+        self.edit = Some(Edit { cur: text.len(), target, text, pick: 0, wrap: Default::default(), anchor: None });
     }
 
     /// Keep what was typed. Anything left empty stays as it was, except a tagline or about, which can be cleared.
@@ -1162,6 +1208,39 @@ impl App {
         let (from, hints) = self.suggest();
         let e = self.edit.as_mut().unwrap();
         let wrap = e.wrap.get();
+        let ctrl = m.contains(KeyModifiers::CONTROL);
+        // Shift+arrows grow a selection from wherever the cursor was instead of just moving it.
+        if hints.is_empty() && m == KeyModifiers::SHIFT && matches!(k, Left | Right | Up | Down | Home | End) {
+            e.anchor.get_or_insert(e.cur);
+            if matches!(k, Up | Down) { input::vertical(&e.text, &mut e.cur, k == Down, wrap); }
+            else { input::edit(&mut e.text, &mut e.cur, k, KeyModifiers::NONE); }
+            e.pick = 0;
+            return;
+        }
+        // Ctrl+a already goes to the start (see `input::edit`); pressed again once there, it takes everything.
+        if ctrl && k == Char('a') && e.cur == 0 && !e.text.is_empty() {
+            e.anchor = Some(e.text.len());
+            e.cur = 0;
+            return;
+        }
+        // Ctrl+c/x copy the selection, or the whole line with nothing marked; x also deletes it.
+        if ctrl && matches!(k, Char('c') | Char('x')) {
+            let marked = e.anchor.is_some();
+            let (lo, hi) = e.anchor.map_or((0, e.text.len()), |a| (a.min(e.cur), a.max(e.cur)));
+            let picked: String = e.text[lo..hi].iter().collect();
+            if k == Char('x') && marked && lo < hi { e.text.drain(lo..hi); e.cur = lo; e.anchor = None }
+            copy_to_clipboard(&picked);
+            return;
+        }
+        // Any other key drops a selection; typing or deleting takes it with it instead of one character.
+        if let Some(a) = e.anchor.take() {
+            let (lo, hi) = (a.min(e.cur), a.max(e.cur));
+            if lo < hi && matches!(k, Char(_) | Backspace | Delete) {
+                e.text.drain(lo..hi);
+                e.cur = lo;
+                if matches!(k, Backspace | Delete) { e.pick = 0; return }
+            }
+        }
         if input::edit(&mut e.text, &mut e.cur, k, m) { e.pick = 0; return }
         // At the start or end of a line, the modifier picks what the key means there; see note_key.
         let (start, end, ctrl) = (e.cur == 0, e.cur == e.text.len(), m.contains(KeyModifiers::CONTROL));
@@ -1195,7 +1274,13 @@ impl App {
 
     /// Pasted text goes into whatever is being typed, as text.
     fn paste(&mut self, s: &str) {
-        if let Some(e) = &mut self.edit { input::insert(&mut e.text, &mut e.cur, s); e.pick = 0 }
+        if let Some(e) = &mut self.edit {
+            if let Some(a) = e.anchor.take() {
+                let (lo, hi) = (a.min(e.cur), a.max(e.cur));
+                if lo < hi { e.text.drain(lo..hi); e.cur = lo; }
+            }
+            input::insert(&mut e.text, &mut e.cur, s); e.pick = 0
+        }
         else if let Some(search) = &mut self.search { search.paste(s) }
     }
 
@@ -1299,15 +1384,17 @@ impl App {
                 let rows = self.rows(p);
                 let here = rows.iter().position(|&r| r == self.cursor).unwrap_or(0);
                 match k {
-                    Down | Char('j') => self.cursor = rows[(here + 1).min(rows.len() - 1)],
-                    Up | Char('k') => self.cursor = rows[here.saturating_sub(1)],
+                    // Plain, the cursor moves and drops any row selection; with shift it grows one from where the cursor was.
+                    Down | Char('j') if m.contains(KeyModifiers::SHIFT) => { self.mark.get_or_insert(self.cursor); self.cursor = rows[(here + 1).min(rows.len() - 1)] }
+                    Up | Char('k') if m.contains(KeyModifiers::SHIFT) => { self.mark.get_or_insert(self.cursor); self.cursor = rows[here.saturating_sub(1)] }
+                    Down | Char('j') => { self.mark = None; self.cursor = rows[(here + 1).min(rows.len() - 1)] }
+                    Up | Char('k') => { self.mark = None; self.cursor = rows[here.saturating_sub(1)] }
                     Char(' ') => self.close(self.cursor),
                     Char('d') => self.decline(self.cursor),
                     Char('e') => self.start(self.cursor),
-                    // Enter shows or hides a glory's steps, adds the first one if there are none yet, or folds a step's list closed; on the tagline or about it still edits.
-                    Enter if let Some(i) = self.with_steps() => self.fold(i, !self.stepped(i)),
-                    Enter if let Glory(i) = self.cursor => self.start(NewStep(i)),
-                    Enter => self.start(self.cursor),
+                    Char('y') => if let Some(t) = self.marked_text(p).or_else(|| self.target_text(self.cursor)) { copy_to_clipboard(&t) }
+                    Enter => self.enter_open(),
+                    Char('a') if m.contains(KeyModifiers::CONTROL) => { self.mark = rows.first().copied(); self.cursor = *rows.last().unwrap() }
                     Char('a') => self.start(NewGlory(p)),
                     // With no steps to show, tab adds the first one.
                     Tab if let Some(i) = self.with_steps() => self.fold(i, !self.stepped(i)),
@@ -1321,13 +1408,18 @@ impl App {
                     }
                     Char('r') => self.pick_up(p),
                     Char('n') => self.begin(p),
-                    Char('p') => { let to = self.dir.as_ref().map_or_else(|| Err(NOWHERE.into()), |dir| jump::repo(dir, &self.missions[p].key)); self.jumped(to) }
+                    Char('p') => {
+                        self.mouse_live = false;
+                        let to = self.dir.as_ref().map_or_else(|| Err(NOWHERE.into()), |dir| jump::repo(dir, &self.missions[p].key));
+                        self.mouse_live = true;
+                        self.jumped(to)
+                    }
                     // `open` (never a shell) hands the address to macOS; a dead `#`/`@` does nothing.
                     Char('o') => if let Some(url) = self.target_text(self.cursor).and_then(|s| self.first_link(&s)) {
                         let _ = std::process::Command::new("open").arg(url).spawn();
                     }
                     Char('t') => if let Some(to) = self.target_text(self.cursor).and_then(|s| self.first_reference(&s)) { self.go(to) }
-                    Esc => { self.open = false; self.let_go(); self.pick_front() }
+                    Esc => { self.open = false; self.mark = None; self.let_go(); self.pick_front() }
                     _ => {}
                 }
             }
@@ -1448,6 +1540,82 @@ impl App {
         links::find(&c).into_iter().next().map(|f| f.url)
     }
 
+    /// The (hyper)link under this screen cell, if the last frame drawn one there - for a click or
+    /// tap that lands right on it, since mouse capture strips command/control off the click before
+    /// it reaches us, so we can no longer tell it apart from a plain one (see `mouse`).
+    fn link_at(&self, col: i32, row: i32) -> Option<String> {
+        let cv = self.frame.as_ref()?;
+        if col < 0 || row < 0 || col >= cv.w || row >= cv.h { return None }
+        let px = &cv.px[(row * cv.w + col) as usize];
+        if px.ch == '…' { return None }
+        let id = link_id(px.style);
+        if id == 0 { return None }
+        cv.hrefs.get(id as usize - 1).cloned()
+    }
+
+    /// What a click or tap at this screen cell lands on: the row nearest it (generous - the exact
+    /// column barely matters, so a finger is as good as a mouse), and whether that's its tick mark
+    /// rather than its text, from where things were last drawn (`spots`).
+    fn hit(&self, col: i32, row: i32) -> Option<(Target, bool)> {
+        let (t, x, y) = self.spots.iter().min_by_key(|&&(_, _, y)| (row - ((y - 1.0) / 2.0).round() as i32).abs()).copied()?;
+        if (row - ((y - 1.0) / 2.0).round() as i32).abs() > 2 { return None }
+        Some((t, (col - x.floor() as i32).abs() <= 1))
+    }
+
+    /// A tap or a click released without moving: a (hyper)link opens at once (`open`, never a
+    /// shell); its tick mark ticks or unticks at once; anywhere else on a row it's picked, and
+    /// picking the row already under the cursor does what Enter does there.
+    fn tap(&mut self, col: i32, row: i32) {
+        if let Some(url) = self.link_at(col, row) {
+            let _ = std::process::Command::new("open").arg(url).spawn();
+            return;
+        }
+        let Some((t, mark)) = self.hit(col, row) else { return };
+        if mark { return self.close(t) }
+        if self.open {
+            if self.cursor == t { self.enter_open() } else { self.cursor = t; self.mark = None }
+            return;
+        }
+        if let Glory(i) = t {
+            if self.picked_win() == Some(i) { self.open = true; self.home() } else { self.win = Some(i); self.follow_pick() }
+        }
+    }
+
+    /// A press, drag or release of the mouse (or, on a touch screen, a tap, swipe or held press -
+    /// the same events a touch reports). Scrolling and swiping both arrive as wheel events, and
+    /// since neither a hover nor a modifier ever reaches us, every gesture here works without one.
+    fn mouse(&mut self, ev: ratatui::crossterm::event::MouseEvent) {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind as MK};
+        if self.bye.is_some() || self.help.is_some() { return }
+        if self.offer.is_some() || self.search.is_some() || self.notes_open { return }
+        let (col, row) = (ev.column as i32, ev.row as i32);
+        match ev.kind {
+            MK::ScrollDown => self.act(KeyCode::Down, KeyModifiers::NONE),
+            MK::ScrollUp => self.act(KeyCode::Up, KeyModifiers::NONE),
+            MK::ScrollLeft => self.act(KeyCode::Left, KeyModifiers::NONE),
+            MK::ScrollRight => self.act(KeyCode::Right, KeyModifiers::NONE),
+            MK::Down(MouseButton::Left) => {
+                let hit = self.hit(col, row);
+                self.press = Some((col, row, hit, false));
+                if self.edit.is_none() { self.mark = None }
+            }
+            MK::Drag(MouseButton::Left) => {
+                let Some((sc, sr, hit0, _)) = self.press else { return };
+                if col == sc && row == sr { return }
+                self.press = Some((sc, sr, hit0, true));
+                if self.edit.is_some() || !self.open { return }
+                let (Some((t0, _)), Some((t1, _))) = (hit0, self.hit(col, row)) else { return };
+                self.mark = Some(t0);
+                self.cursor = t1;
+            }
+            MK::Up(MouseButton::Left) => {
+                let Some((_, _, _, moved)) = self.press.take() else { return };
+                if !moved { self.tap(col, row) }
+            }
+            _ => {}
+        }
+    }
+
     /// What `@mission` or `#mission`/`#glory` names, if anything still answers to it. A glory's id
     /// wins a tie with a mission key that happens to look just like it (`radio-0`): an exact glory
     /// is checked first, a mission only once no glory answers to the same text.
@@ -1527,6 +1695,10 @@ impl App {
     fn typed(&self) -> Ink {
         let e = self.edit.as_ref().unwrap();
         let mut ink = self.marked(&e.text.iter().collect::<String>(), hex(TEXT), true);
+        if let Some(a) = e.anchor {
+            let (lo, hi) = (a.min(e.cur), a.max(e.cur));
+            for c in ink.iter_mut().take(hi).skip(lo) { c.1 = hex(GOLD) }
+        }
         ink.insert(e.cur, ('▏', hex(GOLD), 0));
         ink
     }
@@ -1552,6 +1724,8 @@ impl App {
     fn face(&self, p: usize, w: i32, h: i32, big: bool) -> (Face, Marks) {
         let mission = &self.missions[p];
         let (a, text, soft, faint) = (accent(mission), hex(TEXT), hex(SOFT), hex(FAINT));
+        // A row inside a drag, shift+arrows or ctrl+a selection is tinted gold instead of its usual shade.
+        let tint = |t: Target, normal: C| if big && self.row_marked(p, t) { hex(GOLD) } else { normal };
         let (mut f, mut m) = (Face::new(w, h), Marks::default());
         let inner = (w - 6).max(8) as usize;
         let since = mission.created.as_deref().and_then(|d| {
@@ -1567,19 +1741,21 @@ impl App {
         if !big { if let Some(s) = &since { f.right(2, s, faint); } }
         f.put(3, 3, &mission.name, text, true);
         let mut y = 5;
+        if big { m.spots.push((Now(p), 3, y)) }
         // Without a tagline there's no row for it, only a hint while the cursor is there.
         if big && self.editing(Now(p)) { y = self.typed_into(&mut f, &mut m, 3, y, inner) } else if mission.now.is_empty() {
             if big && self.cursor == Now(p) { f.put(3, y, "no tagline", faint, false); y += 1 }
         } else {
-            for l in flow(&self.rich(&mission.now, if big && self.cursor == Now(p) { text } else { soft }), inner).iter().take(3) { f.ink(3, y, l, false); y += 1 }
+            for l in flow(&self.rich(&mission.now, if big && self.cursor == Now(p) { text } else { tint(Now(p), soft) }), inner).iter().take(3) { f.ink(3, y, l, false); y += 1 }
         }
         if y > 5 { y += 1 }
         if big && (h > 22 || self.cursor == About(p)) && (!mission.about.is_empty() || self.cursor == About(p)) {
+            m.spots.push((About(p), 3, y));
             if self.editing(About(p)) { y = self.typed_into(&mut f, &mut m, 3, y, inner.min(72)) } else if mission.about.is_empty() {
                 f.put(3, y, "nothing about it yet", faint, false);
                 y += 1;
             } else {
-                for l in flow(&self.rich(&mission.about, if self.cursor == About(p) { text } else { faint }), inner.min(72)) { f.ink(3, y, &l, false); y += 1 }
+                for l in flow(&self.rich(&mission.about, if self.cursor == About(p) { text } else { tint(About(p), faint) }), inner.min(72)) { f.ink(3, y, &l, false); y += 1 }
             }
             y += 1;
         }
@@ -1679,7 +1855,7 @@ impl App {
             if big && self.editing(Glory(i)) {
                 if y >= top { y = self.typed_into(&mut f, &mut m, 5, y, room) } else { y += wrapped(&self.typed(), room).len() as i32 }
             } else if big && self.unfolded(i) {
-                let lines = flow(&self.rich(&it.text, if on { text } else { soft }), room);
+                let lines = flow(&self.rich(&it.text, if on { text } else { tint(Glory(i), soft) }), room);
                 let lines: Vec<_> = if it.declined { lines.into_iter().map(|l| self.declined_ink(l)).collect() } else { lines.into_iter().map(|l| self.swept(l, it.done)).collect() };
                 for l in &lines {
                     if y >= top && y < h - 2 { f.ink(5, y, l, on); }
@@ -1687,7 +1863,7 @@ impl App {
                 }
             } else {
                 if y >= top {
-                    let ink = clip(self.rich(&it.text, if on { text } else { soft }), room);
+                    let ink = clip(self.rich(&it.text, if on { text } else { tint(Glory(i), soft) }), room);
                     let ink = if it.declined { self.declined_ink(ink) } else { self.swept(ink, it.done) };
                     f.ink(5, y, &ink, on);
                 }
@@ -1709,7 +1885,7 @@ impl App {
                         }
                         y = self.typed_into(&mut f, &mut m, 7, y, inner - 6);
                     } else {
-                        let lines = flow(&self.rich(&s.text, if on { text } else { mix(soft, faint, 0.4) }), inner - 6);
+                        let lines = flow(&self.rich(&s.text, if on { text } else { tint(Step(i, k), mix(soft, faint, 0.4)) }), inner - 6);
                         for (li, l) in lines.iter().enumerate() {
                             if y >= h - 2 { break }
                             if y >= top {
@@ -1889,6 +2065,9 @@ impl App {
                 ("c", "close the mission once all is done"), ("n", "new agent session on this glory or step, or the mission with none picked"),
                 ("r", "resume its last session, or the mission's with none picked"), ("p", "open the repo in your editor"),
                 ("o", "open its first link"), ("t", "go to what it mentions"),
+                ("tap  click", "a mark ticks it; the text picks the row, or does what enter does if it's already picked"),
+                ("shift ↑ ↓, or a drag", "mark a run of rows; ctrl+a marks them all"), ("y", "copy the marked rows, or the one under the cursor, as written"),
+                ("while typing: shift ← → ↑ ↓", "select text; ctrl+a again at the start selects it all"), ("ctrl c  ctrl x", "copy, or cut, what's selected"),
                 ("/", "search"), ("u", "undo"), ("esc", "back"),
             ])
         } else {
@@ -1896,6 +2075,7 @@ impl App {
                 ("← →", "missions"), ("↑ ↓", "little glories; the missions follow"), ("space", "done: the glory, or a mission's only glory"), ("enter", "open the mission"),
                 ("tab", "notes"), ("/", "search every mission"), ("g", "gimme something small"), ("f  1-9  0", "focus on one type, or all again"), ("z", "only awake, only napping, or everything"),
                 ("x", "not today"), ("c", "close the mission once all is done"), ("u", "undo"), ("q", "bye"),
+                ("tap  click  scroll", "a glory picks it or opens its mission; the wheel moves like the arrows"),
             ])
         }
     }
@@ -2307,7 +2487,7 @@ impl App {
             else if !hints.is_empty() { "tab complete   ↑↓ choose" }
             else if self.notes_open { "" }
             else if self.edit.is_some() { "enter keep   esc never mind" }
-            else if self.open { "↑↓ move   space done   enter edit   a add   tab steps   esc back" }
+            else if self.open { "↑↓ move   space done   enter steps/add/edit   e edit   a add   tab steps   esc back" }
             else if w < 110 { "←→ missions   ↑↓ glories   space done   tab notes   g gimme" }
             else { "←→ missions   ↑↓ little glories   space done   enter open   tab notes   / search   f focus   g gimme" };
         cv.put(3, h - 1, &cut(keys, (w - 6) as usize), hex(0x566973), false, false);
@@ -2329,8 +2509,38 @@ impl App {
         }
         self.spots = spots;
         cv.hrefs = self.link_hrefs.borrow().clone();
+        self.frame = Some(cv.clone());
         cv
     }
+}
+
+/// Puts text on the clipboard two ways, so it works the same locally and over Zellij/SSH: `pbcopy`
+/// (a failure, say on Linux, is quietly let go) and an OSC 52 sequence, which a multiplexer passes
+/// through to the terminal that's really driving the keyboard.
+fn copy_to_clipboard(s: &str) {
+    use std::io::Write;
+    if let Ok(mut child) = std::process::Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn() {
+        if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(s.as_bytes()); }
+        let _ = child.wait();
+    }
+    print!("\x1b]52;c;{}\x07", base64(s.as_bytes()));
+    let _ = std::io::stdout().flush();
+}
+
+/// A plain, standard-alphabet base64 encoder - no crate for the one short OSC 52 payload that needs it.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        let c = [ALPHA[(n >> 18) as usize & 63], ALPHA[(n >> 12) as usize & 63], ALPHA[(n >> 6) as usize & 63], ALPHA[n as usize & 63]];
+        out.push(c[0] as char);
+        out.push(c[1] as char);
+        out.push(if chunk.len() > 1 { c[2] as char } else { '=' });
+        out.push(if chunk.len() > 2 { c[3] as char } else { '=' });
+    }
+    out
 }
 
 /// `glories --shot W H FILE KEYS [PROFILE]`: play keys without a terminal and dump the cells, for checking the look.
@@ -2420,10 +2630,13 @@ fn main() -> std::io::Result<()> {
     let mut term = ratatui::init();
     // Pasted text arrives as one event, not as keys.
     let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::EnableBracketedPaste);
+    // Click, tap, drag and scroll all arrive as mouse events once this is on.
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::EnableMouseCapture);
     // A crash goes on record too, and then as usual.
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
         let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::DisableBracketedPaste);
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::DisableMouseCapture);
         trouble::note("crash", &p.to_string());
         usual(p)
     }));
@@ -2434,18 +2647,26 @@ fn main() -> std::io::Result<()> {
         app.dir = Some(dir);
     }
     let mut last = Instant::now();
+    let mut mouse_on = true;
     let result = (|| -> std::io::Result<()> {
         let mut looked = Instant::now();
         let mut stdout = std::io::stdout();
         while !app.quit {
+            // A jump hands the pane to another Zellij tab; capture stays off from just before that
+            // until it settles, so the tab that gets focus isn't fighting our escape codes.
+            if app.mouse_live != mouse_on {
+                mouse_on = app.mouse_live;
+                let _ = if mouse_on { ratatui::crossterm::execute!(stdout, ratatui::crossterm::event::EnableMouseCapture) }
+                    else { ratatui::crossterm::execute!(stdout, ratatui::crossterm::event::DisableMouseCapture) };
+            }
             let mut cv = Canvas::new(1, 1);
             let done = term.draw(|f| {
                 let a = f.area();
                 cv = app.draw(a.width as i32, a.height as i32);
                 cv.write(f.buffer_mut());
             })?;
-            // The frame is down; lay (hyper)links over it so command+click opens them (the terminal's
-            // own doing, not ours - see `emit_links`). Mouse capture stays off so it can still see the click.
+            // The frame is down; lay (hyper)links over it too, for a terminal that still lets a
+            // modified click through capture (cmd+shift+click, say) - everything else, `tap` handles.
             emit_links(&cv, done.buffer, &mut stdout)?;
             // Look for changes from elsewhere once a second. Nothing is drawn unless there are any.
             if app.profile.source.live() {
@@ -2467,9 +2688,13 @@ fn main() -> std::io::Result<()> {
             if ready {
                 match event::read()? {
                     Event::Key(k) if k.kind != KeyEventKind::Release => {
-                        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') { app.quit = true } else { app.press(k.code, k.modifiers) }
+                        // Ctrl+c quits, unless something's being typed or picked - there it copies instead.
+                        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') && app.edit.is_none() && app.search.is_none() {
+                            app.quit = true
+                        } else { app.press(k.code, k.modifiers) }
                     }
                     Event::Paste(s) => app.paste(&s),
+                    Event::Mouse(m) => app.mouse(m),
                     _ => {}
                 }
             }
@@ -2477,6 +2702,7 @@ fn main() -> std::io::Result<()> {
         Ok(())
     })();
     let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::DisableBracketedPaste);
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -2502,7 +2728,7 @@ mod tests {
         play(&mut app, "\n");
         assert_eq!(app.missions[0].now, "");
         // Its row is gone from the mission, too; the first glory moves up.
-        let top = |app: &App, big| app.face(0, 80, 40, big).1.spots.iter().map(|s| s.2).min().unwrap();
+        let top = |app: &App, big| app.face(0, 80, 40, big).1.spots.iter().filter(|s| matches!(s.0, Glory(_))).map(|s| s.2).min().unwrap();
         app.cursor = NewGlory(0);
         let cleared = (top(&app, true), top(&app, false));
         app.missions[0].now = "words".into();
@@ -2717,6 +2943,97 @@ mod tests {
         app.cursor = Glory(i);
         play(&mut app, "e now\n");
         assert!(app.glories[i].text.ends_with("now"));
+    }
+
+    #[test]
+    fn tap_on_a_glorys_mark_ticks_it_without_moving_the_cursor() {
+        let mut app = app("demo");
+        play(&mut app, "\n");
+        let i = app.current().unwrap();
+        app.draw(80, 40);
+        let &(_, x, y) = app.spots.iter().find(|s| s.0 == Glory(i)).unwrap();
+        assert!(app.glories[i].done.is_none());
+        app.tap(x.floor() as i32, ((y - 1.0) / 2.0).round() as i32);
+        assert!(app.glories[i].done.is_some());
+    }
+
+    #[test]
+    fn tap_on_the_picked_glorys_text_does_what_enter_does() {
+        let mut app = app("demo");
+        play(&mut app, "\n");
+        let i = app.current().unwrap();
+        assert!(!app.glories[i].steps.is_empty() && !app.stepped(i));
+        app.draw(80, 40);
+        let &(_, x, y) = app.spots.iter().find(|s| s.0 == Glory(i)).unwrap();
+        // A few cells to the right of the mark, still on the same row, lands on the text instead.
+        app.tap(x.floor() as i32 + 6, ((y - 1.0) / 2.0).round() as i32);
+        assert!(app.stepped(i));
+    }
+
+    #[test]
+    fn shift_down_marks_rows_for_y_to_copy_as_written() {
+        let mut app = app("demo");
+        play(&mut app, "\n");
+        let p = app.shown()[app.at];
+        app.cursor = Now(p);
+        app.press(KeyCode::Down, KeyModifiers::SHIFT);
+        assert!(app.mark == Some(Now(p)) && app.cursor == About(p));
+        assert_eq!(app.marked_text(p), Some(format!("{}\n{}", app.missions[p].now, app.missions[p].about)));
+        // A plain arrow afterwards drops the mark instead of extending it.
+        app.press(KeyCode::Down, KeyModifiers::NONE);
+        assert!(app.mark.is_none());
+    }
+
+    #[test]
+    fn ctrl_a_marks_every_row_in_the_mission() {
+        let mut app = app("demo");
+        play(&mut app, "\n");
+        let p = app.shown()[app.at];
+        let rows = app.rows(p);
+        app.press(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!(app.marked_range(p), Some((0, rows.len() - 1)));
+        // Esc lets go of it along with the mission.
+        app.key(KeyCode::Esc, false);
+        assert!(app.mark.is_none());
+    }
+
+    #[test]
+    fn ctrl_a_twice_selects_all_the_typed_text_and_a_key_replaces_it() {
+        let mut app = app("demo");
+        let p = app.shown()[app.at];
+        app.start(Now(p));
+        app.press(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        play(&mut app, "hello");
+        app.press(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!(app.edit.as_ref().unwrap().cur, 0);
+        app.press(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!(app.edit.as_ref().unwrap().anchor, Some(5));
+        app.press(KeyCode::Char('x'), KeyModifiers::NONE);
+        assert_eq!(app.edit.as_ref().unwrap().text.iter().collect::<String>(), "x");
+        assert!(app.edit.as_ref().unwrap().anchor.is_none());
+    }
+
+    #[test]
+    fn shift_left_selects_text_for_backspace_to_take_all_at_once() {
+        let mut app = app("demo");
+        let p = app.shown()[app.at];
+        app.start(Now(p));
+        app.press(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        play(&mut app, "hello");
+        app.press(KeyCode::Left, KeyModifiers::SHIFT);
+        app.press(KeyCode::Left, KeyModifiers::SHIFT);
+        assert_eq!(app.edit.as_ref().unwrap().anchor, Some(5));
+        app.press(KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(app.edit.as_ref().unwrap().text.iter().collect::<String>(), "hel");
+    }
+
+    #[test]
+    fn base64_matches_known_vectors() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
     }
 
     fn outline(app: &App) -> Vec<(usize, &str)> { app.notes.iter().map(|n| (n.depth, n.text.as_str())).collect() }

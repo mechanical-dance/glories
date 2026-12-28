@@ -26,7 +26,7 @@ It needs macOS, a recent Rust and a terminal with true color. The small eye that
 - **Cards** are missions, the most active first. The line along the top of a card fills in as you finish things. Adding work never shortens it.
 - **Little glories** are things that take 15 minutes or less, or that an agent could do for you. Awake and napping missions take turns here.
 - **Notes** are for everything else. `@` mentions a mission or a person, `#` a glory or a mission.
-- **Links** work wherever you write: `https://…`, or `[a name](https://…)`. Command+click opens one, or `o` on an open card. `t` goes to the `@mission` or `#glory`/`#mission` a line mentions, and an open glory says where else it's mentioned.
+- **Links** work wherever you write: `https://…`, or `[a name](https://…)`. A plain click or tap opens one - the mouse is captured for selecting and scrolling, so your terminal can no longer tell a command+click from a plain one and glories opens it instead; `o` does the same on an open card. `t` goes to the `@mission` or `#glory`/`#mission` a line mentions, and an open glory says where else it's mentioned.
 - **Exaltations** are what you finished today. The day rolls over at 4:30 in the morning, unless the profile's `settings` file says `day starts: H:MM` (24-hour clock).
 - **The week** shows your calendar and a few ideas.
 
@@ -54,6 +54,11 @@ Press `g` when you can't decide:
 | `r` / `p` | pick up the glory's last agent session (or the mission's, if none is picked), or open the repo, in a new tab |
 | `o` | on an open card: open the first link under the cursor |
 | `t` | on an open card: go to the first `@mission` or `#glory`/`#mission` under the cursor |
+| tap / click | a mark ticks it; the text picks the row, or does what `enter` does if it's already picked; a card's glory picks it or opens the card. The mouse works like a touch screen, scroll and drag included |
+| shift `↑`/`↓`, or a drag | on an open card, mark a run of rows; `ctrl+a` marks them all |
+| `y` | on an open card: copy the marked rows, or the one under the cursor, as written |
+| shift `←`/`→`/`↑`/`↓` | while typing, select text; a second `ctrl+a` at the start selects it all |
+| `ctrl+c` / `ctrl+x` | while typing, copy or cut what's selected (or the whole line, with nothing marked) |
 | `/` | search every card, glory and step |
 | `g` | gimme something small |
 | `f`, `1` to `9`, `0` | focus on one type of mission, or all again |
