@@ -431,6 +431,14 @@ impl App {
         for t in self.missions.iter().flat_map(|p| &p.types) { if !out.contains(t) && live(t) { out.push(t.clone()) } }
         out
     }
+    /// The one type behind today's exaltations, when there are several and they all share one.
+    fn greeting_type(&self) -> Option<String> {
+        let done: Vec<&data::Glory> = self.glories.iter().filter(|g| g.done.is_some_and(|d| self.today(d))).collect();
+        if done.len() < 2 { return None }
+        let mut all: Vec<String> = vec![];
+        for g in &done { for t in &self.missions[g.mission].types { if !all.contains(t) { all.push(t.clone()) } } }
+        all.into_iter().find(|t| done.iter().all(|g| self.missions[g.mission].types.contains(t)))
+    }
     /// Everything, only what's awake, only what's napping. The picked type stays if there's any of it.
     fn turn_over(&mut self) {
         self.chose = self.now;
@@ -1494,6 +1502,7 @@ impl App {
         } else { mission.moved.clone() };
         f.put(3, 1, &cut(&mission.types.join(" · "), inner.saturating_sub(moved.width() + 2)), a, false);
         f.right(1, &moved, faint);
+        if !big { if let Some(s) = &since { f.right(2, s, faint); } }
         f.put(3, 3, &mission.name, text, true);
         let mut y = 5;
         // Without a tagline there's no row for it, only a hint while the cursor is there.
@@ -1822,10 +1831,13 @@ impl App {
             (n, true) => format!("{} {are} napping. No rush.", count(n)),
         };
         line[..1].make_ascii_uppercase();
-        if let Some(t) = &self.only {
-            let mut day = format!("{t} day. {line}");
-            day[..1].make_ascii_uppercase();
-            line = day;
+        // The "music day" greeting only makes sense with no focus chosen.
+        if self.only.is_none() {
+            if let Some(t) = self.greeting_type() {
+                let mut day = format!("{t} day. {line}");
+                day[..1].make_ascii_uppercase();
+                line = day;
+            }
         }
         cv.put(3, 2, &line, soft, false, false);
         let right = |cv: &mut Canvas, y: i32, s: &str, c: C, bold: bool| cv.put(w - 3 - s.width() as i32, y, s, c, bold, false);
@@ -3210,5 +3222,42 @@ mod wrap_tests {
         let step_last = rs.iter().rposition(|r| r.contains("lima")).unwrap();
         let next_row = rs.iter().position(|r| r.contains(app.glories[next].text.split_whitespace().next().unwrap())).unwrap();
         assert!(next_row > step_last, "step ends at {step_last}, next at {next_row}");
+    }
+
+    #[test]
+    fn a_closed_card_shows_the_created_date_under_the_moved_date() {
+        let mut app = app("demo");
+        app.missions[0].created = Some("2026-01-15".into());
+        let rs = rows(&app.face(0, 60, 12, false).0);
+        let moved = rs.iter().position(|r| r.contains(app.missions[0].moved.as_str())).unwrap();
+        let since = rs.iter().position(|r| r.contains("since 15 Jan")).unwrap();
+        assert!(since > moved, "{rs:?}");
+    }
+
+    #[test]
+    fn the_greeting_only_appears_with_no_focus_and_one_type_today() {
+        let mut app = app("demo");
+        let p = 0;
+        let ids: Vec<usize> = app.glories.iter().enumerate().filter(|(_, g)| g.mission == p && g.done.is_none()).map(|(i, _)| i).collect();
+        assert!(ids.len() >= 2);
+        for &i in &ids[..2] { app.glories[i].done = Some(0.0); }
+        app.now = 0.0;
+        let line = |app: &mut App| { let cv = app.draw(140, 42); (0..8 * cv.w).map(|i| cv.px[i as usize].ch).collect::<String>() };
+        assert!(line(&mut app).contains("day."), "{:?}", line(&mut app));
+        let t = app.missions[p].types[0].clone(); let tc = format!("{}{}", t[..1].to_uppercase(), &t[1..]);
+        assert!(line(&mut app).contains(&format!("{} day.", tc)), "{:?}", line(&mut app));
+        // With a focus chosen, no greeting.
+        app.only = Some(t.clone());
+        assert!(!line(&mut app).contains("day."));
+        // With glories of two types done today, no greeting either.
+        app.only = None;
+        app.glories[ids[0]].mission = 1;
+        if app.missions[1].types.iter().all(|t| !app.missions[p].types.contains(t)) {
+            assert!(app.greeting_type().is_none());
+        } else {
+            app.glories[ids[0]].mission = 1;
+            app.missions[1].types = vec!["zzz".into()];
+            assert!(app.greeting_type().is_none());
+        }
     }
 }
