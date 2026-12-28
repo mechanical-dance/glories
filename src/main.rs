@@ -1467,7 +1467,7 @@ impl App {
     fn typed_into(&self, f: &mut Face, m: &mut Marks, x: i32, y: i32, w: usize) -> i32 {
         let mut y = y;
         if let Some(e) = &self.edit { e.wrap.set(w) }
-        for l in chunks(&self.typed(), w) {
+        for l in wrapped(&self.typed(), w) {
             if let Some(at) = l.iter().position(|c| c.0 == '▏') {
                 m.caret = Some((x + l[..at].iter().map(|c| wide(c.0)).sum::<i32>(), y));
             }
@@ -1524,11 +1524,11 @@ impl App {
             let words: usize = it.detail.iter().map(|d| flow(&self.rich(d, faint), inner.saturating_sub(4).clamp(10, 72)).len()).sum();
             let shown = if self.stepped(i) { &it.steps[..] } else { &[] };
             let steps: usize = shown.iter().enumerate().map(|(k, s)| if self.editing(Step(i, k)) {
-                chunks(&self.typed(), inner - 6).len()
+                wrapped(&self.typed(), inner - 6).len()
             } else {
                 flow(&self.rich(&s.text, faint), inner - 6).len()
             }).sum();
-            let new_step = if self.editing(NewStep(i)) { chunks(&self.typed(), inner - 6).len() } else { 0 };
+            let new_step = if self.editing(NewStep(i)) { wrapped(&self.typed(), inner - 6).len() } else { 0 };
             let said = !self.mentioned(&self.id(i), i).is_empty() as usize;
             1 + (words + steps + new_step + said) as i32
         } else { 1 };
@@ -1666,7 +1666,7 @@ impl App {
             let hue = note_hue(line.hue);
             let typing = self.editing(Note(n));
             if typing { if let Some(e) = &self.edit { e.wrap.set(room) } }
-            let lines = if typing { chunks(&self.typed(), room) } else {
+            let lines = if typing { wrapped(&self.typed(), room) } else {
                 flow(&self.rich(&line.text, if line.depth == 0 { soft } else { mix(soft, faint, 0.3) }), room)
             };
             for (k, l) in lines.into_iter().enumerate() {
@@ -3131,6 +3131,83 @@ mod wrap_tests {
     }
 
     fn face_rows(app: &App, p: usize, w: i32, h: i32) -> Vec<String> { rows(&app.face(p, w, h, true).0) }
+
+    /// Every word that made it onto the rows, caret stripped, so a torn word shows up as a run that
+    /// isn't in the original text.
+    fn visible_words(rs: &[String]) -> std::collections::HashSet<String> {
+        rs.iter().flat_map(|r| r.replace('▏', " ").split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect()
+    }
+
+    #[test]
+    fn typing_never_splits_a_word_in_a_mission_glory_or_step() {
+        let mut app = app("demo");
+        let phrase = "alpha bravo charlielong delta echofoxtrot golf hotelindia";
+        let words: Vec<&str> = phrase.split_whitespace().collect();
+        let glory = app.glories.iter().position(|g| !g.steps.is_empty()).unwrap();
+        for w in [12usize, 14, 20, 30] {
+            for target in [Now(0), Glory(glory), Step(glory, 0)] {
+                app.start(target);
+                let e = app.edit.as_mut().unwrap();
+                e.text = phrase.chars().collect();
+                e.cur = e.text.len();
+                let mut f = Face::new(60, 20);
+                let mut m = Marks::default();
+                app.typed_into(&mut f, &mut m, 3, 1, w);
+                let rs = rows(&f);
+                let seen = visible_words(&rs);
+                for &word in &words {
+                    assert!(seen.contains(word), "width {w}: {word} split across rows\n{rs:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typing_a_note_never_splits_a_word_either() {
+        let mut app = app("demo");
+        let phrase = "alpha bravo charlielong delta echofoxtrot golf hotelindia";
+        let words: Vec<&str> = phrase.split_whitespace().collect();
+        app.start(Note(0));
+        let e = app.edit.as_mut().unwrap();
+        e.text = phrase.chars().collect();
+        e.cur = e.text.len();
+        for w in [20, 28, 40] {
+            let (f, _) = app.notes_face(w, 20);
+            let rs = rows(&f);
+            let seen = visible_words(&rs);
+            for &word in &words {
+                assert!(seen.contains(word), "note at width {w}: {word} split across rows\n{rs:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_at_rest_still_never_splits_a_word() {
+        let mut app = app("demo");
+        let phrase = "alpha bravo charlielong delta echofoxtrot golf hotelindia";
+        app.missions[0].now = phrase.into();
+        let rs = face_rows(&app, 0, 46, 20);
+        let seen = visible_words(&rs);
+        for word in phrase.split_whitespace() {
+            assert!(seen.contains(word), "{word} split across rows at rest\n{rs:?}");
+        }
+    }
+
+    #[test]
+    fn up_and_down_keep_the_cursor_right_on_word_wrapped_lines() {
+        let mut app = app("demo");
+        app.start(Now(0));
+        let e = app.edit.as_mut().unwrap();
+        e.text = "radio reverb tape".chars().collect();
+        e.cur = e.text.len();
+        e.wrap.set(8);
+        // At width 8 the rows are "radio ", "reverb " and "tape": column 4 (after the cursor at the
+        // end of "tape") going up should land on column 4 of "reverb", then of "radio".
+        assert!(input::vertical(&e.text.clone(), &mut e.cur, false, 8));
+        assert_eq!(e.cur, 10, "column 4 of the row that holds reverb");
+        assert!(input::vertical(&e.text.clone(), &mut e.cur, false, 8));
+        assert_eq!(e.cur, 4, "column 4 of the row that holds radio");
+    }
 
     #[test]
     fn a_long_step_shows_all_its_words_over_several_rows() {
