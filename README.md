@@ -44,7 +44,8 @@ Press `g` when you can't decide:
 | `↑` `↓` | pick a little glory; the deck follows |
 | `space` | done |
 | `d` | declined: on an open card's glory, say you've decided not to do it; `d` again takes it back |
-| `enter` | open the card, then edit what's under the cursor |
+| `enter` | open the card; on an open card, a glory: show or hide its steps, or add the first one; a step: fold the steps away; the tagline or `## What`: edit |
+| `e` | on an open card: edit whatever is under the cursor |
 | `tab` | notes; on an open card, show or hide a glory's steps (`→` and `←` too), or add the first one |
 | `+` | on an open card, add a step |
 | `a` | add a glory to the open card |

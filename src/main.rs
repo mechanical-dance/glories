@@ -1303,7 +1303,11 @@ impl App {
                     Up | Char('k') => self.cursor = rows[here.saturating_sub(1)],
                     Char(' ') => self.close(self.cursor),
                     Char('d') => self.decline(self.cursor),
-                    Enter | Char('e') => self.start(self.cursor),
+                    Char('e') => self.start(self.cursor),
+                    // Enter shows or hides a glory's steps, adds the first one if there are none yet, or folds a step's list closed; on the tagline or about it still edits.
+                    Enter if let Some(i) = self.with_steps() => self.fold(i, !self.stepped(i)),
+                    Enter if let Glory(i) = self.cursor => self.start(NewStep(i)),
+                    Enter => self.start(self.cursor),
                     Char('a') => self.start(NewGlory(p)),
                     // With no steps to show, tab adds the first one.
                     Tab if let Some(i) = self.with_steps() => self.fold(i, !self.stepped(i)),
@@ -1878,7 +1882,8 @@ impl App {
             ("Gimme: a short putt, 15 minutes or less", vec![("← →", "other small things"), ("space", "done"), ("esc", "not now")])
         } else if self.open {
             ("This mission", vec![
-                ("↑ ↓", "move"), ("← →", "other missions"), ("space", "done, along with its steps"), ("enter", "edit in place"),
+                ("↑ ↓", "move"), ("← →", "other missions"), ("space", "done, along with its steps"),
+                ("enter", "a glory: show/hide its steps, or add the first one; a step: fold them away; the tagline or about: edit"), ("e", "edit anything"),
                 ("a", "add a glory; 15m or 2h sets its size"), ("tab  →", "show or hide steps"), ("+", "add a step"), ("s", "status"),
                 ("d", "declined: you've decided not to do it; d again takes it back"),
                 ("c", "close the mission once all is done"), ("n", "new agent session on this glory or step, or the mission with none picked"),
@@ -2623,7 +2628,7 @@ mod tests {
     #[test]
     fn missions_are_edited_in_place() {
         let mut app = app("demo");
-        play(&mut app, "\n\n now\n");
+        play(&mut app, "\ne now\n");
         assert_eq!(app.glories[0].text, "Run the pedalboard test now");
         play(&mut app, "a");
         play(&mut app, "buy a hub 10m\n");
@@ -2671,6 +2676,47 @@ mod tests {
         app.key(Right, false);
         app.key(Right, false);
         assert_ne!(app.shown()[app.at], p);
+    }
+
+    #[test]
+    fn enter_shows_steps_adds_one_and_still_edits_tagline() {
+        let mut app = app("demo");
+        play(&mut app, "\n");
+        let (i, p) = (app.current().unwrap(), app.shown()[app.at]);
+        assert!(!app.glories[i].steps.is_empty() && !app.stepped(i));
+        // A glory with steps: enter shows them, enter again folds them away.
+        play(&mut app, "\n");
+        assert!(app.stepped(i));
+        play(&mut app, "\n");
+        assert!(!app.stepped(i));
+        // A glory without steps: enter adds the first one, same as tab.
+        play(&mut app, "a");
+        play(&mut app, "buy a hub\n");
+        let bare = app.glories.len() - 1;
+        app.cursor = Glory(bare);
+        assert!(app.glories[bare].steps.is_empty());
+        play(&mut app, "\n");
+        play(&mut app, "find one\n");
+        assert_eq!(app.glories[bare].steps.len(), 1);
+        // On a step, enter folds the list closed instead of editing.
+        assert!(app.cursor == Step(bare, 0));
+        play(&mut app, "\n");
+        assert!(!app.stepped(bare) && app.cursor == Glory(bare));
+        // The tagline and about still open for editing.
+        app.cursor = Now(p);
+        play(&mut app, "\n");
+        app.press(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        play(&mut app, "so\n");
+        assert_eq!(app.missions[p].now, "so");
+        app.cursor = About(p);
+        play(&mut app, "\n");
+        app.press(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        play(&mut app, "because\n");
+        assert_eq!(app.missions[p].about, "because");
+        // `e` edits whatever is under the cursor, steps or no steps.
+        app.cursor = Glory(i);
+        play(&mut app, "e now\n");
+        assert!(app.glories[i].text.ends_with("now"));
     }
 
     fn outline(app: &App) -> Vec<(usize, &str)> { app.notes.iter().map(|n| (n.depth, n.text.as_str())).collect() }
