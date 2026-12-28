@@ -1595,8 +1595,11 @@ impl App {
     /// column barely matters, so a finger is as good as a mouse), and whether that's its tick mark
     /// rather than its text, from where things were last drawn (`spots`).
     fn hit(&self, col: i32, row: i32) -> Option<(Target, bool)> {
-        let (t, x, y) = self.spots.iter().min_by_key(|&&(_, _, y)| (row - ((y - 1.0) / 2.0).round() as i32).abs()).copied()?;
-        if (row - ((y - 1.0) / 2.0).round() as i32).abs() > 2 { return None }
+        // The column first, or a row in the list beside an open mission answers for the one clicked.
+        let edge = self.spots.iter().map(|s| s.1).filter(|&x| x.floor() as i32 <= col + 1).fold(None, |a: Option<f32>, x| Some(a.map_or(x, |a| a.max(x))))?;
+        let far = |y: f32| (row - ((y - 1.0) / 2.0).round() as i32).abs();
+        let (t, x, y) = self.spots.iter().filter(|s| s.1 <= edge && edge - s.1 < 8.0).min_by_key(|s| far(s.2)).copied()?;
+        if far(y) > 2 { return None }
         Some((t, (col - x.floor() as i32).abs() <= 1))
     }
 
@@ -1899,7 +1902,7 @@ impl App {
         if !big { if let Some(s) = &since { f.right(2, s, faint); } }
         f.put(3, 3, &mission.name, text, true);
         let mut y = 5;
-        if big { m.spots.push((Now(p), 3, y)) }
+        if big && (!mission.now.is_empty() || self.cursor == Now(p) || self.editing(Now(p))) { m.spots.push((Now(p), 3, y)) }
         // Without a tagline there's no row for it, only a hint while the cursor is there.
         if big && self.editing(Now(p)) { y = self.typed_into(&mut f, &mut m, 3, y, inner) } else if mission.now.is_empty() {
             if big && self.cursor == Now(p) { f.put(3, y, "no tagline", faint, false); y += 1 }
@@ -4023,6 +4026,25 @@ mod wrap_tests {
     /// isn't in the original text.
     fn visible_words(rs: &[String]) -> std::collections::HashSet<String> {
         rs.iter().flat_map(|r| r.replace('▏', " ").split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect()
+    }
+
+    #[test]
+    fn a_tagline_that_isnt_drawn_cannot_be_clicked() {
+        let mut a = app("demo");
+        a.press(KeyCode::Enter, KeyModifiers::NONE);
+        for p in &mut a.missions { p.now.clear() }
+        for _ in 0..80 { a.tick(0.05) }
+        a.draw(130, 36);
+        assert!(!a.spots.iter().any(|s| matches!(s.0, Now(_))));
+    }
+
+    #[test]
+    fn a_click_stays_in_its_own_column() {
+        let mut app = app("demo");
+        app.spots = vec![(Note(0), 90.5, 21.0), (Glory(0), 6.5, 21.0), (Step(0, 0), 8.5, 23.0)];
+        assert!(app.hit(12, 10).unwrap().0 == Glory(0));
+        assert!(app.hit(12, 11).unwrap().0 == Step(0, 0));
+        assert!(app.hit(95, 11).unwrap().0 == Note(0));
     }
 
     #[test]
