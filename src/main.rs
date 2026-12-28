@@ -3025,7 +3025,7 @@ mod tests {
         assert_eq!(y, 3);
         assert!(row(&cv, "✦ 3 today:").is_some());
         // A long note does not push the line away.
-        a.notes.push(Line { text: "a very long note that wraps over several lines and keeps going and going and going".into(), depth: 0, hue: 1 });
+        a.notes.push(Line { text: "a very long note that wraps over several lines and keeps going and going and going".into(), depth: 0, hue: 1, done: false });
         let cv = a.draw(140, 40);
         assert!(row(&cv, "today:").is_some());
         // Small and narrow windows still show it.
