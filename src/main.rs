@@ -160,6 +160,8 @@ struct App {
     blooms: Vec<Bloom>,
     said: Option<(String, f32)>,
     offer: Option<Offer>,
+    /// Gimmes passed over, the latest last, so they aren't offered first again.
+    passed: Vec<String>,
     search: Option<search::Search>,
     bye: Option<(usize, f32)>,
     /// Each mission's top line as shown: how far it's lit, and how much of it is in glory colours.
@@ -338,7 +340,7 @@ impl App {
             notes_open: false, sheet: 0.0, only: None, side: None, chose: -9.0, row: 0.0, kept: None, guest: None, finished, help: None, hi: true,
             now: 0.0, deck, missions: day.missions, at: 0, pos: -0.6,
             open: false, grow: 0.0, win: None, follow: None, cursor: Now(0), expanded: None, edit: None, undo: vec![], flight: None, blooms: vec![],
-            said: None, offer: None, search: None, bye: None, lines: vec![], held: vec![], notes_y: 0, stale: false, blind: false, morning: false, size: (0, 0), spots: vec![],
+            said: None, offer: None, passed: vec![], search: None, bye: None, lines: vec![], held: vec![], notes_y: 0, stale: false, blind: false, morning: false, size: (0, 0), spots: vec![],
             link_hrefs: RefCell::new(vec![]), frame: None, press: None, swipe: None, thrown_from: (0.0, 0.0), spring: None, cards: vec![], mouse_live: true, mark: None, menu: None, quit: false, pending: None,
         };
         app.take_notes(&day.notes);
@@ -1025,10 +1027,18 @@ impl App {
 
     /// The next small thing after `from`, or the one before it, going round at the ends.
     fn next_offer(&self, from: Option<usize>, back: bool) -> Option<usize> {
-        let small: Vec<usize> = self.small().into_iter().filter(|&i| self.glories[i].yours && self.glories[i].done.is_none() && (1..=QUICK).contains(&self.glories[i].mins)).collect();
+        let mut small: Vec<usize> = self.small().into_iter().filter(|&i| self.glories[i].yours && self.glories[i].done.is_none() && (1..=QUICK).contains(&self.glories[i].mins)).collect();
+        // What's been passed over goes to the back, the latest last.
+        small.sort_by_key(|&i| self.passed.iter().position(|id| *id == self.id(i)).map_or(0, |at| at + 1));
         let n = small.len();
         let Some(here) = small.iter().position(|&i| Some(i) == from) else { return small.first().copied() };
         if n < 2 { None } else { Some(small[(here + if back { n - 1 } else { 1 }) % n]) }
+    }
+
+    fn pass(&mut self, i: usize) {
+        let id = self.id(i);
+        self.passed.retain(|p| *p != id);
+        self.passed.push(id);
     }
 
     fn leave(&mut self) {
@@ -1380,10 +1390,12 @@ impl App {
         if let Some(o) = &self.offer {
             let glory = o.glory;
             match k {
-                Char('q') | Esc => self.offer = None,
-                Char(' ') | Enter => { self.offer = None; self.close(Glory(glory)); self.pick_front() }
+                Char('q') | Esc => { self.offer = None; self.pass(glory) }
+                Char(' ') => { self.offer = None; self.close(Glory(glory)); self.pick_front() }
+                Enter => { self.offer = None; self.go(Glory(glory)) }
                 Right | Left | Char('g' | 'l' | 'h') => {
                     let back = matches!(k, Left | Char('h'));
+                    if !back { self.pass(glory) }
                     if let Some(next) = self.next_offer(Some(glory), back) {
                         self.offer = Some(Offer { first: false, glory: next, at: self.now, leaving: Some((glory, self.now)), back });
                     }
@@ -1811,7 +1823,12 @@ impl App {
             _ => None,
         };
         if let Some((dx, dy)) = way { return self.swiped(col, row, dx, dy) }
-        if self.offer.is_some() { return }
+        // A gimme takes one click or tap: on its card, to open the mission it's on.
+        if self.offer.is_some() {
+            let on = self.cards.last().is_some_and(|c| (c.1..c.1 + c.3).contains(&col) && (c.2..c.2 + c.4).contains(&row));
+            if on && matches!(ev.kind, MK::Down(MouseButton::Left)) { self.act(KeyCode::Enter, KeyModifiers::NONE) }
+            return;
+        }
         match ev.kind {
             // A right click opens the menu for whatever's under it at once; held still instead of
             // clicked, the same menu opens from `tick` once a touch (which has neither a right
@@ -2408,7 +2425,7 @@ impl App {
         } else if self.search.is_some() {
             ("Search", vec![("a-z", "words, or parts of them, in any order"), ("↑ ↓", "choose"), ("enter", "go there"), ("alt ← →  alt ⌫", "word by word; alt ⌫ deletes a word"), ("esc", "never mind")])
         } else if self.offer.is_some() {
-            ("Gimme: a short putt, 15 minutes or less", vec![("← →", "other small things"), ("space", "done"), ("esc", "not now"), ("swipe", "sideways others, up done, down not now")])
+            ("Gimme: a short putt, 15 minutes or less", vec![("← →", "other small things"), ("space", "done"), ("enter", "open its mission; a tap too"), ("esc", "not now"), ("swipe", "sideways others, up done, down not now")])
         } else if self.open {
             ("This mission", vec![
                 ("↑ ↓", "move"), ("← →", "other missions"), ("space", "done, along with its steps"),
@@ -2754,6 +2771,8 @@ impl App {
             cv.card(&f, pose, hex(GOLD), night, 0.0, w);
         }
 
+        // Where a click or tap on a gimme opens it.
+        let mut gimme_at = None;
         // "Give me something": one small mission, everything else steps back.
         if let Some(o) = &self.offer {
             let t = ease((self.now - o.at) / 0.6);
@@ -2790,10 +2809,11 @@ impl App {
                 f.put(3, 1, &p.name, accent(p), false);
                 f.right(1, &length(it.mins), faint);
                 for (n, l) in flow(&self.rich(&it.text, text), ow.max(12) as usize - 6).iter().take(4).enumerate() { f.ink(3, 4 + n as i32, l, true) }
-                f.put(3, oh - 2, "space done   ←→ others   esc not now", faint, false);
+                f.put(3, oh - 2, "space done  ↵ open  ←→ others  esc close", faint, false);
                 (f, accent(p))
             };
             let (f, a) = small(o.glory);
+            gimme_at = Some((0, (mx - ow as f32 / 2.0).round() as i32, (my - oh as f32 / 2.0).round() as i32, ow, oh));
             let rest = 1.0 - t;
             // Going back, the earlier mission flies in again from where it was thrown.
             if let (true, Some((i, _))) = (o.back, o.leaving) {
@@ -2816,6 +2836,7 @@ impl App {
             }
             spots.push((Glory(o.glory), mx, my * 2.0));
         }
+        self.cards.extend(gimme_at);
 
         self.draw_search(&mut cv, night);
 
@@ -3921,8 +3942,44 @@ mod tests {
         assert_eq!(app.picked_win(), app.open_wins().last().copied());
         play(&mut app, "↓");
         assert_eq!(app.picked_win(), first);
-        play(&mut app, "glh");
-        assert_eq!(app.offer.as_ref().map(|o| o.glory), app.next_offer(None, false));
+        play(&mut app, "g");
+        let offered = app.offer.as_ref().unwrap().glory;
+        play(&mut app, "lh");
+        assert_eq!(app.offer.as_ref().unwrap().glory, offered);
+    }
+
+    #[test]
+    fn a_gimme_passed_over_is_not_offered_first_again() {
+        let mut app = app("demo");
+        let first = app.next_offer(None, false).unwrap();
+        app.press(KeyCode::Char('g'), KeyModifiers::NONE);
+        app.press(KeyCode::Right, KeyModifiers::NONE);
+        let second = app.offer.as_ref().unwrap().glory;
+        assert_ne!(second, first);
+        app.press(KeyCode::Esc, KeyModifiers::NONE);
+        app.press(KeyCode::Char('g'), KeyModifiers::NONE);
+        let third = app.offer.as_ref().map(|o| o.glory).unwrap();
+        assert!(third != first && third != second);
+    }
+
+    #[test]
+    fn enter_or_a_tap_opens_the_gimmes_mission() {
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind as MK};
+        for tap in [false, true] {
+            let mut app = app("demo");
+            for _ in 0..200 { app.tick(0.05) }
+            app.press(KeyCode::Char('g'), KeyModifiers::NONE);
+            let i = app.offer.as_ref().unwrap().glory;
+            app.draw(120, 40);
+            if tap {
+                let c = *app.cards.last().unwrap();
+                app.mouse(MouseEvent { kind: MK::Down(MouseButton::Left), column: (c.1 + c.3 / 2) as u16, row: (c.2 + c.4 / 2) as u16, modifiers: KeyModifiers::NONE });
+            } else {
+                app.press(KeyCode::Enter, KeyModifiers::NONE);
+            }
+            assert!(app.offer.is_none() && app.open && app.cursor == Glory(i));
+            assert!(app.glories[i].done.is_none(), "opening doesn't finish it");
+        }
     }
 
     #[test]

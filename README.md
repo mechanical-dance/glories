@@ -62,7 +62,7 @@ Press `g` when you can't decide:
 | shift `←`/`→`/`↑`/`↓` | while typing, select text; a second `ctrl+a` at the start selects it all |
 | `ctrl+c` / `ctrl+x` | while typing, copy or cut what's selected (or the whole line, with nothing marked) |
 | `/` | search every card, glory and step |
-| `g` | gimme something small |
+| `g` | gimme something small; `enter` or a tap on it opens its mission, and ones you pass over are offered last |
 | `f`, `1` to `9`, `0` | focus on one type of mission, or all again |
 | `z` | only awake, only napping, or everything |
 | `x` | not today; the card comes back tomorrow |
