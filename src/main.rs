@@ -1839,12 +1839,17 @@ impl App {
         }
     }
 
-    /// Whether a swipe carries a card here: a gimme, or the mission that's focused.
+    /// Whether a swipe carries a card here: a gimme, or the front mission's card.
     fn carries(&self) -> bool {
-        self.offer.is_some() || (self.open && !self.notes_open && self.edit.is_none())
+        self.offer.is_some() || (!self.notes_open && self.edit.is_none())
     }
 
-    /// Whether a swipe from here takes hold of a card. Off the focused card it only scrolls.
+    /// Whether sideways only turns the deck, with nothing thrown: on the carousel.
+    fn browses(&self) -> bool {
+        self.offer.is_none() && !self.open
+    }
+
+    /// Whether a swipe from here takes hold of a card. Off the front card it only scrolls.
     fn grabs(&self, col: i32, row: i32) -> bool {
         let on = |c: &(usize, i32, i32, i32, i32)| (c.1..c.1 + c.3).contains(&col) && (c.2..c.2 + c.4).contains(&row);
         self.offer.is_some() || (self.carries() && self.cards.last().is_some_and(on))
@@ -1852,17 +1857,20 @@ impl App {
 
     fn swiped(&mut self, col: i32, row: i32, dx: i32, dy: i32) {
         let carried = self.swipe.filter(|s| self.now - s.at < LIFT).map_or(self.grabs(col, row), |s| self.grabs(s.col, s.row));
+        let now = self.now;
         // Elsewhere up and down still scrolls, a row for each step of the wheel.
         if !carried && dy != 0 && self.swipe.is_none_or(|s| s.sideways != Some(true)) {
+            // Remember where it began, so scrolling on over a card doesn't take hold of it.
+            let began = self.swipe.filter(|s| now - s.at < LIFT).map_or((col, row), |s| (s.col, s.row));
+            self.swipe = Some(Swipe { col: began.0, row: began.1, x: 0, y: 0, sideways: Some(false), at: now, spent: false });
             return self.act(if dy < 0 { KeyCode::Down } else { KeyCode::Up }, KeyModifiers::NONE);
         }
-        let now = self.now;
         let mut s = self.swipe.filter(|s| now - s.at < LIFT).unwrap_or(Swipe { col, row, x: 0, y: 0, sideways: None, at: now, spent: false });
         (s.x, s.y, s.at) = (s.x + dx, s.y + dy, now);
         // A cell is twice as tall as it's wide. The first real movement settles which way it goes.
         if s.sideways.is_none() && s.x.abs() + s.y.abs() >= 2 { s.sideways = Some(s.x.abs() >= s.y.abs() * 2) }
         // Browsing needs no letting go: one card a swipe, however long it goes on.
-        if !carried && !s.spent && s.x.abs() >= THROW_X / 2 {
+        if (!carried || self.browses()) && !s.spent && s.sideways != Some(false) && s.x.abs() >= THROW_X / 2 {
             s.spent = true;
             self.swipe = Some(s);
             return self.act(if s.x < 0 { KeyCode::Right } else { KeyCode::Left }, KeyModifiers::NONE);
@@ -1873,7 +1881,7 @@ impl App {
     /// How far the finger has carried the card, in cells.
     fn carried(&self) -> (f32, f32) {
         if let Some(s) = self.swipe.filter(|s| !s.spent && self.grabs(s.col, s.row)) {
-            return match s.sideways { Some(true) => (s.x as f32, 0.0), Some(false) => (0.0, s.y as f32), None => (0.0, 0.0) };
+            return match s.sideways { Some(true) if !self.browses() => (s.x as f32, 0.0), Some(false) => (0.0, s.y as f32), _ => (0.0, 0.0) };
         }
         let Some((x, y, at)) = self.spring else { return (0.0, 0.0) };
         let k = 1.0 - ease(((self.now - at) / SPRING).clamp(0.0, 1.0));
@@ -1885,11 +1893,13 @@ impl App {
         let s = self.swipe.filter(|s| !s.spent && self.grabs(s.col, s.row))?;
         let gimme = self.offer.is_some();
         match s.sideways? {
+            true if self.browses() => None,
             true if s.x.abs() < THROW_X => None,
             true if gimme => Some(if s.x < 0 { ("next", KeyCode::Right) } else { ("previous", KeyCode::Left) }),
             true => Some(if s.x < 0 { ("not today", KeyCode::Char('x')) } else { ("previous", KeyCode::Left) }),
             false if s.y.abs() < THROW_Y => None,
             false if s.y < 0 => Some(("done", KeyCode::Char(' '))),
+            false if self.browses() => None,
             false => Some((if gimme { "not now" } else { "back" }, KeyCode::Esc)),
         }
     }
@@ -1907,10 +1917,10 @@ impl App {
         match code {
             KeyCode::Left => { self.turn(-1); self.pick_front(); self.home() }
             KeyCode::Esc => { self.open = false; self.mark = None }
-            // Up finishes what the finger started on: a glory or a step, else the whole mission.
-            KeyCode::Char(' ') => match self.hit(s.col, s.row) {
-                Some((t @ (Glory(_) | Step(..)), _)) if self.row_at(s.row, t) => { self.cursor = t; self.act(code, KeyModifiers::NONE) }
-                _ => self.act(KeyCode::Char('c'), KeyModifiers::NONE),
+            // Up finishes what the finger started on: an open glory or step, else the whole mission.
+            KeyCode::Char(' ') => match self.started_on(s.col, s.row).filter(|_| self.open) {
+                Some(t) => { self.cursor = t; self.act(code, KeyModifiers::NONE) }
+                None => self.act(KeyCode::Char('c'), KeyModifiers::NONE),
             },
             _ => {
                 self.thrown_from = from;
@@ -1920,10 +1930,17 @@ impl App {
         }
     }
 
-    /// Whether the finger started on the row itself, not just near it.
-    fn row_at(&self, row: i32, t: Target) -> bool {
-        let y = self.spot_of(t).1;
-        (row - y).abs() <= 1
+    /// The open glory or step a swipe up began on. A touch screen reports each step of a swipe
+    /// where the finger is by then, so it may have begun a row or two below the first report.
+    /// Something already finished doesn't count: swiping up never takes anything back.
+    fn started_on(&self, col: i32, row: i32) -> Option<Target> {
+        let (t, _) = [0, 1, -1, 2].into_iter()
+            .find_map(|d| self.hit(col, row + d).filter(|&(t, _)| self.spot_of(t).1 == row + d))?;
+        match t {
+            Glory(i) if self.glories[i].done.is_none() && !self.glories[i].declined => Some(t),
+            Step(i, k) if self.glories[i].steps[k].done.is_none() => Some(t),
+            _ => None,
+        }
     }
 
     /// What `@mission` or `#mission`/`#glory` names, if anything still answers to it. A glory's id
@@ -3368,6 +3385,59 @@ mod tests {
         app.draw(120, 40);
         let (x, y) = app.spot_of(Glory(i));
         swipe(&mut app, (x + 3, y), MK::ScrollDown, THROW_Y);
+        assert!(app.glories[i].done.is_some());
+    }
+
+    /// Finish everything on the front mission, and leave the cursor at home.
+    fn all_done(app: &mut App) -> usize {
+        let p = app.shown()[app.at];
+        for it in app.glories.iter_mut().filter(|i| i.mission == p) {
+            it.done = Some(0.0);
+            for s in &mut it.steps { s.done = Some(0.0) }
+        }
+        p
+    }
+
+    #[test]
+    fn a_swipe_up_on_the_carousel_finishes_the_mission_without_scrolling() {
+        use ratatui::crossterm::event::MouseEventKind as MK;
+        let mut app = app("demo");
+        let at = front(&mut app);
+        let (p, win) = (app.shown()[app.at], app.picked_win());
+        swipe(&mut app, at, MK::ScrollDown, THROW_Y * 3);
+        assert_eq!((app.picked_win(), app.at), (win, 0), "open work: it stays, and nothing scrolls");
+        assert_ne!(app.missions[p].status, DONE);
+        all_done(&mut app);
+        swipe(&mut app, at, MK::ScrollDown, THROW_Y);
+        assert_eq!(app.missions[p].status, DONE);
+    }
+
+    #[test]
+    fn a_swipe_up_on_a_finished_glory_closes_the_mission_instead_of_reopening_it() {
+        use ratatui::crossterm::event::MouseEventKind as MK;
+        let mut app = app("demo");
+        front(&mut app);
+        play(&mut app, "\n");
+        let p = all_done(&mut app);
+        for _ in 0..200 { app.tick(0.05) }
+        app.draw(120, 40);
+        let i = app.mission_glories(p)[0];
+        let (x, y) = app.spot_of(Glory(i));
+        swipe(&mut app, (x + 3, y), MK::ScrollDown, THROW_Y);
+        assert!(app.glories[i].done.is_some());
+        assert_eq!(app.missions[p].status, DONE);
+    }
+
+    #[test]
+    fn a_swipe_up_reported_a_row_late_still_finishes_the_glory_under_the_finger() {
+        use ratatui::crossterm::event::MouseEventKind as MK;
+        let mut app = app("demo");
+        play(&mut app, "\n");
+        for _ in 0..200 { app.tick(0.05) }
+        let i = app.current().unwrap();
+        app.draw(120, 40);
+        let (x, y) = app.spot_of(Glory(i));
+        swipe(&mut app, (x + 3, y - 1), MK::ScrollDown, THROW_Y);
         assert!(app.glories[i].done.is_some());
     }
 

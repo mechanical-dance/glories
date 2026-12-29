@@ -55,7 +55,7 @@ Press `g` when you can't decide:
 | `o` | on an open card: open the first link under the cursor |
 | `t` | on an open card: go to the first `@mission` or `#glory`/`#mission` under the cursor |
 | tap / click | a mark ticks it; the text picks the row, or does what `enter` does if it's already picked; a tap on a card focuses (opens) it. The mouse works like a touch screen, scroll and drag included |
-| swipe / two-finger scroll | unfocused: sideways turns the cards. On the focused card: left is not today, right goes back a card, up is done (the row you start on, else the whole card), down unfocuses. On a small one: sideways browses, up is done, down is not now. The card follows and springs back if you stop short; `u` undoes |
+| swipe / two-finger scroll | unfocused: sideways turns the cards, up closes the front mission if everything on it is finished. On the focused card: left is not today, right goes back a card, up is done (the open row you start on, else the whole card), down unfocuses. On a small one: sideways browses, up is done, down is not now. The card follows and springs back if you stop short; `u` undoes |
 | `m` / right click / long press | a menu for the row under it, with only what it can do right now, each labelled with its key; `↑` `↓` choose, `enter` runs it; `esc` or a click outside closes it |
 | shift `↑`/`↓`, or a drag | on an open card, mark a run of rows; `ctrl+a` marks them all |
 | `y` | on an open card: copy the marked rows, or the one under the cursor, as written |
