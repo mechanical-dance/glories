@@ -2129,7 +2129,9 @@ impl App {
             let text_lines = if self.unfolded(i) {
                 if self.editing(Glory(i)) { wrapped(&self.typed(), room).len() } else { flow(&self.rich(&it.text, if self.cursor == Glory(i) { text } else { soft }), room).len() }
             } else { 1 };
-            let words: usize = it.detail.iter().enumerate().map(|(k, d)| if self.editing(Detail(i, k)) {
+            // Lines under it take room only while they're on show.
+            let detail = if self.unfolded(i) { &it.detail[..] } else { &[] };
+            let words: usize = detail.iter().enumerate().map(|(k, d)| if self.editing(Detail(i, k)) {
                 wrapped(&self.typed(), inner.saturating_sub(4).clamp(10, 72)).len()
             } else {
                 flow(&self.rich(d, faint), inner.saturating_sub(4).clamp(10, 72)).len()
@@ -2141,7 +2143,7 @@ impl App {
                 flow(&self.rich(&s.text, faint), inner - 6).len()
             }).sum();
             let new_step = if self.editing(NewStep(i)) { wrapped(&self.typed(), inner - 6).len() } else { 0 };
-            let said = !self.mentioned(&self.id(i), i).is_empty() as usize;
+            let said = (self.unfolded(i) && !self.mentioned(&self.id(i), i).is_empty()) as usize;
             text_lines as i32 + (words + steps + new_step + said) as i32
         } else { 1 };
         // Done and declined sit flush against each other: no blank row between two of them, the usual gap everywhere else.
@@ -3980,6 +3982,20 @@ mod tests {
             assert!(app.offer.is_none() && app.open && app.cursor == Glory(i));
             assert!(app.glories[i].done.is_none(), "opening doesn't finish it");
         }
+    }
+
+    #[test]
+    fn a_folded_note_takes_no_room_on_an_open_card() {
+        let mut app = app("demo");
+        for _ in 0..200 { app.tick(0.05) }
+        app.press(KeyCode::Enter, KeyModifiers::NONE);
+        let p = app.shown()[app.at];
+        let ids = app.mission_glories(p);
+        assert!(ids.len() > 1);
+        app.cursor = Glory(ids[0]);
+        app.glories[ids[1]].detail = vec!["a long note ".repeat(200)];
+        let spots = app.face(p, 100, 40, true).1.spots;
+        assert!(spots.iter().any(|s| s.0 == Glory(ids[1])));
     }
 
     #[test]
