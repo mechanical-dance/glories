@@ -23,6 +23,8 @@ pub enum Change {
     StepAdded(String, String),
     StepDone(String, String, bool),
     StepReworded(String, String, String),
+    /// A line under a glory, as it was and as it is now; empty removes it.
+    Detailed(String, String, String),
     Now(String, String),
     About(String, String),
     Status(String, String),

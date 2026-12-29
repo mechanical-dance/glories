@@ -805,6 +805,16 @@ impl Store {
                 if !done { w.done = None }
                 Ok(())
             })?,
+            Change::Detailed(r, was, text) => self.glory(r, |w| {
+                let text = one_line(text);
+                match w.detail.iter().position(|d| d == was) {
+                    Some(k) if text.is_empty() => { w.detail.remove(k); }
+                    Some(k) => w.detail[k] = text,
+                    None if !text.is_empty() => w.detail.push(text),
+                    None => {}
+                }
+                Ok(())
+            })?,
             Change::StepReworded(r, was, text) => {
                 self.glory(r, |w| {
                     let text = one_line(text);

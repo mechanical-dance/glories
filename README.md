@@ -47,8 +47,8 @@ Press `g` when you can't decide:
 | `enter` | open the card; on an open card, a glory: show or hide its steps, or add the first one; a step: fold the steps away; the tagline or `## What`: edit |
 | `e` | on an open card: edit whatever is under the cursor |
 | `tab` | notes; on an open card, show or hide a glory's steps (`→` and `←` too), or add the first one |
-| `+` | on an open card, add a step |
-| `a` | add a glory to the open card |
+| `a` | on an open mission, add a step to the picked glory, else a glory (`+` adds a step too) |
+| `A` | add a glory to the open mission |
 | `s` | change the open card's status |
 | `n` | on an open card: open an agent on the glory under the cursor, or on the whole mission if none is. The prompt is filled in for you to change and send |
 | `r` / `p` | pick up the glory's last agent session (or the mission's, if none is picked), or open the repo, in a new tab |
@@ -70,7 +70,7 @@ Press `g` when you can't decide:
 | `?` | help, everywhere |
 | `q` | bye |
 
-Where you type (a card, a note, the search, a tagline): `alt` `←` `→` moves by word and `alt` `⌫` deletes a word; `ctrl` `a` `e` `b` `f` `d` `h` `k` `u` `w` work as in a shell (start, end, back, forward, delete forward, backspace, cut to end, clear to start, delete word); `↑` `↓` move through wrapped lines and keep the column; pasted text goes in as text. Clearing a tagline (`now`) or the `## What` text removes its line from the card, and adding one again puts it back.
+Where you type (a card, a note, the search, a tagline): `alt` `←` `→` moves by word and `alt` `⌫` deletes a word; `ctrl` `a` `e` `b` `f` `d` `h` `k` `u` `w` work as in a shell (start, end, back, forward, delete forward, backspace, cut to end, clear to start, delete word); `↑` `↓` move through wrapped lines and keep the column; pasted text goes in as text. Clearing a tagline (`now`) or the `## What` text removes its line from the card, and adding one again puts it back. The lines under a glory are edited the same way: move to one and press `e`; cleared, it goes.
 
 In notes: `ctrl` `d` at the end of a line ticks a note or a point off (again takes it back); `ctrl` `⌫` at the start takes the whole note, points and all, and `u` brings it back; `ctrl` `u` again, once the line is already empty, joins it to the line above — that's what `cmd` `⌫` usually sends on a Mac. A note is always being typed, so `m` just types an m there - a right click or a long press on a note opens its own menu instead (copy, tick it off, delete it).
 
