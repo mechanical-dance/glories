@@ -211,13 +211,15 @@ struct Press { col: i32, row: i32, hit: Option<(Target, bool)>, moved: bool, at:
 /// A swipe in progress, in cells the finger has travelled. A touch screen and a trackpad report
 /// one wheel event a cell and never say when the finger lifts, so a pause stands for letting go.
 #[derive(Clone, Copy)]
-struct Swipe { col: i32, row: i32, x: i32, y: i32, sideways: Option<bool>, at: f32, spent: bool }
+struct Swipe { col: i32, row: i32, x: i32, y: i32, sideways: Option<bool>, at: f32, turned: i32 }
 
 /// How far, in cells, a card has to be carried sideways or up and down before it's thrown, and
 /// how long the finger has to pause to count as lifted.
 const THROW_X: i32 = 12;
 const THROW_Y: i32 = 5;
-const LIFT: f32 = 0.25;
+const LIFT: f32 = 0.16;
+/// How much further a swipe along the deck goes for each card after the first.
+const NEXT_CARD: i32 = 28;
 const SPRING: f32 = 0.2;
 
 /// What a mission's face tells the screen: where its rows are and where the typing cursor sits.
@@ -1862,16 +1864,17 @@ impl App {
         if !carried && dy != 0 && self.swipe.is_none_or(|s| s.sideways != Some(true)) {
             // Remember where it began, so scrolling on over a card doesn't take hold of it.
             let began = self.swipe.filter(|s| now - s.at < LIFT).map_or((col, row), |s| (s.col, s.row));
-            self.swipe = Some(Swipe { col: began.0, row: began.1, x: 0, y: 0, sideways: Some(false), at: now, spent: false });
+            self.swipe = Some(Swipe { col: began.0, row: began.1, x: 0, y: 0, sideways: Some(false), at: now, turned: 0 });
             return self.act(if dy < 0 { KeyCode::Down } else { KeyCode::Up }, KeyModifiers::NONE);
         }
-        let mut s = self.swipe.filter(|s| now - s.at < LIFT).unwrap_or(Swipe { col, row, x: 0, y: 0, sideways: None, at: now, spent: false });
+        let mut s = self.swipe.filter(|s| now - s.at < LIFT).unwrap_or(Swipe { col, row, x: 0, y: 0, sideways: None, at: now, turned: 0 });
         (s.x, s.y, s.at) = (s.x + dx, s.y + dy, now);
         // A cell is twice as tall as it's wide. The first real movement settles which way it goes.
         if s.sideways.is_none() && s.x.abs() + s.y.abs() >= 2 { s.sideways = Some(s.x.abs() >= s.y.abs() * 2) }
-        // Browsing needs no letting go: one card a swipe, however long it goes on.
-        if (!carried || self.browses()) && !s.spent && s.sideways != Some(false) && s.x.abs() >= THROW_X / 2 {
-            s.spent = true;
+        // Browsing needs no letting go: a card right away, and more the further the swipe goes.
+        let cards = if s.x.abs() < THROW_X / 2 { 0 } else { 1 + (s.x.abs() - THROW_X / 2) / NEXT_CARD };
+        if (!carried || self.browses()) && s.sideways != Some(false) && cards > s.turned.abs() && s.turned * s.x >= 0 {
+            s.turned += s.x.signum();
             self.swipe = Some(s);
             return self.act(if s.x < 0 { KeyCode::Right } else { KeyCode::Left }, KeyModifiers::NONE);
         }
@@ -1880,7 +1883,7 @@ impl App {
 
     /// How far the finger has carried the card, in cells.
     fn carried(&self) -> (f32, f32) {
-        if let Some(s) = self.swipe.filter(|s| !s.spent && self.grabs(s.col, s.row)) {
+        if let Some(s) = self.swipe.filter(|s| s.turned == 0 && self.grabs(s.col, s.row)) {
             return match s.sideways { Some(true) if !self.browses() => (s.x as f32, 0.0), Some(false) => (0.0, s.y as f32), _ => (0.0, 0.0) };
         }
         let Some((x, y, at)) = self.spring else { return (0.0, 0.0) };
@@ -1890,7 +1893,7 @@ impl App {
 
     /// What letting go here would do, while the card is far enough to be thrown.
     fn verdict(&self) -> Option<(&'static str, KeyCode)> {
-        let s = self.swipe.filter(|s| !s.spent && self.grabs(s.col, s.row))?;
+        let s = self.swipe.filter(|s| s.turned == 0 && self.grabs(s.col, s.row))?;
         let gimme = self.offer.is_some();
         match s.sideways? {
             true if self.browses() => None,
@@ -1899,7 +1902,7 @@ impl App {
             true => Some(if s.x < 0 { ("not today", KeyCode::Char('x')) } else { ("previous", KeyCode::Left) }),
             false if s.y.abs() < THROW_Y => None,
             false if s.y < 0 => Some(("done", KeyCode::Char(' '))),
-            false if self.browses() => None,
+            false if self.browses() => Some(("not today", KeyCode::Char('x'))),
             false => Some((if gimme { "not now" } else { "back" }, KeyCode::Esc)),
         }
     }
@@ -3071,8 +3074,13 @@ fn main() -> std::io::Result<()> {
             let dt = last.elapsed().as_secs_f32();
             last = Instant::now();
             app.tick(if moving { dt.min(0.06) } else { 0.0 });
-            if ready {
-                match event::read()? {
+            while ready {
+                let event = event::read()?;
+                // A swipe is dozens of wheel steps. Take all that have arrived before drawing
+                // again, or the screen trails behind the finger.
+                use ratatui::crossterm::event::MouseEventKind as MK;
+                let wheel = matches!(event, Event::Mouse(m) if matches!(m.kind, MK::ScrollUp | MK::ScrollDown | MK::ScrollLeft | MK::ScrollRight));
+                match event {
                     Event::Key(k) if k.kind != KeyEventKind::Release => {
                         // Ctrl+c quits, unless something's being typed or picked - there it copies instead.
                         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') && app.edit.is_none() && app.search.is_none() {
@@ -3083,6 +3091,7 @@ fn main() -> std::io::Result<()> {
                     Event::Mouse(m) => app.mouse(m),
                     _ => {}
                 }
+                if !wheel || !event::poll(Duration::ZERO)? { break }
             }
         }
         Ok(())
@@ -3446,8 +3455,16 @@ mod tests {
         use ratatui::crossterm::event::MouseEventKind as MK;
         let mut app = app("demo");
         let at = front(&mut app);
-        swipe(&mut app, at, MK::ScrollLeft, THROW_X * 4);
+        swipe(&mut app, at, MK::ScrollLeft, THROW_X * 2);
         assert_eq!(app.at, 1);
+        swipe(&mut app, at, MK::ScrollLeft, THROW_X / 2 + NEXT_CARD * 2);
+        assert_eq!(app.at, 4, "a long swipe goes further");
+        // Down on the front card puts the mission away for the day.
+        let n = app.shown().len();
+        swipe(&mut app, at, MK::ScrollUp, THROW_Y);
+        assert_eq!(app.shown().len(), n - 1);
+        app.press(KeyCode::Char('u'), KeyModifiers::NONE);
+        assert_eq!(app.shown().len(), n);
         app.press(KeyCode::Char('g'), KeyModifiers::NONE);
         let first = app.offer.as_ref().unwrap().glory;
         swipe(&mut app, at, MK::ScrollLeft, THROW_X);
