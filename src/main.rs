@@ -94,7 +94,7 @@ struct Hint { insert: String, what: String, c: C, glory: Option<usize> }
 #[derive(PartialEq, Clone, Copy)]
 enum Way { Thrown, Back, Closed }
 /// A mission in flight: thrown off the deck, coming back, or closed for good.
-struct Flight { mission: usize, at: f32, way: Way }
+struct Flight { mission: usize, at: f32, way: Way, from: (f32, f32) }
 /// `first` is the mission that opened the menu; the ones after it only swap.
 struct Offer { first: bool, glory: usize, at: f32, leaving: Option<(usize, f32)>, back: bool }
 struct Bloom { x: f32, y: f32, at: f32, reach: f32 }
@@ -196,10 +196,29 @@ struct App {
     /// The right click, long press or `m` context menu, if one is open.
     menu: Option<Menu>,
     quit: bool,
+    swipe: Option<Swipe>,
+    /// Where the finger left the card it's throwing.
+    thrown_from: (f32, f32),
+    /// Where a card let go of short of a throw is coming back from, and since when.
+    spring: Option<(f32, f32, f32)>,
+    /// The missions' cards as last drawn, as (place in the deck, x, y, width, height), back to front.
+    cards: Vec<(usize, i32, i32, i32, i32)>,
 }
 
 #[derive(Clone, Copy)]
 struct Press { col: i32, row: i32, hit: Option<(Target, bool)>, moved: bool, at: f32, long: bool }
+
+/// A swipe in progress, in cells the finger has travelled. A touch screen and a trackpad report
+/// one wheel event a cell and never say when the finger lifts, so a pause stands for letting go.
+#[derive(Clone, Copy)]
+struct Swipe { col: i32, row: i32, x: i32, y: i32, sideways: Option<bool>, at: f32, spent: bool }
+
+/// How far, in cells, a card has to be carried sideways or up and down before it's thrown, and
+/// how long the finger has to pause to count as lifted.
+const THROW_X: i32 = 12;
+const THROW_Y: i32 = 5;
+const LIFT: f32 = 0.25;
+const SPRING: f32 = 0.2;
 
 /// What a mission's face tells the screen: where its rows are and where the typing cursor sits.
 #[derive(Default)]
@@ -318,7 +337,7 @@ impl App {
             now: 0.0, deck, missions: day.missions, at: 0, pos: -0.6,
             open: false, grow: 0.0, win: None, follow: None, cursor: Now(0), expanded: None, edit: None, undo: vec![], flight: None, blooms: vec![],
             said: None, offer: None, search: None, bye: None, lines: vec![], held: vec![], notes_y: 0, stale: false, blind: false, morning: false, size: (0, 0), spots: vec![],
-            link_hrefs: RefCell::new(vec![]), frame: None, press: None, mouse_live: true, mark: None, menu: None, quit: false, pending: None,
+            link_hrefs: RefCell::new(vec![]), frame: None, press: None, swipe: None, thrown_from: (0.0, 0.0), spring: None, cards: vec![], mouse_live: true, mark: None, menu: None, quit: false, pending: None,
         };
         app.take_notes(&day.notes);
         app.held = (0..app.missions.len()).map(|p| app.share(p).max(app.missions[p].held)).collect();
@@ -725,6 +744,8 @@ impl App {
 
     fn tick(&mut self, dt: f32) {
         self.now += dt;
+        if self.swipe.is_some_and(|s| self.now - s.at >= LIFT) { self.lift() }
+        if self.spring.is_some_and(|s| self.now - s.2 > SPRING) { self.spring = None }
         // Held still past `LONG_PRESS` without having moved yet: the same menu a right click opens.
         if let Some(p) = self.press {
             if !p.moved && !p.long && self.menu.is_none() && self.now - p.at > LONG_PRESS {
@@ -777,6 +798,8 @@ impl App {
     fn moving(&self) -> bool {
         let fresh = |d: Option<f32>| d.is_some_and(|d| self.now - d < LINGER + 1.0);
         self.pos != self.at as f32
+            || self.swipe.is_some()
+            || self.spring.is_some()
             || self.press.is_some_and(|p| !p.moved && !p.long)
             || self.grow != self.open as u8 as f32
             || (0..self.lines.len()).any(|p| self.lines[p] != self.line(p))
@@ -968,7 +991,7 @@ impl App {
         self.undo.push(Undo::Finished { mission: p, slot, status: self.missions[p].status });
         self.missions[p].status = DONE;
         self.finished.push((p, self.now));
-        self.flight = Some(Flight { mission: p, at: self.now, way: Way::Closed });
+        self.flight = Some(Flight { mission: p, at: self.now, way: Way::Closed, from: (0.0, 0.0) });
         let (w, h) = self.size;
         let middle = if w >= 100 { (w - (w * 3 / 10).clamp(32, 44)) as f32 / 2.0 } else { w as f32 / 2.0 };
         self.blooms.push(Bloom { x: middle, y: h as f32 * 0.9, at: self.now, reach: 120.0 });
@@ -993,7 +1016,7 @@ impl App {
         self.reveal(p);
         self.at = self.shown().iter().position(|&d| d == p).unwrap_or(0);
         self.pos = self.at as f32;
-        self.flight = Some(Flight { mission: p, at: self.now, way: Way::Back });
+        self.flight = Some(Flight { mission: p, at: self.now, way: Way::Back, from: (0.0, 0.0) });
         self.pick_front();
         self.home();
     }
@@ -1431,7 +1454,7 @@ impl App {
                 let slot = self.deck.iter().position(|&d| d == mission).unwrap_or(0);
                 self.send(Change::Hidden(self.missions[mission].key.clone(), true));
                 self.undo.push(Undo::Hidden(slot, mission));
-                self.flight = Some(Flight { mission, at: self.now, way: Way::Thrown });
+                self.flight = Some(Flight { mission, at: self.now, way: Way::Thrown, from: std::mem::take(&mut self.thrown_from) });
                 self.remove_mission(mission);
             }
             (Char('c'), Some(mission)) => self.finish(mission),
@@ -1734,8 +1757,20 @@ impl App {
             let _ = std::process::Command::new("open").arg(url).spawn();
             return;
         }
-        let Some((t, mark)) = self.hit(col, row) else { return };
-        if mark { return self.close(t) }
+        let hit = self.hit(col, row);
+        if let Some((t, true)) = hit { return self.close(t) }
+        if !self.open && !self.notes_open && let Some(&(i, ..)) = self.cards.iter().rev().find(|c| (c.1..c.1 + c.3).contains(&col) && (c.2..c.2 + c.4).contains(&row)) {
+            if i != self.at {
+                self.turn(i as i32 - self.at as i32);
+                self.pick_front();
+                return self.home();
+            }
+            self.open = true;
+            self.home();
+            if let Some((Glory(g), _)) = hit && Some(self.glories[g].mission) == self.shown().get(i).copied() { self.cursor = Glory(g) }
+            return;
+        }
+        let Some((t, _)) = hit else { return };
         if self.open {
             if self.cursor == t { self.enter_open() } else { self.cursor = t; self.mark = None }
             return;
@@ -1763,12 +1798,19 @@ impl App {
             }
             return;
         }
-        if self.offer.is_some() || self.search.is_some() { return }
+        if self.search.is_some() { return }
+        // The finger's way, as Zellij reports it: the wheel "right" is a finger going right, and
+        // the wheel "down" a finger going up.
+        let way = match ev.kind {
+            MK::ScrollDown => Some((0, -1)),
+            MK::ScrollUp => Some((0, 1)),
+            MK::ScrollLeft => Some((-1, 0)),
+            MK::ScrollRight => Some((1, 0)),
+            _ => None,
+        };
+        if let Some((dx, dy)) = way { return self.swiped(col, row, dx, dy) }
+        if self.offer.is_some() { return }
         match ev.kind {
-            MK::ScrollDown => self.act(KeyCode::Down, KeyModifiers::NONE),
-            MK::ScrollUp => self.act(KeyCode::Up, KeyModifiers::NONE),
-            MK::ScrollLeft => self.act(KeyCode::Left, KeyModifiers::NONE),
-            MK::ScrollRight => self.act(KeyCode::Right, KeyModifiers::NONE),
             // A right click opens the menu for whatever's under it at once; held still instead of
             // clicked, the same menu opens from `tick` once a touch (which has neither a right
             // button nor modifiers) has sat there long enough to count as a long press.
@@ -1795,6 +1837,93 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Whether a swipe carries a card here: a gimme, or the mission that's focused.
+    fn carries(&self) -> bool {
+        self.offer.is_some() || (self.open && !self.notes_open && self.edit.is_none())
+    }
+
+    /// Whether a swipe from here takes hold of a card. Off the focused card it only scrolls.
+    fn grabs(&self, col: i32, row: i32) -> bool {
+        let on = |c: &(usize, i32, i32, i32, i32)| (c.1..c.1 + c.3).contains(&col) && (c.2..c.2 + c.4).contains(&row);
+        self.offer.is_some() || (self.carries() && self.cards.last().is_some_and(on))
+    }
+
+    fn swiped(&mut self, col: i32, row: i32, dx: i32, dy: i32) {
+        let carried = self.swipe.filter(|s| self.now - s.at < LIFT).map_or(self.grabs(col, row), |s| self.grabs(s.col, s.row));
+        // Elsewhere up and down still scrolls, a row for each step of the wheel.
+        if !carried && dy != 0 && self.swipe.is_none_or(|s| s.sideways != Some(true)) {
+            return self.act(if dy < 0 { KeyCode::Down } else { KeyCode::Up }, KeyModifiers::NONE);
+        }
+        let now = self.now;
+        let mut s = self.swipe.filter(|s| now - s.at < LIFT).unwrap_or(Swipe { col, row, x: 0, y: 0, sideways: None, at: now, spent: false });
+        (s.x, s.y, s.at) = (s.x + dx, s.y + dy, now);
+        // A cell is twice as tall as it's wide. The first real movement settles which way it goes.
+        if s.sideways.is_none() && s.x.abs() + s.y.abs() >= 2 { s.sideways = Some(s.x.abs() >= s.y.abs() * 2) }
+        // Browsing needs no letting go: one card a swipe, however long it goes on.
+        if !carried && !s.spent && s.x.abs() >= THROW_X / 2 {
+            s.spent = true;
+            self.swipe = Some(s);
+            return self.act(if s.x < 0 { KeyCode::Right } else { KeyCode::Left }, KeyModifiers::NONE);
+        }
+        self.swipe = Some(s);
+    }
+
+    /// How far the finger has carried the card, in cells.
+    fn carried(&self) -> (f32, f32) {
+        if let Some(s) = self.swipe.filter(|s| !s.spent && self.grabs(s.col, s.row)) {
+            return match s.sideways { Some(true) => (s.x as f32, 0.0), Some(false) => (0.0, s.y as f32), None => (0.0, 0.0) };
+        }
+        let Some((x, y, at)) = self.spring else { return (0.0, 0.0) };
+        let k = 1.0 - ease(((self.now - at) / SPRING).clamp(0.0, 1.0));
+        (x * k, y * k)
+    }
+
+    /// What letting go here would do, while the card is far enough to be thrown.
+    fn verdict(&self) -> Option<(&'static str, KeyCode)> {
+        let s = self.swipe.filter(|s| !s.spent && self.grabs(s.col, s.row))?;
+        let gimme = self.offer.is_some();
+        match s.sideways? {
+            true if s.x.abs() < THROW_X => None,
+            true if gimme => Some(if s.x < 0 { ("next", KeyCode::Right) } else { ("previous", KeyCode::Left) }),
+            true => Some(if s.x < 0 { ("not today", KeyCode::Char('x')) } else { ("previous", KeyCode::Left) }),
+            false if s.y.abs() < THROW_Y => None,
+            false if s.y < 0 => Some(("done", KeyCode::Char(' '))),
+            false => Some((if gimme { "not now" } else { "back" }, KeyCode::Esc)),
+        }
+    }
+
+    /// The finger has lifted: throw the card, or let it spring back.
+    fn lift(&mut self) {
+        let Some(s) = self.swipe else { return };
+        let (verdict, from) = (self.verdict(), self.carried());
+        self.swipe = None;
+        let Some((_, code)) = verdict else {
+            if from != (0.0, 0.0) { self.spring = Some((from.0, from.1, self.now)) }
+            return;
+        };
+        if self.offer.is_some() { return self.act(code, KeyModifiers::NONE) }
+        match code {
+            KeyCode::Left => { self.turn(-1); self.pick_front(); self.home() }
+            KeyCode::Esc => { self.open = false; self.mark = None }
+            // Up finishes what the finger started on: a glory or a step, else the whole mission.
+            KeyCode::Char(' ') => match self.hit(s.col, s.row) {
+                Some((t @ (Glory(_) | Step(..)), _)) if self.row_at(s.row, t) => { self.cursor = t; self.act(code, KeyModifiers::NONE) }
+                _ => self.act(KeyCode::Char('c'), KeyModifiers::NONE),
+            },
+            _ => {
+                self.thrown_from = from;
+                self.act(code, KeyModifiers::NONE);
+                self.thrown_from = (0.0, 0.0);
+            }
+        }
+    }
+
+    /// Whether the finger started on the row itself, not just near it.
+    fn row_at(&self, row: i32, t: Target) -> bool {
+        let y = self.spot_of(t).1;
+        (row - y).abs() <= 1
     }
 
     /// What `@mission` or `#mission`/`#glory` names, if anything still answers to it. A glory's id
@@ -2259,7 +2388,7 @@ impl App {
         } else if self.search.is_some() {
             ("Search", vec![("a-z", "words, or parts of them, in any order"), ("↑ ↓", "choose"), ("enter", "go there"), ("alt ← →  alt ⌫", "word by word; alt ⌫ deletes a word"), ("esc", "never mind")])
         } else if self.offer.is_some() {
-            ("Gimme: a short putt, 15 minutes or less", vec![("← →", "other small things"), ("space", "done"), ("esc", "not now")])
+            ("Gimme: a short putt, 15 minutes or less", vec![("← →", "other small things"), ("space", "done"), ("esc", "not now"), ("swipe", "sideways others, up done, down not now")])
         } else if self.open {
             ("This mission", vec![
                 ("↑ ↓", "move"), ("← →", "other missions"), ("space", "done, along with its steps"),
@@ -2273,6 +2402,7 @@ impl App {
                 ("shift ↑ ↓, or a drag", "mark a run of rows; ctrl+a marks them all"), ("y", "copy the marked rows, or the one under the cursor, as written"),
                 ("while typing: shift ← → ↑ ↓", "select text; ctrl+a again at the start selects it all"), ("ctrl c  ctrl x", "copy, or cut, what's selected"),
                 ("m  right click  long press", "a menu for the row, with only what it can do right now"),
+                ("swipe", "left not today, right back one, up done (its row, else all), down back"),
                 ("/", "search"), ("u", "undo"), ("esc", "back"),
             ])
         } else {
@@ -2280,7 +2410,7 @@ impl App {
                 ("← →", "missions"), ("↑ ↓", "little glories; the missions follow"), ("space", "done: the glory, or a mission's only glory"), ("enter", "open the mission"),
                 ("tab", "notes"), ("/", "search every mission"), ("g", "gimme something small"), ("f  1-9  0", "focus on one type, or all again"), ("z", "only awake, only napping, or everything"),
                 ("x", "not today"), ("c", "close the mission once all is done"), ("m  right click  long press", "a menu for the picked glory, or the mission"), ("u", "undo"), ("q", "bye"),
-                ("tap  click  scroll", "a glory picks it or opens its mission; the wheel moves like the arrows"),
+                ("tap  click", "a card opens its mission; a glory in the list picks it, again opens it"), ("swipe  scroll", "sideways turns the cards; up and down moves through the list"),
             ])
         }
     }
@@ -2502,6 +2632,7 @@ impl App {
         }
 
         // The deck, far missions first. Missions lean while they travel and stand straight once they arrive.
+        self.cards.clear();
         {
             let lean = ((self.at as f32 - self.pos) * -7.0).clamp(-9.0, 9.0);
             let mut order: Vec<usize> = (0..shown.len()).filter(|&i| self.away(i, shown.len()).abs() < 2.6).collect();
@@ -2520,7 +2651,13 @@ impl App {
                 let mut yy = if front { cy } else { cy + d.abs().min(1.0) };
                 if settled { yy = (yy - h1 as f32 / 2.0).round() + h1 as f32 / 2.0 }
                 let fade = (d.abs() * 0.52).min(0.8).max(if front { 0.0 } else { self.grow });
-                cv.lined_card(&face, Pose { x, y: yy, roll: lean * (1.0 - self.grow) }, accent(&self.missions[p]), night, fade, left, Some(self.lines[p]));
+                let (dx, dy) = if front && self.offer.is_none() { self.carried() } else { (0.0, 0.0) };
+                cv.lined_card(&face, Pose { x: x + dx, y: yy + dy, roll: lean * (1.0 - self.grow) + dx * 0.6 }, accent(&self.missions[p]), night, fade, left, Some(self.lines[p]));
+                self.cards.push((i, (x - w1 as f32 / 2.0).round() as i32, (yy - h1 as f32 / 2.0).round() as i32, w1, h1));
+                if front && self.offer.is_none() && let Some((what, _)) = self.verdict() {
+                    let above = ((yy - h1 as f32 / 2.0 + dy) as i32 - 1).max(0);
+                    cv.put((x + dx) as i32 - what.len() as i32 / 2, above, what, hex(GOLD), true, false);
+                }
                 if front {
                     let (x0, y0) = (x - w1 as f32 / 2.0, yy - h1 as f32 / 2.0);
                     for (it, lx, ly) in marks.spots {
@@ -2545,7 +2682,8 @@ impl App {
                 } else {
                     let t = ((self.now - f.at) / THROW).clamp(0.0, 1.0);
                     let away = if f.way == Way::Back { 1.0 - ease(t) } else { t * t };
-                    let pose = Pose { x: cx - away * cw as f32 * 1.3, y: cy - away * 7.0, roll: -away * 26.0 };
+                    let (fx0, fy0) = (f.from.0 * (1.0 - t), f.from.1 * (1.0 - t));
+                    let pose = Pose { x: cx + fx0 - away * cw as f32 * 1.3, y: cy + fy0 - away * 7.0, roll: -away * 26.0 };
                     cv.lined_card(&face, pose, a, night, away * 0.5, left, Some(self.lines[f.mission]));
                 }
             }
@@ -2644,7 +2782,13 @@ impl App {
             }
             let pose = if o.back { Pose { x: mx - rest * 60.0, y: my - rest * 4.0, roll: -24.0 * rest } }
                 else { Pose { x: mx, y: my + rest * 9.0, roll: rest * 11.0 } };
+            let (dx, dy) = self.carried();
+            let pose = Pose { x: pose.x + dx, y: pose.y + dy, roll: pose.roll + dx * 0.6 };
             cv.card(&f, pose, a, night, rest * 0.7, w);
+            if let Some((what, _)) = self.verdict() {
+                let above = ((my + dy - oh as f32 / 2.0) as i32 - 1).max(0);
+                cv.put((mx + dx) as i32 - what.len() as i32 / 2, above, what, hex(GOLD), true, false);
+            }
             if let (false, Some((i, at))) = (o.back, o.leaving) {
                 let t = ((self.now - at) / THROW).clamp(0.0, 1.0);
                 let (f, a) = small(i);
@@ -3168,6 +3312,78 @@ mod tests {
         app.cursor = Glory(i);
         play(&mut app, "e now\n");
         assert!(app.glories[i].text.ends_with("now"));
+    }
+
+    /// A finger travelling `n` cells one way from a cell, then lifted.
+    fn swipe(app: &mut App, (col, row): (i32, i32), kind: ratatui::crossterm::event::MouseEventKind, n: i32) {
+        app.draw(120, 40);
+        for _ in 0..n {
+            app.mouse(ratatui::crossterm::event::MouseEvent { kind, column: col as u16, row: row as u16, modifiers: KeyModifiers::NONE });
+        }
+        app.tick(LIFT + 0.01);
+        app.draw(120, 40);
+    }
+
+    /// The middle of the front mission's card.
+    fn front(app: &mut App) -> (i32, i32) {
+        // Past the opening animation, so the cards are where they stay.
+        for _ in 0..200 { app.tick(0.05) }
+        app.draw(120, 40);
+        let c = *app.cards.last().unwrap();
+        (c.1 + c.3 / 2, c.2 + c.4 / 2)
+    }
+
+    #[test]
+    fn a_tap_on_a_card_focuses_it_and_a_swipe_down_lets_go_of_it() {
+        use ratatui::crossterm::event::MouseEventKind as MK;
+        let mut app = app("demo");
+        let at = front(&mut app);
+        app.tap(at.0, at.1);
+        assert!(app.open);
+        swipe(&mut app, at, MK::ScrollUp, THROW_Y);
+        assert!(!app.open);
+    }
+
+    #[test]
+    fn a_focused_card_is_thrown_left_and_turns_back_to_the_right() {
+        use ratatui::crossterm::event::MouseEventKind as MK;
+        let mut app = app("demo");
+        app.press(KeyCode::Right, KeyModifiers::NONE);
+        play(&mut app, "\n");
+        let (at, here, n) = (front(&mut app), app.at, app.shown().len());
+        swipe(&mut app, at, MK::ScrollRight, THROW_X);
+        assert_eq!((app.at, app.open, app.shown().len()), (here - 1, true, n));
+        swipe(&mut app, at, MK::ScrollLeft, THROW_X - 1);
+        assert_eq!(app.shown().len(), n, "short of a throw it springs back");
+        swipe(&mut app, at, MK::ScrollLeft, THROW_X);
+        assert_eq!(app.shown().len(), n - 1);
+    }
+
+    #[test]
+    fn a_swipe_up_from_a_glory_finishes_that_glory() {
+        use ratatui::crossterm::event::MouseEventKind as MK;
+        let mut app = app("demo");
+        play(&mut app, "\n");
+        let i = app.current().unwrap();
+        app.draw(120, 40);
+        let (x, y) = app.spot_of(Glory(i));
+        swipe(&mut app, (x + 3, y), MK::ScrollDown, THROW_Y);
+        assert!(app.glories[i].done.is_some());
+    }
+
+    #[test]
+    fn browsing_turns_one_card_a_swipe_and_a_gimme_can_be_put_away() {
+        use ratatui::crossterm::event::MouseEventKind as MK;
+        let mut app = app("demo");
+        let at = front(&mut app);
+        swipe(&mut app, at, MK::ScrollLeft, THROW_X * 4);
+        assert_eq!(app.at, 1);
+        app.press(KeyCode::Char('g'), KeyModifiers::NONE);
+        let first = app.offer.as_ref().unwrap().glory;
+        swipe(&mut app, at, MK::ScrollLeft, THROW_X);
+        assert_ne!(app.offer.as_ref().unwrap().glory, first);
+        swipe(&mut app, at, MK::ScrollUp, THROW_Y);
+        assert!(app.offer.is_none());
     }
 
     #[test]
