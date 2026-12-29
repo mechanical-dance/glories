@@ -1,8 +1,9 @@
 # glories
 
-**A daily planner for the terminal that never feels like a job.**
-Your missions are a deck of cards, small things are easy to pick off, and nothing
-keeps score. Something that hasn't moved in weeks is just napping.
+**a gentle task tracker, for when you don't want work to _feel_ like work**
+
+browse projects through a stack of cards, pick off easy wins, and make progress with nothing
+keeping score. nothing falls through the cracks, it's waiting behind a gentle reminder
 
 <p align="center">
   <img src="docs/tour.webp" alt="glories: turning the deck of mission cards and finishing something small" width="900">
@@ -19,18 +20,18 @@ cargo build --release
 
 Your own planner starts with one card that shows you around. Leave the checkout where it is: glories looks there for its contacts helper.
 
-It needs macOS, a recent Rust and a terminal with true color. The small eye that shows when you've filtered the deck is a [Nerd Fonts](https://www.nerdfonts.com) icon.
+It needs macOS, a recent Rust and a terminal with true color.
 
 ## What's on screen
 
 - **Cards** are missions, the most active first. The line along the top of a card fills in as you finish things. Adding work never shortens it.
-- **Little glories** are things that take 15 minutes or less, or that an agent could do for you. Awake and napping missions take turns here.
+- **Little glories** are things that take 15 minutes or less, or that an agent could do for you.
 - **Notes** are for everything else. `@` mentions a mission or a person, `#` a glory or a mission.
 - **Links** work wherever you write: `https://…`, or `[a name](https://…)`. A plain click or tap opens one - the mouse is captured for selecting and scrolling, so your terminal can no longer tell a command+click from a plain one and glories opens it instead; `o` does the same on an open card. `t` goes to the `@mission` or `#glory`/`#mission` a line mentions, and an open glory says where else it's mentioned.
-- **Exaltations** are what you finished today. The day rolls over at 4:30 in the morning, unless the profile's `settings` file says `day starts: H:MM` (24-hour clock).
-- **The week** shows your calendar and a few ideas.
+- **Exaltations** are today's finished glories and steps. The day rolls over at 4:30am, unless the profile's `settings` file says `day starts: H:MM` (24-hour clock).
+- **The week** shows your calendar and a few task suggestions.
 
-Press `g` when you can't decide:
+Have a few spare minutes? Press `g` for a *gimme*:
 
 <p align="center">
   <img src="docs/gimme.png" alt="Gimme: one small thing to do, on a card of its own" width="700">
@@ -147,13 +148,6 @@ With daily text, a local model writes the hellos, one thing not to forget and a 
 - **Health:** whether the database is readable and sound, its size, the last backup, and errors by kind.
 
 Glory texts and notes are never in there; mission names are. Errors are also in `errors.jsonl` next to the database, one JSON object per line, for a log collector. [FORMAT.md](FORMAT.md) lists every metric.
-
-## Not there yet
-
-- Only macOS for now.
-- The `work` profile is a sample. The plan is to fill it from Jira.
-
-## Leaving
 
 <p align="center">
   <img src="docs/bye.png" alt="A goodbye in Japanese inside a ring of soft color" width="600">
