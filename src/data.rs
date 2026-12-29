@@ -10,6 +10,8 @@ pub struct Mission {
     pub moved: String,
     pub now: String,
     pub about: String,
+    /// Where its work lives, as the `repo:` line says it.
+    pub repo: Option<String>,
     /// Put away for today; closed, and how long ago in negative seconds; how far its top line got today.
     pub hidden: bool,
     pub closed: Option<f32>,
@@ -78,7 +80,7 @@ fn mission(key: &str, name: &str, types: &[&str], status: usize, now: &str, move
     Mission {
         key: key.into(), name: name.into(), types: types.iter().map(|t| t.to_string()).collect(), status,
         now: now.into(), about: about.into(), moved: moved.into(), hidden: false, closed: None, held: 0.0,
-        created: Some("2026-09-14".into()),
+        created: Some("2026-09-14".into()), repo: None,
     }
 }
 

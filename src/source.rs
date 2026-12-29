@@ -31,6 +31,8 @@ pub enum Change {
     /// Put away for today, or back.
     Hidden(String, bool),
     Notes(Vec<String>),
+    /// A whole new mission: name, key, types, status, repo and about, each as the CLI's `new mission` takes them.
+    NewMission { name: String, key: String, types: Vec<String>, status: String, repo: Option<String>, about: Option<String> },
 }
 
 pub trait Source {
@@ -38,6 +40,9 @@ pub trait Source {
     /// Pass a change on to wherever the day came from; a Jira source would update the ticket here. Gives the
     /// number of an added glory, or what to say if the change can't be made anymore.
     fn send(&self, _change: &Change) -> Result<Option<u32>, String> { Ok(None) }
+    /// Wait for a write to really land, so `load` right after it sees it. A new mission's file is
+    /// young at first; most sources have nothing to wait for.
+    fn settle(&self) {}
     /// Whether others can change the day while it's on screen.
     fn live(&self) -> bool { false }
     /// Whether anything changed since the last look, and whether a new day began.

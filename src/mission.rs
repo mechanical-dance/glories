@@ -30,6 +30,8 @@ pub struct MissionHead {
     pub next: String,
     pub worked: Option<NaiveDate>,
     pub last_glory: u32,
+    /// Where its work lives, as the `repo:` line says it.
+    pub repo: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -147,6 +149,7 @@ impl Mission {
             now: first(&["now"], ""),
             about: what(&lines).map(|(a, b)| one_line(&lines[a..b].join(" "))).unwrap_or_default(),
             next: get("next"), worked: get("last_worked").parse().ok(), last_glory: first(&["last_glory", "last_item"], "").parse().unwrap_or(0), key,
+            repo: { let r = get("repo"); (!r.is_empty()).then_some(r) },
         };
         let mut mission = Mission { head: MissionHead::default(), before: vec![], parts: vec![], after: vec![], has_work: false, problems: vec![], crlf };
         let Some(at) = lines.iter().position(|l| l.trim_end() == "## Work") else {

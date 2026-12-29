@@ -91,6 +91,28 @@ struct Line { text: String, depth: usize, hue: usize, done: bool }
 /// A completion for a reference: what to insert, what it is, its colour, and the glory it names.
 struct Hint { insert: String, what: String, c: C, glory: Option<usize> }
 
+/// The `n`-on-the-carousel form: name, key, types, status, repo and about, in that order.
+const NEW_FIELDS: usize = 6;
+const NF_NAME: usize = 0;
+const NF_KEY: usize = 1;
+const NF_TYPES: usize = 2;
+const NF_STATUS: usize = 3;
+const NF_REPO: usize = 4;
+const NF_ABOUT: usize = 5;
+/// Statuses a new mission can start in.
+const NEW_STATUSES: [&str; 5] = ["active", "blocked", "parked", "stalled", "idea"];
+
+/// A new mission on the way: every field as typed, which one has the cursor, and the highlighted suggestion.
+struct AddMission {
+    fields: [Vec<char>; NEW_FIELDS],
+    cur: [usize; NEW_FIELDS],
+    field: usize,
+    pick: usize,
+}
+impl Default for AddMission {
+    fn default() -> Self { AddMission { fields: Default::default(), cur: [0; NEW_FIELDS], field: 0, pick: 0 } }
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum Way { Thrown, Back, Closed }
 /// A mission in flight: thrown off the deck, coming back, or closed for good.
@@ -155,6 +177,8 @@ struct App {
     /// The glory whose steps you asked to see. They fold away again when the cursor leaves it.
     expanded: Option<usize>,
     edit: Option<Edit>,
+    /// A new mission being filled in from the carousel, if the form is up.
+    new: Option<AddMission>,
     undo: Vec<Undo>,
     flight: Option<Flight>,
     blooms: Vec<Bloom>,
@@ -339,7 +363,7 @@ impl App {
             profile, reminder: day.reminder, weather: day.weather, week: day.week, outside: None, dir: None, notes: vec![], hues: 0, glories: day.glories, people: day.people,
             notes_open: false, sheet: 0.0, only: None, side: None, chose: -9.0, row: 0.0, kept: None, guest: None, finished, help: None, hi: true,
             now: 0.0, deck, missions: day.missions, at: 0, pos: -0.6,
-            open: false, grow: 0.0, win: None, follow: None, cursor: Now(0), expanded: None, edit: None, undo: vec![], flight: None, blooms: vec![],
+            open: false, grow: 0.0, win: None, follow: None, cursor: Now(0), expanded: None, edit: None, new: None, undo: vec![], flight: None, blooms: vec![],
             said: None, offer: None, passed: vec![], search: None, bye: None, lines: vec![], held: vec![], notes_y: 0, stale: false, blind: false, morning: false, size: (0, 0), spots: vec![],
             link_hrefs: RefCell::new(vec![]), frame: None, press: None, swipe: None, thrown_from: (0.0, 0.0), spring: None, cards: vec![], mouse_live: true, mark: None, menu: None, quit: false, pending: None,
         };
@@ -493,6 +517,12 @@ impl App {
         let live = |t: &String| self.deck.iter().any(|&p| self.near(p) && self.missions[p].types.contains(t));
         // In mission order, so the names keep their places as missions come and go.
         for t in self.missions.iter().flat_map(|p| &p.types) { if !out.contains(t) && live(t) { out.push(t.clone()) } }
+        out
+    }
+    /// Every repo already named on a mission, in mission order, each once.
+    fn repos(&self) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for r in self.missions.iter().filter_map(|m| m.repo.as_ref()) { if !out.contains(r) { out.push(r.clone()) } }
         out
     }
     /// The one type behind today's exaltations, when there are several and they all share one.
@@ -1184,6 +1214,131 @@ impl App {
         (from, out)
     }
 
+    // ── New mission ────────────────────────────────────────────────────────
+
+    /// `n` on the carousel: a blank form, no card needed.
+    fn open_new_mission(&mut self) { self.new = Some(AddMission::default()) }
+
+    /// Up to 5 suggestions for the focused field: the derived key, known types, the statuses a new
+    /// mission can start in, or a repo already named on another mission. Name and about are free
+    /// text, so they offer nothing.
+    fn new_hints(&self) -> Vec<String> {
+        let Some(f) = &self.new else { return vec![] };
+        let text: String = f.fields[f.field].iter().collect();
+        match f.field {
+            NF_KEY => {
+                let name: String = f.fields[NF_NAME].iter().collect::<String>().trim().to_string();
+                if name.is_empty() { return vec![] }
+                match store::key_for(&name) {
+                    Ok(derived) if derived != text => vec![derived],
+                    _ => vec![],
+                }
+            }
+            NF_TYPES => {
+                let q = text.rsplit([' ', ',']).next().unwrap_or("").to_lowercase();
+                if q.is_empty() { return vec![] }
+                self.types().into_iter().filter(|t| t.to_lowercase().contains(&q) && t.to_lowercase() != q).take(5).collect()
+            }
+            NF_STATUS => {
+                let q = text.to_lowercase();
+                NEW_STATUSES.iter().filter(|s| s.starts_with(&q) && **s != q).map(|s| s.to_string()).take(5).collect()
+            }
+            NF_REPO => {
+                let q = text.to_lowercase();
+                if q.is_empty() { return vec![] }
+                self.repos().into_iter().filter(|r| r.to_lowercase().contains(&q) && r.to_lowercase() != q).take(5).collect()
+            }
+            _ => vec![],
+        }
+    }
+
+    fn new_key(&mut self, k: KeyCode, m: KeyModifiers) {
+        use KeyCode::*;
+        let hints = self.new_hints();
+        let Some(f) = self.new.as_mut() else { return };
+        match k {
+            Esc => { self.new = None }
+            Down if !hints.is_empty() => f.pick = (f.pick + 1) % hints.len(),
+            Up if !hints.is_empty() => f.pick = (f.pick + hints.len() - 1) % hints.len(),
+            BackTab => { f.field = (f.field + NEW_FIELDS - 1) % NEW_FIELDS; f.pick = 0; }
+            Down => { f.field = (f.field + 1) % NEW_FIELDS; f.pick = 0; }
+            Up => { f.field = (f.field + NEW_FIELDS - 1) % NEW_FIELDS; f.pick = 0; }
+            // A highlighted suggestion is taken first, then the field moves on either way.
+            Tab => {
+                if !hints.is_empty() {
+                    let done: Vec<char> = hints[f.pick.min(hints.len() - 1)].chars().collect();
+                    if f.field == NF_TYPES {
+                        let from = f.fields[NF_TYPES].iter().rposition(|&c| c == ' ' || c == ',').map_or(0, |i| i + 1);
+                        f.fields[NF_TYPES].splice(from.., done);
+                    } else {
+                        f.fields[f.field] = done;
+                    }
+                    f.cur[f.field] = f.fields[f.field].len();
+                }
+                f.field = (f.field + 1) % NEW_FIELDS;
+                f.pick = 0;
+            }
+            Enter if f.field + 1 < NEW_FIELDS => { f.field += 1; f.pick = 0; }
+            Enter => self.create_new_mission(),
+            _ => {
+                let (text, cur) = (&mut f.fields[f.field], &mut f.cur[f.field]);
+                if input::edit(text, cur, k, m) { f.pick = 0 }
+            }
+        }
+    }
+
+    /// What was typed, trimmed; `None` for a field left empty.
+    fn new_text(&self, field: usize) -> Option<String> {
+        let f = self.new.as_ref()?;
+        let s: String = f.fields[field].iter().collect::<String>().trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    /// Make the mission the form describes. A name is the only thing it needs; everything else
+    /// falls back the same way `store::new_mission` does. The form stays up to let a mistake, like
+    /// a duplicate key, be fixed; it closes once the mission is really there.
+    fn create_new_mission(&mut self) {
+        let Some(name) = self.new_text(NF_NAME) else { self.say("a mission needs a name"); return };
+        let key = match self.new_text(NF_KEY) {
+            Some(k) => k,
+            None => match store::key_for(&name) {
+                Ok(k) => k,
+                Err(e) => { self.say(e); return }
+            }
+        };
+        let types = self.new_text(NF_TYPES).map_or(vec![], |s| s.split([' ', ',']).map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect());
+        let status = self.new_text(NF_STATUS).unwrap_or_else(|| "idea".into());
+        let repo = self.new_text(NF_REPO);
+        let about = self.new_text(NF_ABOUT);
+        // `send` collapses Ok and Err into the same `None`, so the result is matched here
+        // instead, to tell a real failure (stay on the form) from a plain Ok(None) (done).
+        if let Err(why) = self.profile.source.send(&Change::NewMission { name: name.clone(), key: key.clone(), types, status, repo, about }) {
+            self.stale = true;
+            self.say(why);
+            return;
+        }
+        self.profile.source.settle();
+        self.stale = true;
+        let day = self.profile.source.load();
+        self.refresh(day);
+        if let Some(p) = self.missions.iter().position(|m| m.key == key) {
+            self.new = None;
+            self.bring_to_front(p);
+            self.say(format!("{} is on the deck.", self.missions[p].name));
+        }
+    }
+
+    /// Bring a mission to the front of the deck, on show whatever side or type was picked.
+    fn bring_to_front(&mut self, p: usize) {
+        self.side = None;
+        self.only = None;
+        self.deck.retain(|&d| d != p);
+        self.deck.insert(0, p);
+        self.at = 0;
+        self.pos = 0.0;
+        self.pick_front();
+    }
+
     // ── Notes ──────────────────────────────────────────────────────────────
 
     fn open_notes(&mut self) {
@@ -1377,6 +1532,7 @@ impl App {
         use KeyCode::*;
         if self.bye.is_some() { self.quit = true; return }
         if self.menu.is_some() { return self.menu_key(k) }
+        if self.new.is_some() { return self.new_key(k, m) }
         // Typing cuts the hello short.
         if self.hi { self.hi = false; self.now = self.now.max(OPEN) }
         if self.help.take().is_some() { return }
@@ -1415,6 +1571,7 @@ impl App {
                 None => self.say("Nothing small is left."),
             },
             Char('z') => return self.turn_over(),
+            Char('n') if !self.open => return self.open_new_mission(),
             Char('m') => {
                 let t = if self.open { Some(self.cursor) } else { self.picked_win().map(Glory).or(mission.map(Now)) };
                 if let Some(t) = t { let (x, y) = self.spot_of(t); self.open_menu(t, x, y) }
@@ -1799,7 +1956,7 @@ impl App {
     /// since neither a hover nor a modifier ever reaches us, every gesture here works without one.
     fn mouse(&mut self, ev: ratatui::crossterm::event::MouseEvent) {
         use ratatui::crossterm::event::{MouseButton, MouseEventKind as MK};
-        if self.bye.is_some() || self.help.is_some() { return }
+        if self.bye.is_some() || self.help.is_some() || self.new.is_some() { return }
         let (col, row) = (ev.column as i32, ev.row as i32);
         // While the menu is open, every click either runs the row it lands on or, anywhere else,
         // closes it - the same as `esc`.
@@ -2874,6 +3031,45 @@ impl App {
             cv.card(&f, Pose { x, y: y + (1.0 - t) * 7.0, roll: 0.0 }, hex(GOLD), night, (1.0 - t) * 0.8, w);
         }
 
+        // `n` on the carousel: name, key, types, status, repo and about, and whatever suggests itself.
+        if let Some(form) = &self.new {
+            cv.dim(hex(0x10171C), 0.72);
+            let hints = self.new_hints();
+            let labels = ["name", "key", "types", "status", "repo", "about"];
+            let (fw, fh) = (54.min(w - 4), (NEW_FIELDS as i32 * 2 + 3 + hints.len().min(5) as i32 + 1).min(h - 2));
+            let mut f = Face::new(fw, fh);
+            f.put(3, 1, "New mission", text, true);
+            for (n, label) in labels.iter().enumerate() {
+                let y = 3 + n as i32 * 2;
+                if y >= fh - 1 { break }
+                let on = n == form.field;
+                f.put(3, y, label, if on { hex(GOLD) } else { soft }, on);
+                let typed: String = form.fields[n].iter().collect();
+                let hint = match n {
+                    NF_KEY if typed.is_empty() => {
+                        let name: String = form.fields[NF_NAME].iter().collect::<String>().trim().to_string();
+                        store::key_for(&name).ok()
+                    }
+                    NF_STATUS if typed.is_empty() => Some("idea".into()),
+                    _ => None,
+                };
+                let (shown, faded) = match &hint { Some(h) if typed.is_empty() => (h.clone(), true), _ => (typed, false) };
+                f.put(12, y, &cut(&shown, (fw - 15).max(4) as usize), if faded { hex(0x566973) } else if on { text } else { soft }, false);
+            }
+            if !hints.is_empty() {
+                let y0 = 2 + NEW_FIELDS as i32 * 2;
+                for (n, h) in hints.iter().enumerate() {
+                    let y = y0 + n as i32;
+                    if y >= fh - 1 { break }
+                    let on = n == form.pick.min(hints.len() - 1);
+                    f.put(5, y, h, if on { hex(GOLD) } else { soft }, on);
+                }
+            }
+            let x = ((w - fw) / 2) as f32 + fw as f32 / 2.0;
+            let y = ((h - fh) / 2) as f32 + fh as f32 / 2.0;
+            cv.card(&f, Pose { x, y, roll: 0.0 }, hex(GOLD), night, 0.0, w);
+        }
+
         // The right click, long press or `m` menu: a small card of what this row can do, right by it.
         if let Some(menu) = self.menu.clone() {
             let mw = menu.items.iter().map(|it| it.key.width() + it.label.width()).max().unwrap_or(0) as i32 + 8;
@@ -2892,6 +3088,7 @@ impl App {
         }
 
         let keys = if self.help.is_some() { "any key puts this away" }
+            else if self.new.is_some() { "tab/↓ next field   shift+tab/↑ back   enter create   esc never mind" }
             else if self.menu.is_some() { "↑↓ choose   enter do it   esc never mind" }
             else if self.offer.is_some() { "" }
             else if self.search.is_some() { "↑↓ choose   enter go there   esc never mind" }
@@ -3737,7 +3934,7 @@ mod tests {
         // A mission whose key is, letter for letter, some other glory's id.
         app.missions.push(data::Mission {
             key: gid.clone(), name: "Decoy".into(), types: vec!["dev".into()], status: 0,
-            moved: String::new(), now: String::new(), about: String::new(), hidden: false, closed: None, held: 0.0, created: None,
+            moved: String::new(), now: String::new(), about: String::new(), repo: None, hidden: false, closed: None, held: 0.0, created: None,
         });
         assert!(app.resolve(&format!("#{gid}")) == Some(Glory(i)), "the glory answers first");
         assert_eq!(app.refers(&format!("#{gid}")), Some(accent(&app.missions[app.glories[i].mission])), "the glory's own colour, not the decoy mission's");
@@ -4089,6 +4286,140 @@ mod tests {
         (app, open("agent"), dir)
     }
     fn added(mission: &str, text: &str) -> Change { Change::Added { mission: mission.into(), text: text.into(), mins: None, agent: false } }
+
+    fn type_text(app: &mut App, s: &str) { for c in s.chars() { app.press(KeyCode::Char(c), KeyModifiers::NONE) } }
+
+    #[test]
+    fn new_mission_name_is_required() {
+        let mut app = app("demo");
+        app.open_new_mission();
+        // Reach the last field without typing a name, and try to create anyway.
+        for _ in 0..6 { app.press(KeyCode::Enter, KeyModifiers::NONE) }
+        assert!(app.new.is_some(), "the form stays up");
+        assert_eq!(app.said.as_ref().unwrap().0, "a mission needs a name");
+    }
+
+    #[test]
+    fn new_mission_key_is_derived_from_name() {
+        let mut app = app("demo");
+        app.open_new_mission();
+        type_text(&mut app, "Radio Repairs");
+        app.press(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.new.as_ref().unwrap().field, NF_KEY);
+        // Left empty, the key field hints the same key `store::new_mission` would derive.
+        assert_eq!(app.new_hints(), vec!["radio-repairs".to_string()]);
+    }
+
+    #[test]
+    fn new_mission_status_defaults_to_idea_and_rejects_unknown_words() {
+        let (mut app, _agent, _dir) = shared("status-idea");
+        app.open_new_mission();
+        type_text(&mut app, "Radio");
+        for _ in 0..6 { app.press(KeyCode::Enter, KeyModifiers::NONE) } // key, types, status, repo, about left empty, then create
+        assert!(app.new.is_none());
+        let p = app.missions.iter().position(|m| m.key == "radio").expect("the mission was made");
+        assert_eq!(app.missions[p].status, 3, "someday/idea by default");
+
+        // A status that isn't one of the five is refused, with the store's own words, and the form stays up.
+        app.open_new_mission();
+        type_text(&mut app, "Second");
+        app.press(KeyCode::Tab, KeyModifiers::NONE); // key
+        app.press(KeyCode::Tab, KeyModifiers::NONE); // types
+        app.press(KeyCode::Tab, KeyModifiers::NONE); // status
+        type_text(&mut app, "nonsense");
+        for _ in 0..3 { app.press(KeyCode::Enter, KeyModifiers::NONE) } // repo, about, create
+        assert!(app.new.is_some());
+        assert!(app.said.as_ref().unwrap().0.contains("nonsense"), "{:?}", app.said);
+        assert!(!app.missions.iter().any(|m| m.key == "second"));
+    }
+
+    #[test]
+    fn new_mission_types_split_on_space_and_comma() {
+        let (mut app, _agent, _dir) = shared("types-split");
+        app.open_new_mission();
+        type_text(&mut app, "Radio");
+        app.press(KeyCode::Tab, KeyModifiers::NONE); // key
+        app.press(KeyCode::Tab, KeyModifiers::NONE); // types
+        type_text(&mut app, "dev, music kitchen");
+        for _ in 0..4 { app.press(KeyCode::Enter, KeyModifiers::NONE) } // status, repo, about, create
+        assert!(app.new.is_none());
+        let p = app.missions.iter().position(|m| m.key == "radio").expect("the mission was made");
+        assert_eq!(app.missions[p].types, vec!["dev".to_string(), "music".into(), "kitchen".into()]);
+    }
+
+    #[test]
+    fn new_mission_type_suggestions_filter_by_what_is_typed() {
+        let (mut app, _agent, _dir) = shared("suggest-filter");
+        app.open_new_mission();
+        app.press(KeyCode::Tab, KeyModifiers::NONE); // name -> key
+        app.press(KeyCode::Tab, KeyModifiers::NONE); // key -> types
+        type_text(&mut app, "de");
+        assert_eq!(app.new_hints(), vec!["dev".to_string()]);
+        // A full match offers nothing left to complete.
+        app.press(KeyCode::Char('v'), KeyModifiers::NONE);
+        assert!(app.new_hints().is_empty());
+    }
+
+    #[test]
+    fn new_mission_repo_suggestions_filter_by_what_is_typed() {
+        let dir = std::env::temp_dir().join(format!("glories-app-{}-repo-suggest", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("missions")).unwrap();
+        for (key, repo) in [("one", "~/code/radio"), ("two", "~/code/other")] {
+            let f = dir.join(format!("missions/{key}.md"));
+            std::fs::write(&f, format!("---\nslug: {key}\nstatus: active\ntypes: [dev]\nnow: Fine.\nrepo: {repo}\n---\n## Work\n")).unwrap();
+            std::fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(2)).unwrap();
+        }
+        let store = store::Store::open(&dir, &dir.join("missions"), "you").unwrap();
+        let mut app = App::new(Profile { source: Box::new(store), enough: true, hellos: data::HOME_HELLOS });
+        app.open_new_mission();
+        for _ in 0..4 { app.press(KeyCode::Tab, KeyModifiers::NONE) } // name -> key -> types -> status -> repo
+        type_text(&mut app, "~/code/ra");
+        assert_eq!(app.new_hints(), vec!["~/code/radio".to_string()]);
+        // A full match offers nothing left to complete.
+        type_text(&mut app, "dio");
+        assert!(app.new_hints().is_empty());
+    }
+
+    #[test]
+    fn new_mission_esc_changes_nothing() {
+        let (mut app, _agent, dir) = shared("esc-no-op");
+        let before = app.missions.len();
+        app.open_new_mission();
+        type_text(&mut app, "Radio");
+        app.press(KeyCode::Tab, KeyModifiers::NONE);
+        type_text(&mut app, "ignored key");
+        app.press(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.new.is_none());
+        assert_eq!(app.missions.len(), before);
+        assert!(!dir.join("missions/radio.md").exists());
+    }
+
+    #[test]
+    fn new_mission_creation_is_read_back_by_the_store() {
+        let (mut app, agent, _dir) = shared("creation-read-back");
+        app.open_new_mission();
+        type_text(&mut app, "Kitchen Radio");
+        for _ in 0..6 { app.press(KeyCode::Enter, KeyModifiers::NONE) } // key, types, status, repo, about left empty, then create
+        assert!(app.new.is_none());
+        let p = app.missions.iter().position(|m| m.key == "kitchen-radio").expect("the new mission is on screen");
+        assert_eq!(app.shown()[app.at], p, "it's the front card");
+        assert_eq!(app.said.as_ref().unwrap().0, "Kitchen Radio is on the deck.");
+        // A second way in, as an agent would have, reads the very same mission back.
+        assert_eq!(agent.show("kitchen-radio").unwrap().lines().next().unwrap(), "Kitchen Radio (idea)");
+    }
+
+    #[test]
+    fn new_mission_duplicate_key_fails_with_the_stores_own_words() {
+        let (mut app, _agent, _dir) = shared("duplicate-key");
+        app.open_new_mission();
+        type_text(&mut app, "Second One");
+        app.press(KeyCode::Enter, KeyModifiers::NONE); // move past name without taking its key hint
+        type_text(&mut app, "one"); // already a mission from `shared`
+        for _ in 0..5 { app.press(KeyCode::Enter, KeyModifiers::NONE) } // types, status, repo, about, create
+        assert!(app.new.is_some(), "the form stays up to fix it");
+        assert!(app.said.as_ref().unwrap().0.contains("already a mission called one"), "{:?}", app.said);
+    }
 
     #[test]
     fn changes_from_elsewhere_arrive_without_moving_the_screen() {

@@ -36,7 +36,7 @@ CREATE TABLE missions (
   now TEXT NOT NULL, about TEXT NOT NULL, worked TEXT, last_glory INTEGER NOT NULL DEFAULT 0, closed_at INTEGER,
   held REAL NOT NULL DEFAULT 0, held_day TEXT, changed_at INTEGER NOT NULL DEFAULT 0,
   file TEXT NOT NULL, base TEXT, stamp TEXT, dirty INTEGER NOT NULL DEFAULT 0, missing INTEGER NOT NULL DEFAULT 0,
-  created TEXT);
+  created TEXT, repo TEXT);
 CREATE TABLE glories (
   id INTEGER PRIMARY KEY, mission INTEGER NOT NULL REFERENCES missions, n INTEGER NOT NULL, text TEXT NOT NULL,
   detail TEXT NOT NULL DEFAULT '', mins INTEGER, agent INTEGER NOT NULL DEFAULT 0, due TEXT, done_at INTEGER,
@@ -312,6 +312,10 @@ impl Store {
             // Which step of a glory a session is on, by its text, so its place on the mission can shift under it. Empty for none.
             if store.one::<i64>("SELECT count(*) FROM pragma_table_info('sessions') WHERE name = 'step'", [])? == 0 {
                 store.db.execute_batch("ALTER TABLE sessions ADD COLUMN step TEXT NOT NULL DEFAULT '';").map_err(say)?;
+            }
+            // Where a mission's work lives, as its `repo:` line says.
+            if store.one::<i64>("SELECT count(*) FROM pragma_table_info('missions') WHERE name = 'repo'", [])? == 0 {
+                store.db.execute_batch("ALTER TABLE missions ADD COLUMN repo TEXT;").map_err(say)?;
             }
             store.weigh()
         })?;
@@ -666,8 +670,8 @@ impl Store {
         if head.status != row.status { self.log("file", row.id, None, "status", Some(&row.status), Some(&head.status))? }
         if head.now != row.now { self.log("file", row.id, None, "now", Some(&row.now), Some(&head.now))? }
         self.run("UPDATE missions SET name = ?, types = ?, status = ?, now = ?, about = ?, worked = ?, last_glory = ?, base = ?, file = ?, dirty = 0, missing = 0,
-            closed_at = CASE WHEN ?3 = 'done' THEN coalesce(closed_at, ?10) END WHERE id = ?11",
-            params![head.name, types, head.status, head.now, head.about, worked, last, new, file, mtime / 1000, row.id])?;
+            closed_at = CASE WHEN ?3 = 'done' THEN coalesce(closed_at, ?10) END, repo = ?12 WHERE id = ?11",
+            params![head.name, types, head.status, head.now, head.about, worked, last, new, file, mtime / 1000, row.id, head.repo])?;
         changed |= differs;
         if changed { self.hold(row.id, false)? }
         let trouble = match mission.problems.len() {
@@ -881,6 +885,9 @@ impl Store {
                 }
                 *self.notes.borrow_mut() = all;
             }
+            Change::NewMission { name, key, types, status, repo, about } => {
+                self.new_mission(name, key, types, status, repo.as_deref(), about.as_deref())?;
+            }
         }
         Ok(None)
     }
@@ -937,7 +944,7 @@ impl Store {
         let today = day_of(now);
         let ago = |at: i64| (at - now.timestamp()) as f32;
         let mut q = self.db.prepare("SELECT id, key, name, types, status, now, about, worked, closed_at, held, held_day,
-            (SELECT max(at) FROM history h WHERE h.mission = p.id AND who <> 'import'), EXISTS (SELECT 1 FROM hidden WHERE mission = p.id AND day = ?), created
+            (SELECT max(at) FROM history h WHERE h.mission = p.id AND who <> 'import'), EXISTS (SELECT 1 FROM hidden WHERE mission = p.id AND day = ?), created, repo
             FROM missions p WHERE NOT missing").map_err(say)?;
         let mut rows = q.query_map([today.to_string()], |r| {
             let word: String = r.get(4)?;
@@ -957,7 +964,7 @@ impl Store {
                 key: r.get(1)?, name: r.get(2)?, types: r.get::<_, String>(3)?.split(',').filter(|t| !t.is_empty()).map(String::from).collect(),
                 status, moved, now: r.get(5)?, about: r.get(6)?, hidden: r.get(12)?, closed: r.get::<_, Option<i64>>(8)?.map(ago),
                 held: if r.get::<_, Option<String>>(10)? == Some(today.to_string()) { r.get::<_, f64>(9)? as f32 } else { 0.0 },
-                created: r.get(13)?,
+                created: r.get(13)?, repo: r.get(14)?,
             }))
         }).and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>).map_err(say)?;
         // What's moving first, then what moved last.
@@ -1008,6 +1015,7 @@ impl Source for Store {
         })
     }
     fn send(&self, c: &Change) -> Res<Option<u32>> { self.change(c) }
+    fn settle(&self) { let _ = Store::settle(self); }
     fn live(&self) -> bool { true }
     fn news(&self) -> (bool, bool) {
         let synced = self.sync().unwrap_or_else(|e| { let e = format!("couldn't read the mission files: {e}"); if !self.unsaid.borrow().contains(&e) { self.unsaid.borrow_mut().push(e) } false });
