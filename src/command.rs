@@ -31,6 +31,7 @@ const HELP: &str = "glories [PROFILE] COMMAND
   sync                      bring mission files and database in step
   metrics                   numbers for Prometheus or VictoriaMetrics. metrics on serves them at 127.0.0.1:9104 from
                             now on, also after a restart; on PORT somewhere else; off stops it
+  help, version             this, and which glories this is; also --help, -h, --version and -V
 
 Glories look like radio-1. Set GLORIES_WHO to sign your changes. Claude Code and omp sessions are recognized;
 on, off, title and links also take one as claude:ID or omp:ID, after STEP on on and off.";
@@ -50,6 +51,7 @@ fn named(s: Option<&&str>) -> Result<(String, String), String> {
 pub fn run(profile: &str, args: &[String]) -> Result<String, String> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     if matches!(a[0], "help" | "--help" | "-h") { return Ok(HELP.into()) }
+    if matches!(a[0], "version" | "--version" | "-V") { return Ok(concat!("glories ", env!("CARGO_PKG_VERSION")).into()) }
     let known = ["show", "add", "new", "done", "decline", "reopen", "edit", "size", "step", "remove", "restore", "now", "status", "since", "history", "sync", "on", "off", "title", "links", "metrics"];
     if !known.contains(&a[0]) { return Err(format!("no command or profile called {}. Try glories help.", a[0])) }
     let (dir, missions) = places(profile).ok_or_else(|| format!("{profile} is only a sample, with nothing to change. Try glories {}.", a[0]))?;
