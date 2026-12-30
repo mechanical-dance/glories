@@ -27,14 +27,59 @@ fn full(home: &Path, s: &str) -> PathBuf { s.strip_prefix("~/").map_or_else(|| P
 
 /// Open the mission's repo in your editor.
 pub fn repo(dir: &Path, key: &str) -> Result<String, String> {
-    let repo = links(&home(), dir, key).repo.ok_or("This mission doesn't say where its repo is. A `repo: ~/path` line at its top will do.")?;
-    if !repo.is_dir() { return Err(format!("There's no folder at {}.", repo.display())) }
-    let editor = ["VISUAL", "EDITOR"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.trim().is_empty())).ok_or("Set EDITOR first, so glories knows what to open it with.")?;
+    let (repo, editor) = workplace(dir, key)?;
     let mut words: Vec<&str> = editor.split_whitespace().collect();
     words.push(".");
     let pane = tab(&repo)?;
     run(&pane, &words)?;
     Ok("The repo is open in a new tab.".into())
+}
+
+/// The session that goes in ph's chat (F5): a saved one to go on with, or a new one under this id.
+pub enum Chat { Resume(String), Start(String) }
+
+/// Whether your editor is ph, which has a chat to put a session in.
+pub fn in_ph() -> bool {
+    editor().is_some_and(|e| e.split_whitespace().next().and_then(|w| Path::new(w).file_name()).is_some_and(|n| n == "ph"))
+}
+/// The newest of these omp sessions that's on disk. ph's chat runs omp, so no other agent's will do.
+pub fn saved(known: &[Known]) -> Option<String> {
+    let omp: Vec<Known> = known.iter().filter(|k| k.2 == "omp").cloned().collect();
+    if omp.is_empty() { return None }
+    last(on_disk(&home()), &omp).map(|s| s.id)
+}
+/// Open the repo in ph with its chat on a session, and the handoff waiting in the input box. `PH_OMP_ARGS` is what
+/// tells ph to open the chat, and what to start omp with.
+pub fn chat(dir: &Path, job: &Job, chat: &Chat, history: &[String]) -> Result<String, String> {
+    let home = home();
+    let (repo, editor) = workplace(dir, &job.key)?;
+    let notes = links(&home, dir, &job.key).notes;
+    let (id, args, since) = match chat {
+        Chat::Start(id) => (id, format!("--session-id={id}"), None),
+        Chat::Resume(id) => {
+            let s = on_disk(&home).into_iter().find(|s| s.agent == "omp" && s.id == *id).ok_or("That session is gone by now.")?;
+            if open(&home, &s) {
+                self::repo(dir, &job.key)?;
+                return Ok("The repo is open in a new tab. Its session is still open somewhere, so it's not opened twice.".into())
+            }
+            let since: Vec<String> = history.iter().filter(|l| l.as_str() > s.stamp().as_str()).cloned().collect();
+            (id, format!("--resume {id}"), Some(since))
+        }
+    };
+    let args = format!("PH_OMP_ARGS={args}");
+    let mut words = vec!["env", args.as_str()];
+    words.extend(editor.split_whitespace());
+    words.push(".");
+    let pane = tab(&repo)?;
+    run(&pane, &words)?;
+    Ok(fill(&pane, id, &message(job, notes.as_deref(), since.as_deref()), "The repo is open, and its session is in ph's chat."))
+}
+fn editor() -> Option<String> { ["VISUAL", "EDITOR"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.trim().is_empty())) }
+/// The mission's repo and what to open it with.
+fn workplace(dir: &Path, key: &str) -> Result<(PathBuf, String), String> {
+    let repo = links(&home(), dir, key).repo.ok_or("This mission doesn't say where its repo is. A `repo: ~/path` line at its top will do.")?;
+    if !repo.is_dir() { return Err(format!("There's no folder at {}.", repo.display())) }
+    Ok((repo, editor().ok_or("Set EDITOR first, so glories knows what to open it with.")?))
 }
 
 /// Pick up the last of these sessions, unless it's still open somewhere. `history` is the whole mission's history,

@@ -878,18 +878,52 @@ impl App {
         let Some(dir) = &self.dir else { return self.say(NOWHERE) };
         if self.pending.is_some() { return self.say(OPENING) }
         let job = self.job(p);
-        let n = job.glory.as_ref().map_or(0, |g| g.n);
-        let mut known = self.profile.source.sessions(&job.key);
-        // A mission without a session of its own goes on with the last one on any of its glories.
-        if n > 0 || known.iter().any(|k| k.0 == 0) { known.retain(|k| k.0 == n) }
-        // A glory without a session of its own goes on with the last one on any of its steps, and the other way round.
-        if job.step.is_some() || known.iter().any(|k| k.1.is_none()) { known.retain(|k| k.1 == job.step) }
+        let known = self.known(&job);
         let history = self.profile.source.history(&job.key);
         let dir = dir.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(jump::resume(&dir, &known, &job, &history)); });
         self.mouse_live = false;
         self.pending = Some((rx, None));
+    }
+    /// The sessions that count for this job.
+    fn known(&self, job: &jump::Job) -> Vec<jump::Known> {
+        let n = job.glory.as_ref().map_or(0, |g| g.n);
+        let mut known = self.profile.source.sessions(&job.key);
+        // A mission without a session of its own goes on with the last one on any of its glories.
+        if n > 0 || known.iter().any(|k| k.0 == 0) { known.retain(|k| k.0 == n) }
+        // A glory without a session of its own goes on with the last one on any of its steps, and the other way round.
+        if job.step.is_some() || known.iter().any(|k| k.1.is_none()) { known.retain(|k| k.1 == job.step) }
+        known
+    }
+    /// Open the repo in your editor. In ph, its chat takes up the job's last session, or starts one with the handoff.
+    fn edit_repo(&mut self, p: usize) {
+        let Some(dir) = self.dir.clone() else { return self.say(NOWHERE) };
+        if self.pending.is_some() { return self.say(OPENING) }
+        let job = self.job(p);
+        let saved = if jump::in_ph() { jump::saved(&self.known(&job)) } else { None };
+        // Nothing to start on a glory that's finished or declined.
+        let over = self.current().is_some_and(|i| self.glories[i].done.is_some() || self.glories[i].declined);
+        if !jump::in_ph() || (saved.is_none() && over) {
+            self.mouse_live = false;
+            let to = jump::repo(&dir, &job.key);
+            self.mouse_live = true;
+            return self.jumped(to)
+        }
+        let (chat, link) = match saved {
+            Some(id) => (jump::Chat::Resume(id), None),
+            None => {
+                let (_, id) = match jump::plan(&dir, &job.key) { Ok(to) => to, Err(e) => return self.jumped(Err(e)) };
+                let (key, n, step) = (job.key.clone(), job.glory.as_ref().map_or(0, |g| g.n), job.step.clone());
+                if let Err(e) = self.profile.source.link(&key, n, step.as_deref(), "omp", &id, true) { return self.jumped(Err(e)) }
+                (jump::Chat::Start(id.clone()), Some((key, n, step, "omp".to_string(), id)))
+            }
+        };
+        let history = self.profile.source.history(&job.key);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(jump::chat(&dir, &job, &chat, &history)); });
+        self.mouse_live = false;
+        self.pending = Some((rx, link));
     }
     /// Start an agent on the current glory, or on the mission as a whole if none is picked, with the mission to go by.
     fn begin(&mut self, p: usize) {
@@ -1659,12 +1693,7 @@ impl App {
                     }
                     Char('r') => self.pick_up(p),
                     Char('n') => self.begin(p),
-                    Char('p') => {
-                        self.mouse_live = false;
-                        let to = self.dir.as_ref().map_or_else(|| Err(NOWHERE.into()), |dir| jump::repo(dir, &self.missions[p].key));
-                        self.mouse_live = true;
-                        self.jumped(to)
-                    }
+                    Char('p') => self.edit_repo(p),
                     // `open` (never a shell) hands the address to macOS; a dead `#`/`@` does nothing.
                     Char('o') => if let Some(url) = self.target_text(self.cursor).and_then(|s| self.first_link(&s)) {
                         let _ = std::process::Command::new("open").arg(url).spawn();

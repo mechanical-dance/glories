@@ -52,7 +52,7 @@ Have a few spare minutes? Press `g` for a *gimme*:
 | `A` | add a glory to the open mission |
 | `s` | change the open card's status |
 | `n` | on an open card: open an agent on the glory under the cursor, or on the whole mission if none is. The prompt is filled in for you to change and send |
-| `r` / `p` | pick up the glory's last agent session (or the mission's, if none is picked), or open the repo, in a new tab |
+| `r` / `p` | pick up the glory's last agent session (or the mission's, if none is picked), or open the repo, in a new tab. In [ph](https://github.com/mechanical-dance/parhelion), `p` also opens its chat (F5) on that omp session, or starts one with the glory typed in and not sent |
 | `o` | on an open card: open the first link under the cursor |
 | `t` | on an open card: go to the first `@mission` or `#glory`/`#mission` under the cursor |
 | tap / click | a mark ticks it; the text picks the row, or does what `enter` does if it's already picked; a tap on a card focuses (opens) it. The mouse works like a touch screen, scroll and drag included |
