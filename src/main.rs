@@ -622,10 +622,12 @@ impl App {
     fn refresh(&mut self, day: data::Day) {
         let morning = std::mem::take(&mut self.morning);
         let front = self.shown().get(self.at).map(|&p| self.missions[p].key.clone());
-        let find_mission = |p: usize| day.missions.iter().position(|o| o.key == self.missions[p].key);
+        // Before the first load there are no missions yet, so the starting cursor `Now(0)` points at nothing.
+        let find_mission = |p: usize| { let key = &self.missions.get(p)?.key; day.missions.iter().position(|o| o.key == *key) };
         let glory = |i: usize| {
-            let p = find_mission(self.glories[i].mission)?;
-            day.glories.iter().position(|o| o.mission == p && o.n == self.glories[i].n)
+            let old = self.glories.get(i)?;
+            let p = find_mission(old.mission)?;
+            day.glories.iter().position(|o| o.mission == p && o.n == old.n)
         };
         let step = |i: usize, k: usize| {
             let to = glory(i)?;
