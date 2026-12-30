@@ -58,10 +58,6 @@ pub fn chat(dir: &Path, job: &Job, chat: &Chat, history: &[String]) -> Result<St
         Chat::Start(id) => (id, format!("--session-id={id}"), None),
         Chat::Resume(id) => {
             let s = on_disk(&home).into_iter().find(|s| s.agent == "omp" && s.id == *id).ok_or("That session is gone by now.")?;
-            if open(&home, &s) {
-                self::repo(dir, &job.key)?;
-                return Ok("The repo is open in a new tab. Its session is still open somewhere, so it's not opened twice.".into())
-            }
             let since: Vec<String> = history.iter().filter(|l| l.as_str() > s.stamp().as_str()).cloned().collect();
             (id, format!("--resume {id}"), Some(since))
         }
@@ -71,8 +67,9 @@ pub fn chat(dir: &Path, job: &Job, chat: &Chat, history: &[String]) -> Result<St
     words.extend(editor.split_whitespace());
     words.push(".");
     let pane = tab(&repo)?;
+    let before = holding(id);
     run(&pane, &words)?;
-    Ok(fill(&pane, id, &message(job, notes.as_deref(), since.as_deref()), "The repo is open, and its session is in ph's chat."))
+    Ok(fill(&pane, id, &before, &message(job, notes.as_deref(), since.as_deref()), "The repo is open, and its session is in ph's chat."))
 }
 fn editor() -> Option<String> { ["VISUAL", "EDITOR"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.trim().is_empty())) }
 /// The mission's repo and what to open it with.
@@ -82,7 +79,7 @@ fn workplace(dir: &Path, key: &str) -> Result<(PathBuf, String), String> {
     Ok((repo, editor().ok_or("Set EDITOR first, so glories knows what to open it with.")?))
 }
 
-/// Pick up the last of these sessions, unless it's still open somewhere. `history` is the whole mission's history,
+/// Pick up the last of these sessions, even if it's still open somewhere else. `history` is the whole mission's history,
 /// oldest first (`Store::history`), so the prefilled message can say what changed since this session last ran.
 ///
 /// Opens in the mission's own repo, so a session started in the hub folder or `~/tmp`, or in a worktree that's
@@ -98,21 +95,21 @@ pub fn resume(dir: &Path, known: &[Known], job: &Job, history: &[String]) -> Res
     let home = home();
     if known.is_empty() { return Err("No session on this yet. n starts one.".into()) }
     let s = last(on_disk(&home), known).ok_or("Its session isn't saved yet, or it's gone by now.")?;
-    if open(&home, &s) { return Err("Its session is still open somewhere, so it's not opened twice.".into()) }
     let l = links(&home, dir, &job.key);
     let at = landing(l.repo.as_deref(), started_in(&s.file).as_deref()).ok_or("The folder its session worked in is gone.")?;
     let since: Vec<String> = history.iter().filter(|l| l.as_str() > s.stamp().as_str()).cloned().collect();
     let pane = tab(&at)?;
+    let before = holding(&s.id);
     run(&pane, &[s.agent, "--resume", &s.id])?;
-    Ok(fill(&pane, &s.id, &message(job, l.notes.as_deref(), Some(&since)), "Your session is open in a new tab."))
+    Ok(fill(&pane, &s.id, &before, &message(job, l.notes.as_deref(), Some(&since)), "Your session is open in a new tab."))
 }
 /// Where to resume: the mission's repo if it's there, else where the session itself worked, if that's still there.
 fn landing(repo: Option<&Path>, started: Option<&Path>) -> Option<PathBuf> {
     repo.filter(|d| d.is_dir()).or(started.filter(|d| d.is_dir())).map(PathBuf::from)
 }
 /// Put the prompt in once the agent is ready for it. The session is open either way, so without it that's no failure.
-fn fill(pane: &str, id: &str, text: &str, said: &str) -> String {
-    match wait(pane, id, Duration::from_secs(20)).and_then(|_| offer(pane, text)) { Ok(()) => said.into(), Err(e) => e }
+fn fill(pane: &str, id: &str, before: &[String], text: &str, said: &str) -> String {
+    match wait(pane, id, before, Duration::from_secs(20)).and_then(|_| offer(pane, text)) { Ok(()) => said.into(), Err(e) => e }
 }
 fn last(all: Vec<Session>, known: &[Known]) -> Option<Session> {
     all.into_iter().filter(|s| known.iter().any(|(_, _, a, id)| a == s.agent && *id == s.id)).max_by_key(|s| s.at)
@@ -146,7 +143,7 @@ pub fn start(dir: &Path, job: &Job, agent: &str, id: &str) -> Result<String, Str
     let at = links.repo.clone().or_else(|| links.notes.as_ref()?.parent().map(PathBuf::from)).filter(|d| d.is_dir()).ok_or("This mission doesn't say where its repo is. A `repo: ~/path` line at its top will do.")?;
     let pane = tab(&at)?;
     run(&pane, &command(agent, id, job).iter().map(String::as_str).collect::<Vec<_>>())?;
-    Ok(fill(&pane, id, &message(job, links.notes.as_deref(), None), "It's open in a new tab. The prompt is yours to send."))
+    Ok(fill(&pane, id, &[], &message(job, links.notes.as_deref(), None), "It's open in a new tab. The prompt is yours to send."))
 }
 /// `--session-id` alone is enough for glories to find the session again later; no goal mode, no appended system
 /// prompt, so the model and the rest of the settings are still the agent's own to choose before anything runs.
@@ -286,18 +283,6 @@ fn opening(file: &Path) -> impl Iterator<Item = serde_json::Value> {
     std::fs::File::open(file).into_iter().flat_map(|f| std::io::BufReader::new(f).lines().take(80).map_while(Result::ok)).filter_map(|l| serde_json::from_str(&l).ok())
 }
 fn started_in(file: &Path) -> Option<PathBuf> { opening(file).find_map(|l| l["cwd"].as_str().map(PathBuf::from)) }
-/// Claude Code lists what's running; omp keeps its file open.
-fn open(home: &Path, s: &Session) -> bool {
-    if s.agent == "omp" {
-        return Command::new("/usr/sbin/lsof").arg("-t").arg("--").arg(&s.file).stdin(Stdio::null()).output().is_ok_and(|o| !o.stdout.is_empty());
-    }
-    std::fs::read_dir(home.join(".claude/sessions")).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).any(|e| {
-        let Some(l) = std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { return false };
-        // Signal 0 only asks whether the process is there.
-        l["sessionId"] == s.id.as_str() && l["pid"].as_i64().and_then(|p| i32::try_from(p).ok()).is_some_and(|p| p > 0 && unsafe { libc::kill(p, 0) } == 0)
-    })
-}
-
 /// A new Zellij tab with your own shell in `at`, same as opening one by hand: it picks PATH and the rest of the
 /// environment up itself (a `.envrc`, `nvm`, anything your shell's startup files do), and it stays once whatever
 /// runs in it quits. The old version resolved the program on glories' own PATH and ran it straight from the tab,
@@ -356,11 +341,11 @@ fn act(args: &[&str]) -> Result<(), String> {
 /// On the way there, omp may ask to move a session into the folder it's launched from, because the one saved in
 /// the session is gone. That prompt reads single keys too, so `listening` alone can't tell it apart from the real
 /// input box; this watches for its wording instead, and answers yes.
-fn wait(pane: &str, id: &str, timeout: Duration) -> Result<(), String> {
+fn wait(pane: &str, id: &str, before: &[String], timeout: Duration) -> Result<(), String> {
     let start = Instant::now();
     let mut last = None;
     loop {
-        let now = if listening(id) { dump(pane) } else { None };
+        let now = if listening(id, before) { dump(pane) } else { None };
         if let Some(s) = &now {
             if s.contains("Move (re-root)") { act(&["write-chars", "--pane-id", pane, "y"])?; act(&["send-keys", "--pane-id", pane, "Enter"])?; last = None; std::thread::sleep(Duration::from_millis(150)); continue }
         }
@@ -371,10 +356,13 @@ fn wait(pane: &str, id: &str, timeout: Duration) -> Result<(), String> {
     }
 }
 /// Whether the program started with this session id reads single keys from its terminal, which a program does once
-/// it has an input box. The shell hands the terminal over reading whole lines.
-fn listening(id: &str) -> bool {
-    let Ok(out) = Command::new("ps").args(["-Awwo", "tty=,command="]).stdin(Stdio::null()).output() else { return false };
-    String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains(id)).filter_map(|l| l.split_whitespace().next()).any(single_keys)
+/// it has an input box. The shell hands the terminal over reading whole lines. `before` are the terminals that already
+/// had this session, open somewhere else, so they don't answer for the new one.
+fn listening(id: &str, before: &[String]) -> bool { holding(id).iter().any(|t| !before.contains(t) && single_keys(t)) }
+/// The terminals running something with this session id in its command.
+fn holding(id: &str) -> Vec<String> {
+    let Ok(out) = Command::new("ps").args(["-Awwo", "tty=,command="]).stdin(Stdio::null()).output() else { return vec![] };
+    String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains(id)).filter_map(|l| l.split_whitespace().next()).map(String::from).collect()
 }
 fn single_keys(tty: &str) -> bool {
     use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
@@ -438,12 +426,6 @@ mod tests {
         assert_eq!(command("omp --model x", "id", &job), ["omp", "--model", "x", "--session-id=id"]);
         assert_eq!(command("claude", "id", &job), ["claude", "--session-id=id", "--name=radio-1 Turn"]);
 
-        // Still running, and not running anymore.
-        assert!(!open(&h, &s));
-        put(h.join(".claude/sessions/1.json"), &format!("{{\"sessionId\":\"bb-2\",\"pid\":{}}}", std::process::id()), 0);
-        assert!(open(&h, &s));
-        put(h.join(".claude/sessions/1.json"), "{\"sessionId\":\"bb-2\",\"pid\":99999999}", 0);
-        assert!(!open(&h, &s));
         std::fs::remove_dir_all(&h).unwrap();
     }
 
@@ -592,7 +574,7 @@ mod tests {
         let pane = tab(&dir).unwrap();
         run(&pane, &["sh", "-c", "echo loading; sleep 3; stty -icanon; printf \"input box\\n\"; cat; exit", "try-stand-in"]).unwrap();
         let t0 = Instant::now();
-        wait(&pane, "try-stand-in", Duration::from_secs(20)).unwrap();
+        wait(&pane, "try-stand-in", &[], Duration::from_secs(20)).unwrap();
         assert!(t0.elapsed() >= Duration::from_secs(3), "wait returned before the stand-in drew its box: {:?}", t0.elapsed());
         offer(&pane, text).unwrap();
         std::thread::sleep(Duration::from_millis(500));
@@ -608,7 +590,7 @@ mod tests {
         // One that never listens: the error, and nothing pasted.
         let pane = tab(&dir).unwrap();
         run(&pane, &["sh", "-c", "echo stuck; sleep 9; exit", "try-stuck"]).unwrap();
-        let err = wait(&pane, "try-stuck", Duration::from_secs(3)).unwrap_err();
+        let err = wait(&pane, "try-stuck", &[], Duration::from_secs(3)).unwrap_err();
         assert!(err.contains("prompt wasn't filled in"), "{err}");
         assert!(dump(&pane).map(|s| !s.contains(text)).unwrap_or(true));
         act(&["close-pane", "--pane-id", &pane]).unwrap();
@@ -622,7 +604,7 @@ mod tests {
         let id = "11111111-2222-4333-8444-555555555555";
         let pane = tab(&dir).unwrap();
         run(&pane, &["omp", &format!("--session-id={id}")]).unwrap();
-        wait(&pane, id, Duration::from_secs(30)).unwrap();
+        wait(&pane, id, &[], Duration::from_secs(30)).unwrap();
         let text = "Mission: radio — test\nOpen glories:\n- radio-1 Turn it";
         offer(&pane, text).unwrap();
         std::thread::sleep(Duration::from_millis(500));
@@ -656,7 +638,7 @@ mod tests {
         );
         let pane = tab(&dir).unwrap();
         run(&pane, &["sh", "-c", &script, "try-reroot"]).unwrap();
-        wait(&pane, "try-reroot", Duration::from_secs(20)).unwrap();
+        wait(&pane, "try-reroot", &[], Duration::from_secs(20)).unwrap();
         let screen = dump(&pane).unwrap();
         assert!(screen.contains("input box") && !screen.contains("Move (re-root)"), "screen:\n{screen}");
         assert_eq!(std::fs::read_to_string(&said).unwrap(), "y");
